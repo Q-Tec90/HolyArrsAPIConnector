@@ -18,7 +18,7 @@ var errLinkLocal = releaseRefused{`the Release link leads to a local or blocked 
 
 // errLinkOtherLocal is the refusal when the Source may already reach the local
 // network: the link went to another local address than the Source's own.
-var errLinkOtherLocal = releaseRefused{"the Release link went to a different address on your home network, which is not allowed: only the Source's own address may be reached there"}
+var errLinkOtherLocal = releaseRefused{"the Release link went to a different address on your home network, which is not allowed: only the Source's own address may be reached there. If it is the Source's own server, save the Source with the same address its links use"}
 var errMetadataLink = releaseRefused{"the address is a cloud metadata address, which HolyArrs never connects to"}
 
 var sabMaxNZB int64 = 128 << 20
@@ -63,6 +63,8 @@ func fetchGrabLinkHeader(ctx context.Context, raw string, limit int64, rt http.R
 		Timeout:   clientTimeout,
 		Transport: rt,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			// Go tells the next server the address it came from, which can hold the Source's key.
+			r.Header.Del("Referer")
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
@@ -71,6 +73,13 @@ func fetchGrabLinkHeader(ctx context.Context, raw string, limit int64, rt http.R
 			}
 			if (r.URL.Scheme != "http" && r.URL.Scheme != "https") || r.URL.User != nil {
 				return errLinkLocal
+			}
+			if via[0].URL.Scheme == "https" && r.URL.Scheme != "https" {
+				// Go keeps a cookie on a redirect within one site, even to plain http.
+				for k := range hdr {
+					r.Header.Del(k)
+				}
+				r.Header.Set("User-Agent", sources.UserAgent)
 			}
 			return nil
 		},
@@ -133,12 +142,13 @@ func fetchGrabLinkHeader(ctx context.Context, raw string, limit int64, rt http.R
 }
 
 // sourceHeaderFor gives hdr only when link is on the Source's own site, so a
-// sign-in cookie never goes to another address. Go's client also drops it
-// on a redirect to another site.
+// sign-in cookie never goes to another address, nor over plain http when the
+// site is on https. Go's client also drops it on a redirect to another site.
 func sourceHeaderFor(sourceURL, link string, hdr http.Header) http.Header {
 	su, err1 := url.Parse(sourceURL)
 	lu, err2 := url.Parse(link)
 	if len(hdr) == 0 || err1 != nil || err2 != nil || su.Hostname() == "" ||
+		su.Scheme == "https" && lu.Scheme != "https" ||
 		!strings.EqualFold(strings.TrimSuffix(su.Hostname(), "."), strings.TrimSuffix(lu.Hostname(), ".")) {
 		return nil
 	}
@@ -156,27 +166,36 @@ func sourceLocalHost(sourceURL string, allowLocal bool) string {
 	if port == "" {
 		port = map[string]string{"http": "80", "https": "443"}[strings.ToLower(su.Scheme)]
 	}
-	return net.JoinHostPort(strings.TrimSuffix(strings.ToLower(su.Hostname()), "."), port)
+	return net.JoinHostPort(strings.TrimSuffix(outbound.LowerASCII(su.Hostname()), "."), port)
 }
 
 // prefetchTorrent reads a torrent link without following a magnet redirect. It
 // returns the magnet, or the link with the file, or the link alone if the read fails.
 func prefetchTorrent(ctx context.Context, link string, allowLocal bool, localHost string) (string, []byte) {
-	return prefetchTorrentHeader(ctx, link, allowLocal, localHost, nil)
+	link, file, _ := prefetchTorrentHeader(ctx, link, allowLocal, localHost, nil)
+	return link, file
 }
 
-func prefetchTorrentHeader(ctx context.Context, link string, allowLocal bool, localHost string, hdr http.Header) (string, []byte) {
+// prefetchTorrentHeader also returns the refusal when the link leads to an
+// address the Source may not reach, so the link is not handed on to be read
+// with the Source's local network access.
+func prefetchTorrentHeader(ctx context.Context, link string, allowLocal bool, localHost string, hdr http.Header) (string, []byte, error) {
 	file, magnet, err := fetchGrabLinkHeader(ctx, link, torrentFetchMax, nil, localHost, hdr)
+	// A link off the Source's own address that could not be read is not handed
+	// on either: the Downloader would read it with the Source's local access.
+	if err == errLinkOtherLocal || err == errLinkLocal || err == errMetadataLink || err != nil && localHost != "" && sourceLocalHost(link, true) != localHost {
+		return link, nil, err
+	}
 	if err != nil {
-		return link, nil
+		return link, nil, nil
 	}
 	if magnet != "" {
 		if clean, _, err := safeMagnet(magnet, allowLocal); err == nil {
-			return clean, nil
+			return clean, nil, nil
 		}
-		return link, nil
+		return link, nil, nil
 	}
-	return link, file
+	return link, file, nil
 }
 
 // torrentFetchMax caps a .torrent read for Transmission, Deluge, rTorrent and aria2.

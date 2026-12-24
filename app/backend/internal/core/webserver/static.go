@@ -89,6 +89,16 @@ func Handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// Plugins became Add-ons (1.4.0): old bookmarks keep working. The browser keeps a #<id> across the redirect.
+		if p == "/plugins" || strings.HasPrefix(p, "/plugins/") {
+			// The URL base, if any, is put back by UnderURLBase.
+			to := "/add-ons" + strings.TrimPrefix(p, "/plugins")
+			if r.URL.RawQuery != "" {
+				to += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, to, http.StatusPermanentRedirect)
+			return
+		}
 		Page(w, r)
 	})
 }
@@ -139,9 +149,12 @@ func WithBase(b []byte, base string) []byte {
 }
 
 // IsAsset reports whether p names a static file of the app that anyone may
-// load before signing in: scripts, styles, fonts and the logo.
+// load before signing in: scripts, styles, fonts and the logo. Silo's icon
+// is one too: the sign-in page shows it on the Silo button, and Silo's
+// rules allow only its own file, unchanged, so it cannot be drawn inline
+// like the other servers' marks.
 func IsAsset(p string) bool {
-	return strings.HasPrefix(p, "/_app/") || strings.HasPrefix(p, "/brand/") || p == "/favicon.ico"
+	return strings.HasPrefix(p, "/_app/") || strings.HasPrefix(p, "/brand/") || p == "/favicon.ico" || p == "/apps/silo.svg"
 }
 
 // SetLoginSeed sets what fills LoginSeedMark on /login: JSON that is already

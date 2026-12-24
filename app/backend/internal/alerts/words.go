@@ -7,6 +7,7 @@ import "strings"
 // to English. {name} slots are filled by say.
 var words = map[string]map[string]string{
 	"en": {
+		"summary_in": "Came in:", "summary_failed": "Failed:", MomentSummary: "Daily summary: {in} in, {failed} failed",
 		"plugin_from": "From {plugin}",
 		MomentArtwork: "Cover art changed", MomentGrab: "Sent to download", MomentImport: "In the Library", MomentRename: "Renamed", MomentAdd: "Added",
 		MomentDelete: "Deleted", MomentDecision: "Needs a decision", MomentSubtitle: "Subtitle",
@@ -17,8 +18,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "{n} more tracks of this album download are in the Library:",
 		"episode_range": "{from} to {to} ({n} episodes)",
 		"tracks":        "{n} tracks",
+		"upgraded":      "Upgraded",
 	},
 	"es": {
+		"summary_in": "Llegó:", "summary_failed": "Falló:", MomentSummary: "Resumen diario: {in} nuevos, {failed} fallidos",
 		"plugin_from": "De {plugin}",
 		MomentArtwork: "Portada cambiada", MomentGrab: "Enviado a descargar", MomentImport: "En la Biblioteca", MomentRename: "Renombrado", MomentAdd: "Añadido",
 		MomentDelete: "Eliminado", MomentDecision: "Requiere una decisión", MomentSubtitle: "Subtítulo",
@@ -29,8 +32,24 @@ var words = map[string]map[string]string{
 		"more_tracks":   "{n} pistas más de esta descarga de álbum están en la Biblioteca:",
 		"episode_range": "{from} a {to} ({n} episodios)",
 		"tracks":        "{n} pistas",
+		"upgraded":      "Mejorado",
+	},
+	"eu": {
+		"summary_in": "Sartuta:", "summary_failed": "Huts egin du:", MomentSummary: "Eguneko laburpena: {in} sartuta, {failed} huts",
+		"plugin_from": "{plugin} pluginetik",
+		MomentArtwork: "Azala aldatu da", MomentGrab: "Deskargara bidalita", MomentImport: "Liburutegian", MomentRename: "Izena aldatuta", MomentAdd: "Gehituta",
+		MomentDelete: "Ezabatuta", MomentDecision: "Erabakia behar du", MomentSubtitle: "Azpititulua",
+		MomentDownloaded: "Deskargatuta", MomentDownloadFailed: "Deskargak huts egin du",
+		"health_fixed": "Egoera: konponduta", "health_look": "Egoera: zerbait begiratu behar da",
+		"in_library":    "{name} Liburutegian dago",
+		"more_episodes": "Pakete honetako beste {n} atal Liburutegian daude:",
+		"more_tracks":   "Albumaren deskarga honetako beste {n} pista Liburutegian daude:",
+		"episode_range": "{from} - {to} ({n} atal)",
+		"tracks":        "{n} pista",
+		"upgraded":      "Hobetuta",
 	},
 	"pt-br": {
+		"summary_in": "Chegou:", "summary_failed": "Falhou:", MomentSummary: "Resumo diário: {in} novos, {failed} falhas",
 		"plugin_from": "De {plugin}",
 		MomentArtwork: "Capa alterada", MomentGrab: "Enviado para download", MomentImport: "Na Biblioteca", MomentRename: "Renomeado", MomentAdd: "Adicionado",
 		MomentDelete: "Excluído", MomentDecision: "Precisa de uma decisão", MomentSubtitle: "Legenda",
@@ -41,8 +60,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Mais {n} faixas deste download de álbum estão na Biblioteca:",
 		"episode_range": "{from} a {to} ({n} episódios)",
 		"tracks":        "{n} faixas",
+		"upgraded":      "Melhorado",
 	},
 	"fr": {
+		"summary_in": "Arrivés :", "summary_failed": "Échecs :", MomentSummary: "Résumé quotidien : {in} arrivés, {failed} échecs",
 		"plugin_from": "De {plugin}",
 		MomentArtwork: "Pochette modifiée", MomentGrab: "Envoyé au téléchargement", MomentImport: "Dans la bibliothèque", MomentRename: "Renommé", MomentAdd: "Ajouté",
 		MomentDelete: "Supprimé", MomentDecision: "Décision requise", MomentSubtitle: "Sous-titre",
@@ -53,8 +74,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "{n} pistes de plus de ce téléchargement d'album sont dans la bibliothèque :",
 		"episode_range": "{from} à {to} ({n} épisodes)",
 		"tracks":        "{n} pistes",
+		"upgraded":      "Amélioré",
 	},
 	"de": {
+		"summary_in": "Angekommen:", "summary_failed": "Fehlgeschlagen:", MomentSummary: "Tägliche Übersicht: {in} neu, {failed} fehlgeschlagen",
 		"plugin_from": "Von {plugin}",
 		MomentArtwork: "Cover geändert", MomentGrab: "Zum Download gesendet", MomentImport: "In der Bibliothek", MomentRename: "Umbenannt", MomentAdd: "Hinzugefügt",
 		MomentDelete: "Gelöscht", MomentDecision: "Entscheidung nötig", MomentSubtitle: "Untertitel",
@@ -65,8 +88,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "{n} weitere Tracks dieses Album-Downloads sind in der Bibliothek:",
 		"episode_range": "{from} bis {to} ({n} Folgen)",
 		"tracks":        "{n} Tracks",
+		"upgraded":      "Verbessert",
 	},
 	"ru": {
+		"summary_in": "Поступило:", "summary_failed": "Не удалось:", MomentSummary: "Сводка за день: поступило {in}, ошибок {failed}",
 		"plugin_from": "От {plugin}",
 		MomentArtwork: "Обложка изменена", MomentGrab: "Отправлено на загрузку", MomentImport: "В Медиатеке", MomentRename: "Переименовано", MomentAdd: "Добавлено",
 		MomentDelete: "Удалено", MomentDecision: "Требует решения", MomentSubtitle: "Субтитры",
@@ -77,8 +102,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Ещё треков из этой загрузки альбома в Медиатеке: {n}",
 		"episode_range": "{from} – {to} (серий: {n})",
 		"tracks":        "Треков: {n}",
+		"upgraded":      "Улучшено",
 	},
 	"uk": {
+		"summary_in": "Надійшло:", "summary_failed": "Не вдалося:", MomentSummary: "Підсумок за день: надійшло {in}, помилок {failed}",
 		"plugin_from": "Від {plugin}",
 		MomentArtwork: "Обкладинку змінено", MomentGrab: "Надіслано на завантаження", MomentImport: "У Медіатеці", MomentRename: "Перейменовано", MomentAdd: "Додано",
 		MomentDelete: "Видалено", MomentDecision: "Потрібне рішення", MomentSubtitle: "Субтитри",
@@ -89,8 +116,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Ще треків із цього завантаження альбому в Медіатеці: {n}",
 		"episode_range": "{from} – {to} (серій: {n})",
 		"tracks":        "Треків: {n}",
+		"upgraded":      "Покращено",
 	},
 	"zh-cn": {
+		"summary_in": "已入库：", "summary_failed": "失败：", MomentSummary: "每日摘要：入库 {in}，失败 {failed}",
 		"plugin_from": "来自 {plugin}",
 		MomentArtwork: "封面已更改", MomentGrab: "已发送下载", MomentImport: "已入媒体库", MomentRename: "已重命名", MomentAdd: "已添加",
 		MomentDelete: "已删除", MomentDecision: "待你决定", MomentSubtitle: "字幕",
@@ -101,8 +130,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "此专辑下载另有 {n} 首曲目已在媒体库中：",
 		"episode_range": "{from} 至 {to}（{n} 集）",
 		"tracks":        "{n} 首曲目",
+		"upgraded":      "已升级",
 	},
 	"ja": {
+		"summary_in": "追加：", "summary_failed": "失敗：", MomentSummary: "毎日のまとめ：追加 {in}、失敗 {failed}",
 		"plugin_from": "{plugin} から",
 		MomentArtwork: "カバーアートを変更", MomentGrab: "ダウンロードに送信", MomentImport: "ライブラリに追加済み", MomentRename: "名前を変更", MomentAdd: "追加",
 		MomentDelete: "削除", MomentDecision: "判断待ち", MomentSubtitle: "字幕",
@@ -113,8 +144,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "このアルバムダウンロードのほか {n} 曲がライブラリにあります：",
 		"episode_range": "{from}〜{to}（{n} 話）",
 		"tracks":        "{n} 曲",
+		"upgraded":      "アップグレード済み",
 	},
 	"ko": {
+		"summary_in": "들어옴:", "summary_failed": "실패:", MomentSummary: "일일 요약: 들어옴 {in}, 실패 {failed}",
 		"plugin_from": "{plugin}에서",
 		MomentArtwork: "커버 아트 변경됨", MomentGrab: "다운로드로 보냄", MomentImport: "라이브러리에 있음", MomentRename: "이름 바뀜", MomentAdd: "추가됨",
 		MomentDelete: "삭제됨", MomentDecision: "결정 필요", MomentSubtitle: "자막",
@@ -125,8 +158,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "이 앨범 다운로드의 트랙 {n}개가 더 라이브러리에 있어요:",
 		"episode_range": "{from}~{to} (에피소드 {n}개)",
 		"tracks":        "트랙 {n}개",
+		"upgraded":      "업그레이드됨",
 	},
 	"hi": {
+		"summary_in": "आया:", "summary_failed": "विफल:", MomentSummary: "दैनिक सारांश: {in} आए, {failed} विफल",
 		"plugin_from": "{plugin} से",
 		MomentArtwork: "कवर आर्ट बदला", MomentGrab: "डाउनलोड के लिए भेजा", MomentImport: "लाइब्रेरी में", MomentRename: "नाम बदला", MomentAdd: "जोड़ा गया",
 		MomentDelete: "हटाया गया", MomentDecision: "फ़ैसला चाहिए", MomentSubtitle: "सबटाइटल",
@@ -137,8 +172,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "इस एल्बम डाउनलोड के {n} और ट्रैक लाइब्रेरी में हैं:",
 		"episode_range": "{from} से {to} ({n} एपिसोड)",
 		"tracks":        "{n} ट्रैक",
+		"upgraded":      "अपग्रेड किया गया",
 	},
 	"it": {
+		"summary_in": "Arrivati:", "summary_failed": "Falliti:", MomentSummary: "Riepilogo giornaliero: {in} arrivati, {failed} falliti",
 		"plugin_from": "Da {plugin}",
 		MomentArtwork: "Copertina cambiata", MomentGrab: "Inviato al download", MomentImport: "Nella Libreria", MomentRename: "Rinominato", MomentAdd: "Aggiunto",
 		MomentDelete: "Eliminato", MomentDecision: "Serve una decisione", MomentSubtitle: "Sottotitolo",
@@ -149,8 +186,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Altre {n} tracce di questo download dell'album sono nella Libreria:",
 		"episode_range": "da {from} a {to} ({n} episodi)",
 		"tracks":        "{n} tracce",
+		"upgraded":      "Migliorato",
 	},
 	"nl": {
+		"summary_in": "Binnengekomen:", "summary_failed": "Mislukt:", MomentSummary: "Dagoverzicht: {in} binnen, {failed} mislukt",
 		"plugin_from": "Van {plugin}",
 		MomentArtwork: "Hoes gewijzigd", MomentGrab: "Verstuurd om te downloaden", MomentImport: "In de Bibliotheek", MomentRename: "Hernoemd", MomentAdd: "Toegevoegd",
 		MomentDelete: "Verwijderd", MomentDecision: "Beslissing nodig", MomentSubtitle: "Ondertitel",
@@ -161,8 +200,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Nog {n} nummers van deze albumdownload staan in de Bibliotheek:",
 		"episode_range": "{from} tot {to} ({n} afleveringen)",
 		"tracks":        "{n} nummers",
+		"upgraded":      "Verbeterd",
 	},
 	"pl": {
+		"summary_in": "Doszło:", "summary_failed": "Nie udało się:", MomentSummary: "Dzienne podsumowanie: doszło {in}, nieudane {failed}",
 		"plugin_from": "Od {plugin}",
 		MomentArtwork: "Zmieniono okładkę", MomentGrab: "Wysłano do pobrania", MomentImport: "W Bibliotece", MomentRename: "Zmieniono nazwę", MomentAdd: "Dodano",
 		MomentDelete: "Usunięto", MomentDecision: "Potrzebna decyzja", MomentSubtitle: "Napisy",
@@ -173,8 +214,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Kolejne utwory z pobranego albumu są w Bibliotece ({n}):",
 		"episode_range": "{from}–{to} (odcinków: {n})",
 		"tracks":        "Utworów: {n}",
+		"upgraded":      "Ulepszono",
 	},
 	"tr": {
+		"summary_in": "Gelenler:", "summary_failed": "Başarısız:", MomentSummary: "Günlük özet: {in} geldi, {failed} başarısız",
 		"plugin_from": "{plugin} kaynaklı",
 		MomentArtwork: "Kapak değişti", MomentGrab: "İndirmeye gönderildi", MomentImport: "Kütüphanede", MomentRename: "Yeniden adlandırıldı", MomentAdd: "Eklendi",
 		MomentDelete: "Silindi", MomentDecision: "Karar gerekiyor", MomentSubtitle: "Altyazı",
@@ -185,8 +228,10 @@ var words = map[string]map[string]string{
 		"more_tracks":   "Bu albüm indirmesinden {n} parça daha Kütüphanede:",
 		"episode_range": "{from} - {to} ({n} bölüm)",
 		"tracks":        "{n} parça",
+		"upgraded":      "Yükseltildi",
 	},
 	"ar": {
+		"summary_in": "وصل:", "summary_failed": "فشل:", MomentSummary: "الملخص اليومي: {in} وصل، {failed} فشل",
 		"plugin_from": "من {plugin}",
 		MomentArtwork: "تم تغيير الغلاف", MomentGrab: "أُرسل للتنزيل", MomentImport: "في المكتبة", MomentRename: "أُعيدت تسميته", MomentAdd: "أُضيف",
 		MomentDelete: "حُذف", MomentDecision: "بحاجة إلى قرار", MomentSubtitle: "ترجمة",
@@ -197,13 +242,18 @@ var words = map[string]map[string]string{
 		"more_tracks":   "{n} مقاطع أخرى من تنزيل هذا الألبوم في المكتبة:",
 		"episode_range": "{from} إلى {to} ({n} حلقات)",
 		"tracks":        "{n} مقاطع",
+		"upgraded":      "تمت الترقية",
 	},
 }
 
 // say is the line for key in lang (English when either is unknown), with
 // {name} slots filled from pairs: "name", value, ...
 func say(lang, key string, pairs ...string) string {
-	line, ok := words[strings.ToLower(lang)][key]
+	lang = strings.ToLower(lang)
+	if lang == "es-419" {
+		lang = "es" // the same few words read right in Latin America
+	}
+	line, ok := words[lang][key]
 	if !ok {
 		line = words["en"][key]
 	}

@@ -35,10 +35,13 @@ const specTimeout = 50 * time.Millisecond
 
 // Limits on synced tests, so an imported trait cannot make judging slow:
 // patterns past SpecMaxPattern characters are refused, and a trait with
-// more than SpecMaxTests tests never matches.
+// more than SpecMaxTests tests never matches. TRaSH's largest formats are
+// long release group lists (Anime LQ Groups has 137 tests, Radarr's LQ
+// 101), so the bound leaves them room to grow; a group test only reads
+// the group, so a long list stays cheap (BenchmarkBigGroupList).
 const (
 	SpecMaxPattern = 1000
-	SpecMaxTests   = 100
+	SpecMaxTests   = 250
 )
 
 // ReleaseTypes are the values a release_type test takes.
@@ -145,6 +148,11 @@ func languagesOf(p releasename.Result) []string {
 		return p.AudioLanguages
 	}
 	if len(p.Languages) > 0 {
+		// A name that keeps the original language (German DL, ORIGINAL)
+		// has it too, as the old apps read it.
+		if p.Has("original") && p.OriginalLanguage != "" && !slices.Contains(p.Languages, p.OriginalLanguage) {
+			return append(slices.Clip(p.Languages), p.OriginalLanguage)
+		}
 		return p.Languages
 	}
 	if p.OriginalLanguage != "" {
@@ -162,6 +170,21 @@ func (s ownSpec) language(p releasename.Result) (hit, known bool) {
 	switch want {
 	case "any":
 		return true, true
+	case "es-419", "es-es":
+		// Spanish of one region, read from the name (a file's tracks
+		// rarely say the region). "Except" fits any other language or the
+		// other region.
+		region := releasename.SpanishLatin
+		if want == "es-es" {
+			region = releasename.SpanishSpain
+		}
+		sv := releasename.SpanishVersion(p.Original)
+		spanish := slices.ContainsFunc(langs, func(l string) bool { return SameLanguage(l, "es") })
+		if !s.except {
+			return spanish && (sv == region || sv == releasename.SpanishBoth), true
+		}
+		other := slices.ContainsFunc(langs, func(l string) bool { return !SameLanguage(l, "es") })
+		return other || spanish && sv != "" && sv != region, true
 	case "original":
 		if p.OriginalLanguage == "" {
 			// Not known: it is in no list, so it never fits (negate turns
@@ -171,7 +194,7 @@ func (s ownSpec) language(p releasename.Result) (hit, known bool) {
 		want = p.OriginalLanguage
 	}
 	for _, l := range langs {
-		if s.except && !strings.EqualFold(l, want) || !s.except && strings.EqualFold(l, want) {
+		if SameLanguage(l, want) != s.except {
 			return true, true
 		}
 	}

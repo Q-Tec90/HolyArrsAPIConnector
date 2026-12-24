@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,6 +24,11 @@ import (
 // HoldingDir is the folder name where replaced files wait before removal.
 const HoldingDir = ".holyarrs-replaced"
 
+// ProcessingDir is the hidden folder at the root of a Library folder where
+// plugins write changed files. It sits on the same disk as the videos, so
+// swapping a changed file in is a rename, never a copy of a whole film.
+const ProcessingDir = ".holyarrs-processing"
+
 type upgrade struct {
 	rules   mediafiles.PickRulesBody
 	old     *mediafiles.File
@@ -33,9 +39,7 @@ type upgrade struct {
 	copyWhy string
 }
 
-func plainStep(s string) string { return strings.ReplaceAll(s, "_", " ") }
-
-func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver mediafiles.Version, d domain.Download, plan []mediafiles.PlanStep, cands []Candidate, fakes fakeRules, minutes int) (upgrade, error) {
+func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver mediafiles.Version, d domain.Download, root string, plan []mediafiles.PlanStep, cands []Candidate, fakes fakeRules, minutes int, original string) (upgrade, error) {
 	u := upgrade{facts: map[string]map[string]any{}}
 	var pr mediafiles.PickRules
 	if err := database.Get(ctx, db, "pick_rules", ver.PickRulesID, &pr); err != nil {
@@ -70,7 +74,17 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Why = append(plan[i].Why, u.copyWhy)
 			continue
 		}
-		facts := InspectFacts(plan[i].SourceFile)
+		if sourceNotPresent(root, cands, plan[i].SourceFile) {
+			plan[i].Method, plan[i].TargetPath = "refuse", ""
+			plan[i].Why = append(plan[i].Why, NotPresentYetWhy)
+			continue
+		}
+		if copyInProgress(cands, plan[i].SourceFile) {
+			plan[i].Method, plan[i].TargetPath = "refuse", ""
+			plan[i].Why = append(plan[i].Why, CopyingWhy)
+			continue
+		}
+		facts := InspectFacts(plan[i].SourceFile, original)
 		u.facts[plan[i].SourceFile] = facts
 		if sampleByLength(facts, fakes.lengthMinutes(minutes)) {
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
@@ -85,12 +99,16 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			continue
 		}
 		if why == "" && u.old != nil {
-			if edition, _ := u.old.MediaInfo["edition"].(string); edition != "" && EditionKey(edition) != EditionKey(fmt.Sprint(facts["edition"])) {
+			if edition, _ := u.old.MediaInfo["edition"].(string); CutKey(edition) != "" && CutKey(edition) != CutKey(fmt.Sprint(facts["edition"])) {
 				why = "the new edition differs from the copy in place; choose another Version"
 			}
 		}
 		if why != "" {
-			u.copyWhy = why
+			if w := fakes.wrongAudioWhy(why, plan[i].SourceFile, facts, ver.AudioLanguages); w != "" {
+				why, u.lie = w, w
+			} else {
+				u.copyWhy = why
+			}
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
 			plan[i].Why = append(plan[i].Why, why)
 			continue
@@ -98,7 +116,7 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 		why, err := fakes.fakeFileOf(plan[i].SourceFile, false, minutes, u.relName)
 		if err != nil {
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
-			plan[i].Why = append(plan[i].Why, unreadable(err))
+			plan[i].Why = append(plan[i].Why, unreadable(plan[i].SourceFile, err))
 			continue
 		}
 		if why == "" {
@@ -118,6 +136,15 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Why = append(plan[i].Why, why)
 			continue
 		}
+		if fakes.on {
+			langs := append(slices.Concat(u.rules.Language.Wanted, ver.AudioLanguages), nameExcuses(plan[i].SourceFile, u.relName, facts)...)
+			if why := heldWhy(facts, minutes, original, langs); why != "" {
+				u.copyWhy = why
+				plan[i].Method, plan[i].TargetPath = "refuse", ""
+				plan[i].Why = append(plan[i].Why, why)
+				continue
+			}
+		}
 		if u.old != nil {
 			id := u.old.ID
 			plan[i].ReplacesFileID = &id
@@ -126,7 +153,18 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 	return u, nil
 }
 
+// CutKey is the EditionKey an upgrade compares with the copy in place, here and when a Release is chosen. A remaster is the same cut restored, a Criterion release names who put the disc out, and a release that names no cut is most likely the theatrical one, so none of them names a cut there.
+func CutKey(edition string) string {
+	switch k := EditionKey(edition); k {
+	case "remastered", "theatrical", "criterion":
+		return ""
+	default:
+		return k
+	}
+}
+
 func lieOf(name, relName string, hasOld bool, oldName string, rules mediafiles.PickRulesBody, facts map[string]any) string {
+	name = mediafiles.RemuxName(name, relName)
 	fStep, fIdx := mediafiles.StepOf(name, rules)
 	fp := releasename.Parse(name, releasename.Hints{}).Resolution
 	shown := mediafiles.Info{Width: factInt(facts, "width"), Height: factInt(facts, "height"), DisplayWidth: factInt(facts, "display_width")}
@@ -149,13 +187,13 @@ func lieOf(name, relName string, hasOld bool, oldName string, rules mediafiles.P
 	}
 	sure := releasename.Parse(name, releasename.Hints{}).Source.Conf == releasename.Sure
 	if fIdx >= 0 && sure && hasOld {
-		if oStep, oIdx := mediafiles.StepOf(oldName, rules); oIdx > fIdx {
-			return fmt.Sprintf("file is %s, lower than the copy in place (%s)", plainStep(fStep), plainStep(oStep))
+		if oStep, oIdx := mediafiles.StepOf(oldName, rules); mediafiles.RankStep(rules, oIdx) > mediafiles.RankStep(rules, fIdx) {
+			return fmt.Sprintf("file is %s, lower than the copy in place (%s)", mediafiles.StepWord(fStep), mediafiles.StepWord(oStep))
 		}
 	}
 	if hasOld {
 		if step := belowRules(rules, oldName, name, relName); step != "" {
-			return fmt.Sprintf("file is %s, which this Version's Pick rules don't allow, so it can't replace the copy in place; choose another Version", plainStep(step))
+			return fmt.Sprintf("file is %s, which this Version's Pick rules don't allow, so it can't replace the copy in place; choose another Version", mediafiles.StepWord(step))
 		}
 	}
 	return ""
@@ -280,6 +318,8 @@ func holdPath(libPath, rel string, now time.Time) (string, error) {
 	for n := 1; ; n++ {
 		if _, err := os.Lstat(to); errors.Is(err, os.ErrNotExist) {
 			return to, nil
+		} else if err != nil {
+			return "", err
 		}
 		to = fmt.Sprintf("%s.%d", base, n)
 	}
@@ -323,6 +363,9 @@ func holdAside(libPath, rel string, now time.Time) (string, error) {
 func (im *Importer) reject(ctx context.Context, imp *mediafiles.Import, sl mediafiles.Slot, d domain.Download, why string, by domain.Actor,
 	hasFile, keepLooking bool) (mediafiles.SlotState, error) {
 	to := mediafiles.SlotRejected
+	if d.ReleaseID == nil {
+		to = mediafiles.SlotWanted // added outside: nothing would take it out of Rejected
+	}
 	if hasFile {
 		to = mediafiles.SlotInLibrary
 	}
@@ -332,7 +375,13 @@ func (im *Importer) reject(ctx context.Context, imp *mediafiles.Import, sl media
 			return err
 		}
 		if d.ReleaseID != nil {
-			if _, err := tx.Exec(`UPDATE releases SET state = 'turned_down', verdict = json_set(COALESCE(verdict, '{}'), '$.turned_down_reason', ?),
+			// A wrong language is wrong for this Version only: another one may want the Release.
+			if strings.HasPrefix(why, wrongAudioLead) {
+				if err := turnDownForTx(tx, *d.ReleaseID, []int64{sl.ID}, why, by); err != nil {
+					return err
+				}
+			} else if _, err := tx.Exec(`UPDATE releases SET state = 'turned_down',
+				verdict = json_remove(json_set(COALESCE(verdict, '{}'), '$.turned_down_reason', ?), '$.turned_down_slot_ids'),
 				updated_at = ?, updated_by = ? WHERE id = ?`, why, database.FormatTime(time.Now()), actorText(by), *d.ReleaseID); err != nil {
 				return err
 			}
@@ -364,3 +413,18 @@ func actorText(a domain.Actor) string {
 
 // InsideReal reports whether p is inside root after links are resolved.
 func InsideReal(root, p string) bool { return insideReal(root, p) }
+
+// originalsMatch says the download's own files are about the size its Release
+// claimed. When they are not, the originals are imported so they are refused.
+func (im *Importer) originalsMatch(ctx context.Context, db *sql.DB, d domain.Download) bool {
+	if d.ReleaseID == nil {
+		return true
+	}
+	var claimed int64
+	_ = db.QueryRowContext(ctx, "SELECT COALESCE(size, 0) FROM releases WHERE id = ?", *d.ReleaseID).Scan(&claimed)
+	var cands []Candidate
+	for _, f := range d.FilesSeen {
+		cands = append(cands, Candidate{Path: f.Name, Size: f.Size})
+	}
+	return im.refuseFakes(ctx, db).claimMismatch(claimed, cands) == ""
+}

@@ -48,6 +48,7 @@ func TestQualityTokens(t *testing.T) {
 		{"Movie.2020.TVRip.XviD-GRP", "tv", 480, "xvid", ""},
 		{"Movie.2020.720p.HD.TV.x264-GRP", "tv", 720, "h264", ""},
 		{"Movie.2020.1080i.RawHD.MPEG2-GRP", "tv", 1080, "mpeg2", ""},
+		{"Movie.2020.RawHD.MPEG2-GRP", "tv", 1080, "mpeg2", ""},
 		{"Movie.2020.UHDTV.HEVC-GRP", "tv", 2160, "h265", ""},
 		{"Show.S01E01.HDTV.x264-GRP", "tv", 480, "h264", ""},
 		// DVD.
@@ -84,6 +85,7 @@ func TestQualityTokens(t *testing.T) {
 		// Codecs.
 		{"Movie.2020.1080p.WEB-DL.VP9-GRP", "web_dl", 1080, "vp9", ""},
 		{"Movie.2020.DVDRip.DivX-GRP", "dvd", 480, "divx", ""},
+		{"Movie - Part One - 2003 DVDip [GRP]", "dvd", 480, "", ""}, // a common typo of DVDRip
 		{"Movie.2020.1080p.BluRay.Hi10P.x264-GRP", "bluray", 1080, "h264", ""},
 		// Audio.
 		{"Movie.2020.2160p.BluRay.REMUX.HEVC.DTS-X-GRP", "remux", 2160, "h265", "dts_x"},

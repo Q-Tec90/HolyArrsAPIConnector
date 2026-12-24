@@ -94,6 +94,7 @@ type albumRef struct {
 	Year     int
 	PartID   int64
 	Included bool
+	Edition  bool // an extra edition row: its Pressing never changes
 }
 
 // albumDir is an album folder with its audio files.
@@ -151,7 +152,7 @@ func listAudio(lib, folder string, limit int) []AdoptVideo {
 			return nil
 		}
 		linked, isLink := importer.LinkedFile(p)
-		if (e.Type()&fs.ModeSymlink != 0 && !isLink) || (!isLink && !e.Type().IsRegular()) || !importer.IsAudio(filepath.Ext(p)) || len(out) >= limit {
+		if (e.Type()&fs.ModeSymlink != 0 && !isLink) || (!isLink && !e.Type().IsRegular()) || importer.IsAppleDouble(e.Name()) || !importer.IsAudio(filepath.Ext(p)) || len(out) >= limit {
 			return nil
 		}
 		fi, err := e.Info()
@@ -225,22 +226,6 @@ func matchAlbums(dirs []albumDir, artist string, refs []albumRef) ([]*albumRef, 
 		}
 	}
 	return out, scores, second
-}
-
-// pickPressing chooses the Pressing whose track count is the number of
-// audio files (by the Pressing rule among those), else by the rule alone.
-func pickPressing(ps []domain.AlbumPressing, files int, statuses []string, rule string) int {
-	var fit []domain.AlbumPressing
-	var at []int
-	for i, p := range ps {
-		if p.TrackCount == files {
-			fit, at = append(fit, p), append(at, i)
-		}
-	}
-	if i := ChoosePressing(fit, statuses, rule); i >= 0 {
-		return at[i]
-	}
-	return ChoosePressing(ps, statuses, rule)
 }
 
 // mapTrackFiles matches the audio files of an album folder to tracks with
@@ -406,7 +391,8 @@ func planMusicAdopt(ctx context.Context, db Reader, artists metadata.ArtistProvi
 		if saveErr != nil {
 			return p, saveErr
 		}
-		found, err := mbRetry(ctx, func(ctx context.Context) ([]metadata.Artist, error) { return artists.SearchArtists(ctx, e.Name()) })
+		cands, err := musicArtistCandidates(ctx, artists, lf.Path, e.Name(), ns.MusicReadTags)
+		found := cands.found
 		if err != nil {
 			if ctx.Err() != nil {
 				return p, ctx.Err()
@@ -420,9 +406,18 @@ func planMusicAdopt(ctx context.Context, db Reader, artists metadata.ArtistProvi
 		}
 		var ms []AdoptMatch
 		for _, a := range found {
-			ms = append(ms, AdoptMatch{ID: "mbid:" + a.MBID, Name: a.Name, Score: artistScore(e.Name(), a)})
+			score := artistScore(e.Name(), a)
+			if cands.tagged[a.MBID] {
+				score = 1 // the files' own tags name this artist
+			}
+			ms = append(ms, AdoptMatch{ID: "mbid:" + a.MBID, Name: a.Name, Score: score, Disambiguation: a.Disambiguation})
 		}
-		sort.SliceStable(ms, func(i, j int) bool { return ms[i].Score > ms[j].Score })
+		// The artist the files' tags name goes before one that only shares its name.
+		tagged := func(m AdoptMatch) bool { return cands.tagged[strings.TrimPrefix(m.ID, "mbid:")] }
+		sort.SliceStable(ms, func(i, j int) bool {
+			a, b := ms[i], ms[j]
+			return a.Score > b.Score || a.Score == b.Score && tagged(a) && !tagged(b)
+		})
 		if len(ms) > 4 {
 			ms = ms[:4]
 		}
@@ -438,7 +433,10 @@ func planMusicAdopt(ctx context.Context, db Reader, artists metadata.ArtistProvi
 			continue
 		}
 		mbid := strings.TrimPrefix(c.Match.ID, "mbid:")
-		a, err := mbRetry(ctx, func(ctx context.Context) (metadata.Artist, error) { return artists.Artist(ctx, mbid) })
+		a := found[0]
+		if !cands.full {
+			a, err = mbRetry(ctx, func(ctx context.Context) (metadata.Artist, error) { return artists.Artist(ctx, mbid) })
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return p, ctx.Err()
@@ -459,8 +457,7 @@ func planMusicAdopt(ctx context.Context, db Reader, artists metadata.ArtistProvi
 			}
 			refs = append(refs, r)
 		}
-		files := listAudio(lf.Path, e.Name(), maxArtistFiles)
-		dirs, loose := albumDirs(e.Name(), files)
+		files, dirs, loose := cands.listing(lf.Path, e.Name())
 		got, scores, second := matchAlbums(dirs, a.Name, refs)
 		for i, d := range dirs {
 			al := AdoptAlbum{Folder: d.name, Files: []AdoptTrackFile{}}
@@ -502,7 +499,13 @@ func planMusicAdopt(ctx context.Context, db Reader, artists metadata.ArtistProvi
 			for j, mp := range mps {
 				ps[j] = fromMetadata(mp)
 			}
-			pr := ps[pickPressing(ps, len(d.files), defs.ReleaseStatuses, defs.PressingRule)]
+			pick := pickPressing(ps, len(d.files), defs.ReleaseStatuses, defs.PressingRule)
+			if ns.MusicReadTags {
+				if k := filePressing(ps, albumFilePaths(lf.Path, d.files)); k >= 0 {
+					pick = k
+				}
+			}
+			pr := ps[pick]
 			al.Pressing, al.Tracks = pressingLabel(pr), pr.TrackCount
 			al.Files, al.Matched = mapTrackFiles(lf.Path, d.files, pressingTracks(pr), ns)
 			al.Unknown = len(al.Files) - al.Matched
@@ -533,7 +536,7 @@ func planMusicAdopt(ctx context.Context, db Reader, artists metadata.ArtistProvi
 		if err != nil {
 			return p, err
 		}
-		close := len(ms) > 1 && ms[1].Score > c.Match.Score-0.1
+		close := len(ms) > 1 && ms[1].Score > c.Match.Score-0.1 && !cands.tagged[mbid] // a tagged artist is no close call
 		switch {
 		case inLib != 0:
 			c.Status, c.Why, c.TitleID = "in_library", "this artist is already in the Library in another folder", inLib
@@ -650,7 +653,7 @@ func (s *Service) adoptAlbums(ctx context.Context, lf mediafiles.LibraryFolder, 
 	}
 	refs := make([]albumRef, len(parts))
 	for i, p := range parts {
-		refs[i] = albumRef{ID: p.SourceIDs["musicbrainz"], Name: p.Name, PartID: p.ID, Included: p.Included}
+		refs[i] = albumRef{ID: p.SourceIDs["musicbrainz"], Name: p.Name, PartID: p.ID, Included: p.Included, Edition: p.Edition() != ""}
 		if p.ReleaseDate != nil {
 			refs[i].Year = p.ReleaseDate.Year()
 		}
@@ -678,7 +681,13 @@ func (s *Service) adoptAlbums(ctx context.Context, lf mediafiles.LibraryFolder, 
 		if err != nil {
 			return err
 		}
-		if i := pickPressing(ps, len(d.files), statuses, defs.PressingRule); i >= 0 && !ps[i].Chosen {
+		tagged := false
+		if ns.MusicReadTags {
+			if tagged, err = s.followFilePressing(ctx, r.PartID, ps, albumFilePaths(lf.Path, d.files), by); err != nil {
+				return err
+			}
+		}
+		if i := pickPressing(ps, len(d.files), statuses, defs.PressingRule); !tagged && !r.Edition && i >= 0 && !ps[i].Chosen {
 			if _, err := s.SetAlbum(ctx, r.PartID, nil, ps[i].ID, by); err != nil {
 				return err
 			}
@@ -705,6 +714,13 @@ func (s *Service) adoptAlbums(ctx context.Context, lf mediafiles.LibraryFolder, 
 			tracks = append(tracks, tr)
 		}
 		files, _ := mapTrackFiles(lf.Path, d.files, tracks, ns)
+		existing, _ := mediafiles.KnownPaths(ctx, s.Store.Read(), v.ID) // on an error every format is read
+		formats := make(map[string]string, len(files))
+		for _, f := range files {
+			if f.slot != 0 && !existing[f.Path] {
+				formats[f.Path] = adoptedFormat(filepath.Join(lf.Path, filepath.FromSlash(f.Path)), strings.ToLower(path.Ext(f.Path)))
+			}
+		}
 		adopted := 0
 		err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 			for _, f := range files {
@@ -720,11 +736,15 @@ func (s *Service) adoptAlbums(ctx context.Context, lf mediafiles.LibraryFolder, 
 					continue
 				}
 				ext := strings.ToLower(path.Ext(f.Path))
-				release := d.name + " [" + adoptedFormat(filepath.Join(lf.Path, filepath.FromSlash(f.Path)), ext) + "]"
+				format := formats[f.Path]
+				if format == "" {
+					format = adoptedFormat(filepath.Join(lf.Path, filepath.FromSlash(f.Path)), ext)
+				}
+				release := d.name + " [" + format + "]"
 				file := &mediafiles.File{SlotIDs: []int64{f.slot}, VersionID: v.ID, RelativePath: f.Path, Size: f.Size, AddedAt: s.now(),
 					Quality: mediafiles.Quality{Source: strings.TrimPrefix(ext, ".")}, Languages: []string{}, MediaInfo: map[string]any{},
 					ReleaseName: &release, Origin: "adopted", PlacedBy: "none", Role: "main", State: "present"}
-				fileID, err := database.Insert(tx, "files", file, by)
+				fileID, err := mediafiles.InsertFoundTx(ctx, tx, lf.ID, file, by)
 				if err != nil {
 					return err
 				}
@@ -756,39 +776,22 @@ func (s *Service) adoptAlbums(ctx context.Context, lf mediafiles.LibraryFolder, 
 // found Files: shown, never renamed, moved or deleted, filling no Slot.
 func (s *Service) recordFoundTracks(ctx context.Context, lf mediafiles.LibraryFolder, v mediafiles.Version, known map[string]bool, by domain.Actor) (int, error) {
 	db := s.Store.Read()
-	n := 0
+	var found []*mediafiles.File
 	for _, f := range listAudio(lf.Path, v.FolderName, maxArtistFiles) {
-		if known[strings.ToLower(f.Path)] {
+		low := strings.ToLower(f.Path)
+		if known[low] {
 			continue
 		}
 		var exists int
-		// A found file passed on to another artist of this folder stays theirs.
-		_ = db.QueryRowContext(ctx, `SELECT count(*) FROM files WHERE relative_path = ? AND version_id IN (SELECT id FROM versions WHERE library_folder_id = ?)`, f.Path, lf.ID).Scan(&exists)
+		// Passed on to another artist of this folder: theirs. A removed one keeps none.
+		_ = db.QueryRowContext(ctx, `SELECT count(*) FROM files WHERE relative_path = ? AND version_id IN (SELECT id FROM versions WHERE library_folder_id = ? AND title_id IN (SELECT id FROM titles WHERE state != 'removed'))`, f.Path, lf.ID).Scan(&exists)
 		if exists > 0 {
 			continue
 		}
+		known[low] = true
 		release := strings.TrimSuffix(path.Base(f.Path), path.Ext(f.Path))
-		file := &mediafiles.File{SlotIDs: []int64{}, VersionID: v.ID, RelativePath: f.Path, Size: f.Size, AddedAt: s.now(), Languages: []string{},
-			MediaInfo: map[string]any{}, ReleaseName: &release, Origin: "found", PlacedBy: "none", Role: "main", State: "present"}
-		if err := s.Store.Write(ctx, func(tx *sql.Tx) error { _, err := database.Insert(tx, "files", file, by); return err }); err != nil {
-			return n, err
-		}
-		n++
-		known[strings.ToLower(f.Path)] = true
+		found = append(found, &mediafiles.File{SlotIDs: []int64{}, VersionID: v.ID, RelativePath: f.Path, Size: f.Size, AddedAt: s.now(), Languages: []string{},
+			MediaInfo: map[string]any{}, ReleaseName: &release, Origin: "found", PlacedBy: "none", Role: "main", State: "present"})
 	}
-	return n, nil
-}
-
-// adoptedFormat is the format word an adopted file's Release name gets: its
-// extension, or for a file that may hold either kind (.m4a, .mka, .mp4)
-// the codec read from its headers, so an ALAC library is known as lossless.
-func adoptedFormat(abs, ext string) string {
-	word := strings.ToUpper(strings.TrimPrefix(ext, "."))
-	switch ext {
-	case ".m4a", ".mka", ".mp4":
-		if info, err := mediafiles.Inspect(abs); err == nil && info.AudioWord() != "" {
-			return info.AudioWord()
-		}
-	}
-	return word
+	return s.saveFoundTracks(ctx, lf.ID, found, by)
 }

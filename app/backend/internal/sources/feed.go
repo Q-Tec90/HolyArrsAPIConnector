@@ -41,6 +41,10 @@ const (
 	SettingRefuseEarly = "refuse_early_releases"
 	SettingEarlyGrace  = "early_release_grace_hours"
 	SettingRefuseTiny  = "refuse_tiny_releases"
+	// A download whose audio lacks the Version's languages is turned down and searched again. Off unless "true".
+	SettingTurnDownAudio = "turn_down_wrong_audio"
+	// SettingNameShowsAudio refuses a Release whose name does not clearly show the Version's audio language. Off unless "true".
+	SettingNameShowsAudio = "name_shows_audio"
 
 	// SettingHoldUnknown holds a Release of unknown size or date for a person to choose in automatic searches. Off by default, so such a Release only gets a warning.
 	SettingHoldUnknown = "hold_unknown_releases"
@@ -50,6 +54,19 @@ const (
 
 	// SettingImportFloors turns the fixed least sizes at import off when set to "false".
 	SettingImportFloors = "import_size_floors"
+
+	// SettingFailedNothingPasses is what happens when a download fails, the
+	// search after it finds no other Release that passes and no copy is in
+	// place: "ask" (the default, also when unset) puts the Slot in Needs a
+	// decision; "wait" puts it back to wanted, so the feed check and the
+	// nightly search keep looking. It is shown on Settings > Downloaders.
+	SettingFailedNothingPasses = "failed_nothing_passes"
+
+	// SettingAutoDownloads set to "false" stops HolyArrs choosing any Release
+	// on its own; searches still list them for a person to choose. It is
+	// shown on Settings > Downloaders.
+	SettingAutoDownloads = "auto_downloads"
+
 	// Defaults and limits for the settings above.
 	DefaultEpisodeMinutes  = 20
 	DefaultEarlyGrace      = 24
@@ -99,8 +116,10 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 	read := 0
 	drops := newFeedDrops()
 	var showsWanted, musicWanted bool
-	musicWanted = mediafiles.KindWanted(ctx, db, "artist")
-	showsWanted = mediafiles.KindWanted(ctx, db, "show")
+	soon := s.feedSoon(ctx, now)
+	musicWanted = mediafiles.KindWanted(ctx, db, "artist", soon)
+	// A followed release group is looked for in show feeds too.
+	showsWanted = mediafiles.KindWanted(ctx, db, "show", soon) || groupsFollowed(ctx, db)
 	prepared, _ := r.TakePrepared().(*feedPrepared)
 	if prepared != nil && (prepared.fingerprint != feedSourceFingerprint(srcs) || prepared.showsWanted != showsWanted || prepared.musicWanted != musicWanted) {
 		prepared = nil
@@ -121,13 +140,14 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 			}
 			read++
 			s.recovered(ctx, src)
+			seenByTitle, err := releasesSeen(ctx, db, src.ID, answer.items)
+			if err != nil {
+				return err
+			}
 			for _, it := range answer.items {
-				seen, refused, err := releaseSeen(ctx, db, src.ID, it.Title)
-				if err != nil {
-					return err
-				}
-				if !seen {
-					all = append(all, found{src: src, item: it, keys: answer.keys, relID: refused})
+				st := seenByTitle[it.Title]
+				if !st.seen {
+					all = append(all, found{src: src, item: it, keys: answer.keys, relID: st.refused})
 				} else {
 					drops.add(src, it.Title, dropSeen)
 				}
@@ -168,20 +188,23 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 			}
 			read++
 			s.recovered(ctx, src)
+			seenByTitle, err := releasesSeen(ctx, db, src.ID, items)
+			if err != nil {
+				return err
+			}
 			for _, it := range items {
-				seen, refused, err := releaseSeen(ctx, db, src.ID, it.Title)
-				if err != nil {
-					return err
-				}
-				if !seen {
-					all = append(all, found{src: src, item: it, keys: secretValues(cl.cfg), relID: refused})
+				st := seenByTitle[it.Title]
+				if !st.seen {
+					all = append(all, found{src: src, item: it, keys: secretValues(cl.cfg), relID: st.refused})
 				} else {
 					drops.add(src, it.Title, dropSeen)
 				}
 			}
 		}
 	}
+	s.retryResting(ctx, srcs)
 	all = dedupeEach(all, func(f found) { drops.add(f.src, f.item.Title, dropSame) })
+	s.noteGroupReleases(ctx, all)
 	// Nothing to match: skip loading Slots, which at library scale costs one record per episode or track.
 	if len(all) == 0 {
 
@@ -232,7 +255,7 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 	}
 	ctxs := make(map[int64][]slotCtx, len(byTitle))
 	for titleID := range byTitle {
-		slots, err := mediafiles.LookingSlotsOfTitle(ctx, db, titleID, lookingStateNames())
+		slots, err := mediafiles.LookingSlotsOfTitle(ctx, db, titleID, lookingStateNames(), soon)
 		if err != nil {
 			return err
 		}
@@ -281,7 +304,12 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 			chosen, held, stored = chosen+c1, held+h1, stored+n
 			continue
 		}
+		judgedMovie := false
 		for _, c := range ctxs[titleID] {
+			if !slotKept(c) {
+				continue
+			}
+			judgedMovie = true
 			cands := copyTakes(c, fs)
 			for k := range cands {
 				if id := storedID[keyOf(cands[k])]; id > 0 {
@@ -289,7 +317,7 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 				}
 			}
 			if c.sl.State == mediafiles.SlotHeld && c.sl.HeldReleaseID != nil {
-				if f, ok := s.storedFound(ctx, *c.sl.HeldReleaseID); ok && c.from.takes(f.src.Tags, c.pr.Body.Tags) {
+				if f, ok := s.storedFound(ctx, *c.sl.HeldReleaseID, false); ok && c.from.takes(f.src.Tags, c.pr.Body.Tags) {
 					cands = append(cands, f)
 				}
 			}
@@ -319,7 +347,7 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 			switch {
 			case w >= 0 && vs[w].Outcome == "chosen":
 				name := cands[w].item.Title
-				if err := s.settleChosen(ctx, c.sl.ID, ids[w], name, by); errors.Is(err, ErrBusy) {
+				if err := s.settleChosen(guarded(ctx, vs[w]), c.sl.ID, ids[w], name, by); errors.Is(err, ErrBusy) {
 					continue
 				} else if err != nil {
 					return err
@@ -330,9 +358,12 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 				if s.OnChosen != nil {
 					s.OnChosen(ctx, c.sl.ID, ids[w])
 				}
-			case w >= 0 && vs[w].Outcome == "held" && (c.sl.HeldReleaseID == nil || *c.sl.HeldReleaseID != ids[w]):
+			case w >= 0 && vs[w].Outcome == "held" && (c.sl.HeldReleaseID == nil || *c.sl.HeldReleaseID != ids[w] ||
+				// The Release already held for the Slot changes kind of hold: a timed wait becomes a policy hold, or the reverse.
+				vs[w].PolicyHold != (c.sl.NextTryAt == nil)):
 				name := cands[w].item.Title
-				if err := s.settleHeld(ctx, c.sl.ID, ids[w], name, *vs[w].HoldUntil, by); errors.Is(err, ErrBusy) {
+				// A Slot left looking for a stall-held Release is quiet: the feed check finds it again each time.
+				if err := s.settleHeldFor(ctx, []int64{c.sl.ID}, ids[w], name, vs[w], by); errors.Is(err, ErrBusy) || errors.Is(err, errKeptLooking) {
 					continue
 				} else if err != nil {
 					return err
@@ -340,6 +371,11 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 				held++
 				s.addEvent(ctx, by, &jobID, c.ti.ID, c.sl.ID, EventReleaseHeld, "Feed check holding "+name, noted(map[string]any{"release_id": ids[w]}, c.note))
 				s.publish("slot", map[string]any{"id": c.sl.ID, "state": mediafiles.SlotHeld, "reason": "holding " + name})
+			}
+		}
+		if !judgedMovie {
+			for _, f := range fs {
+				drops.add(f.src, f.item.Title, dropNotKept)
 			}
 		}
 	}
@@ -363,13 +399,17 @@ func (s *Searcher) HandleFeed(ctx context.Context, r *jobs.Run) error {
 	return nil
 }
 
-// ProbeGrabHeld reports whether the scheduled held-Release Job can change a Slot. It only runs the due check that grabHeld uses, and finds nothing while the Sources part is off.
+// ProbeGrabHeld reports whether the scheduled held-Release Job can change a Slot: a held Release's wait is over, or a Slot is held only for a stall hold (grabHeld frees those). It finds nothing while the Sources part is off.
 func (s *Searcher) ProbeGrabHeld(ctx context.Context, now time.Time) (bool, any, error) {
 	if !s.on() {
 		return false, nil, nil
 	}
 	due, err := mediafiles.HeldSlotDue(ctx, s.Store.Read(), now.UTC())
-	return due, nil, err
+	if err != nil || due {
+		return due, nil, err
+	}
+	holds, err := s.stallOnlyHolds(ctx, now.UTC())
+	return len(holds) > 0, nil, err
 }
 
 // HandleGrabHeld chooses every Held Release whose wait is over.
@@ -434,7 +474,9 @@ func (s *Searcher) HandleSearchMissing(ctx context.Context, r *jobs.Run) error {
 	only, _ := r.Job.Params["kind"].(string)
 
 	// The shows and music switches apply to nightly and bulk searches. A search kept to one Title always covers its shows and music.
-	filter := missingFilter{States: states, Only: only, TitleID: int64(titleID)}
+	// A bulk search may also be kept to one Library folder, as the Library's folder filter shows it.
+	folder, _ := r.Job.Params["library_folder_id"].(float64)
+	filter := missingFilter{States: states, Only: only, TitleID: int64(titleID), Folder: int64(folder), NotWaited: s.NoDownloadWaited}
 	shows := titleID > 0 || Setting(ctx, db, SettingMissingShows) != "false"
 	music := titleID > 0 || Setting(ctx, db, SettingMissingMusic) != "false"
 
@@ -551,16 +593,17 @@ func Checks(ctx context.Context, db *sql.DB) mediafiles.Checks {
 	}
 	return mediafiles.Checks{Early: Setting(ctx, db, SettingRefuseEarly) != "false", Grace: time.Duration(grace) * time.Hour,
 		Tiny: Setting(ctx, db, SettingRefuseTiny) != "false", HoldUnknown: Setting(ctx, db, SettingHoldUnknown) == "true",
-		EpisodeMinutes: minutes}
+		EpisodeMinutes: minutes, NameShowsAudio: Setting(ctx, db, SettingNameShowsAudio) == "true"}
 }
 
 // wantedTitleRefs lists one small record per active Title that still has a Slot looking, so a feed can be matched without loading every Slot. A Title's record takes a Release when any of its copies would; copies says, by Version, how each copy picks its Sources.
 func (s *Searcher) wantedTitleRefs(ctx context.Context) ([]mediafiles.TitleRef, map[int64]copySources, error) {
-	titles, err := mediafiles.TitlesLooking(ctx, s.Store.Read(), lookingStateNames())
+	soon := s.feedSoon(ctx, time.Now().UTC())
+	titles, err := mediafiles.TitlesLooking(ctx, s.Store.Read(), lookingStateNames(), soon)
 	if err != nil {
 		return nil, nil, err
 	}
-	ruleTags, err := mediafiles.LookingRuleTags(ctx, s.Store.Read(), lookingStateNames())
+	ruleTags, err := mediafiles.LookingRuleTags(ctx, s.Store.Read(), lookingStateNames(), soon)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -578,6 +621,7 @@ func (s *Searcher) wantedTitleRefs(ctx context.Context) ([]mediafiles.TitleRef, 
 	}
 	copies := map[int64]copySources{}
 	refs := titleRefs(titles)
+	mediafiles.AddSeasonNames(ctx, s.Store.Read(), refs)
 	for i := range refs {
 		refs[i].RuleTags = ruleTags[refs[i].ID]
 		kind := titles[i].Kind
@@ -613,6 +657,7 @@ func (s *Searcher) dropUnmatched(ctx context.Context, fs []found, drops *feedDro
 		return err
 	}
 	refs := titleRefs(titles)
+	mediafiles.AddSeasonNames(ctx, s.Store.Read(), refs)
 	hasShow := slices.ContainsFunc(refs, func(r mediafiles.TitleRef) bool { return r.Kind == "show" })
 	hasArtist := slices.ContainsFunc(refs, func(r mediafiles.TitleRef) bool { return r.Kind == "artist" })
 	for _, f := range fs {
@@ -625,10 +670,11 @@ func (s *Searcher) dropUnmatched(ctx context.Context, fs []found, drops *feedDro
 	return nil
 }
 
-// storedFound turns a held Release back into a candidate. Its link is already stored without keys.
-func (s *Searcher) storedFound(ctx context.Context, id int64) (found, bool) {
+// storedFound turns a held Release back into a candidate, or with took one that
+// was just chosen. Its link is already stored without keys.
+func (s *Searcher) storedFound(ctx context.Context, id int64, took bool) (found, bool) {
 	var rel domain.Release
-	if err := database.Get(ctx, s.Store.Read(), "releases", id, &rel); err != nil || rel.State != "held" {
+	if err := database.Get(ctx, s.Store.Read(), "releases", id, &rel); err != nil || rel.State != "held" && !(took && rel.State == "chosen") {
 		return found{}, false
 	}
 	var src domain.Source
@@ -642,143 +688,8 @@ func (s *Searcher) storedFound(ctx context.Context, id int64) (found, bool) {
 	if rel.InfoHash != nil {
 		it.InfoHash = *rel.InfoHash
 	}
-	it.Languages = storedSourceLanguages(rel.Parsed)
+	it.readStored(rel.Parsed, src)
 	return found{src: src, item: it, relID: rel.ID, byID: matchedByID(rel)}, true
-}
-
-// freeFailedHeld sends Slots back to looking when the Release they wait
-// on was judged again and no longer passes. held maps each waiting Slot to
-// its Release; cands and vs are what was just judged.
-func (s *Searcher) freeFailedHeld(ctx context.Context, by domain.Actor, held map[int64]int64, cands []found, vs []mediafiles.Verdict) error {
-	freed := map[int64]bool{}
-	for _, relID := range held {
-		if freed[relID] {
-			continue
-		}
-		for k := range cands {
-			if cands[k].relID != relID || vs[k].Passed {
-				continue
-			}
-			freed[relID] = true
-			if err := s.Store.Write(ctx, func(tx *sql.Tx) error { return unholdTx(tx, relID, "Held Release no longer passes", by) }); err != nil {
-				return err
-			}
-			break
-		}
-	}
-	return nil
-}
-
-// grabHeld chooses the Held Releases whose wait is over and returns how many Slots were settled.
-func (s *Searcher) grabHeld(ctx context.Context, by domain.Actor, jobID *int64, now time.Time) (int, error) {
-	slots, err := mediafiles.HeldSlotsDue(ctx, s.Store.Read(), now)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	done := map[int64]bool{}
-	for _, sl := range slots {
-		if done[sl.ID] {
-			continue
-		}
-		var rel domain.Release
-		if err := database.Get(ctx, s.Store.Read(), "releases", *sl.HeldReleaseID, &rel); err != nil {
-			continue
-		}
-		// The Release stopped waiting without this Slot (chosen for another, or passed over): its Slots go back to looking.
-		if rel.State != "held" {
-			_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
-				if st, err := releaseStateTx(tx, rel.ID); err != nil || st == "held" {
-					return err
-				}
-				return unholdTx(tx, rel.ID, "Held Release is no longer waiting", by)
-			})
-			continue
-		}
-		// The files turned out to be a program during the wait: refuse the Release and send its Slots back to looking.
-		if s.dangerousRel(ctx, rel) {
-
-			_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
-
-				// Only while it is still held, since a person may have chosen it meanwhile.
-				n, err := refuseHeldDangerousTx(tx, rel.ID, now, by)
-				if err != nil || n == 0 {
-					return err
-				}
-				return unholdTx(tx, rel.ID, "not sent: "+dangerousWhy, by)
-			})
-			done[sl.ID] = true
-			continue
-		}
-
-		// The show's year or names changed during the wait, or the Release waited from before the year was checked.
-		if s.heldShowMiss(ctx, sl, rel) {
-			_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
-				if err := passOverHeldReleaseTx(tx, rel.ID, by); err != nil {
-					return err
-				}
-				return unholdTx(tx, rel.ID, "Held Release no longer passes", by)
-			})
-			done[sl.ID] = true
-			continue
-		}
-		if !s.heldStillTaken(ctx, sl.ID, rel) {
-			s.dropHeldNotTaken(ctx, sl.ID, rel, by)
-			done[sl.ID] = true
-			continue
-		}
-
-		// A season pack or album held for several Slots is chosen for all on its pick list that still hold it.
-		// A Release with no pick list (one left waiting by an older build) is chosen for every due Slot of this Version that holds it.
-		// A Slot missing from a list that names others is chosen alone.
-		pick := []int64{sl.ID}
-		many := PickSlots(rel)
-		listed, _ := rel.Verdict["pick_slot_ids"].([]any)
-		if len(many) > 1 && slices.Contains(many, sl.ID) || len(listed) == 0 {
-			pick = pick[:0]
-			for _, o := range slots {
-				if o.HeldReleaseID != nil && *o.HeldReleaseID == rel.ID && (slices.Contains(many, o.ID) || len(listed) == 0 && o.VersionID == sl.VersionID) {
-					pick = append(pick, o.ID)
-				}
-			}
-		}
-		for _, id := range pick {
-			done[id] = true
-		}
-		if err := s.settleChosenMany(ctx, pick, rel.ID, rel.Name, by); errors.Is(err, ErrBusy) {
-			continue
-		} else if err != nil {
-			return n, err
-		}
-		n++
-		titleID, _ := mediafiles.ItemTitleID(ctx, s.Store.Read(), sl.ItemID)
-		for _, id := range pick {
-			s.addEvent(ctx, by, jobID, titleID, id, EventReleaseChosen, "Wait over, chose "+rel.Name, map[string]any{"release_id": rel.ID, "was_held": true})
-			s.publish("slot", map[string]any{"id": id, "state": mediafiles.SlotChosen, "reason": "chose " + rel.Name})
-		}
-		if s.OnChosen != nil {
-			s.OnChosen(ctx, sl.ID, rel.ID)
-		}
-	}
-	return n, nil
-}
-
-// freeUnfilledHeld sends a waiting Slot back to looking when the Release it
-// waits on was judged again, still passes, but no longer fills that Slot.
-// held maps each waiting Slot to its Release; cands and vs are what was just judged.
-func (s *Searcher) freeUnfilledHeld(ctx context.Context, by domain.Actor, held map[int64]int64, cands []found, vs []mediafiles.Verdict) error {
-	for slotID, relID := range held {
-		for k := range cands {
-			if cands[k].relID != relID || !vs[k].Passed || slices.Contains(vs[k].SlotIDs, slotID) {
-				continue
-			}
-			if err := s.Store.Write(ctx, func(tx *sql.Tx) error { return unholdTx(tx, relID, "Held Release no longer fills this", by, slotID) }); err != nil {
-				return err
-			}
-			break
-		}
-	}
-	return nil
 }
 
 // movieOut returns a movie's first known release day: cinema, digital or disc.
@@ -790,6 +701,24 @@ func movieOut(t mediafiles.Title) *time.Time {
 		}
 	}
 	return first
+}
+
+// feedSoon is how far ahead a feed check looks at episodes not out yet: a
+// release posted up to the early-release grace before the air time is
+// caught, as the early check still lets it pass. With that check off, or no
+// grace, nothing not out yet is looked at ("" matches no air time).
+func (s *Searcher) feedSoon(ctx context.Context, now time.Time) string {
+	c := Checks(ctx, s.Store.Read())
+	if !c.Early || c.Grace <= 0 {
+		return ""
+	}
+	return database.FormatTime(now.Add(c.Grace))
+}
+
+// slotKept says whether a Slot's copy is still wanted: its Title is kept up
+// to date and mediafiles.SlotKept keeps the Slot.
+func slotKept(c slotCtx) bool {
+	return c.ti.KeepUpToDate && mediafiles.SlotKept(c.sl, c.it.KeepUpToDate, c.ver.KeepUpToDate)
 }
 
 // lookingStateNames is lookingStates as the strings the store compares with.

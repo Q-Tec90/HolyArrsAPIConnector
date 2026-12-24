@@ -321,6 +321,10 @@ func TestEpisodeBetterCopyReplacesOld(t *testing.T) {
 	if sl := w.slot(t, 1); sl.FileID == nil || *sl.FileID == oldID {
 		t.Fatalf("slot %+v", sl)
 	}
+	es, _, _ := w.s.Events(ctx, database.EventFilter{Kinds: []string{"import_done"}})
+	if len(es) != 1 || es[0].Data["upgraded"] != true || es[0].Data["old_release"] != old || es[0].Data["old_size"] == nil {
+		t.Fatalf("import event %v", es)
+	}
 }
 
 func TestShowImportResumesAfterCrash(t *testing.T) {
@@ -598,5 +602,133 @@ func TestShowImportReleaseNumbers(t *testing.T) {
 		if f := w.file(t, *sl.FileID); f.RelativePath != want || len(f.SlotIDs) != 1 || f.SlotIDs[0] != w.slots[n] {
 			t.Fatalf("E%d file %+v, want %s", n, f, want)
 		}
+	}
+}
+
+// A show download every episode of which was refused names itself, so it can
+// leave its Downloader; one that placed an episode keeps it.
+func TestRefusedShowDownloadNamesItself(t *testing.T) {
+	w := showSetup(t, []int{1}, "Copper.Valley.S01E01.720p.WEB.H264-HOLYARRS.mkv")
+	var gone []int64
+	im := &Importer{Store: w.s, OnDownloadRejected: func(_ context.Context, id int64) { gone = append(gone, id) }}
+	imp, err := im.Import(context.Background(), w.dlID, false, domain.System)
+	if err != nil || imp.State != "rejected" {
+		t.Fatalf("%v %+v", err, imp)
+	}
+	if len(gone) != 1 || gone[0] != w.dlID {
+		t.Fatalf("OnDownloadRejected %v, want [%d]", gone, w.dlID)
+	}
+	w = showSetup(t, []int{1, 2}, ep(1), "Copper.Valley.S01E02.720p.WEB.H264-HOLYARRS.mkv")
+	gone = nil
+	im = &Importer{Store: w.s, OnDownloadRejected: func(_ context.Context, id int64) { gone = append(gone, id) }}
+	if imp, err := im.Import(context.Background(), w.dlID, false, domain.System); err != nil || imp.State != "partly_done" || len(gone) != 0 {
+		t.Fatalf("%v %+v %v", err, imp, gone)
+	}
+}
+
+// A pack still downloading its other episodes keeps its download even when
+// the episode that arrived was refused.
+func TestRefusedEpisodeOfAPackStillArrivingKeepsTheDownload(t *testing.T) {
+	low := "Copper.Valley.S01E01.720p.WEB.H264-HOLYARRS.mkv"
+	w := showSetup(t, []int{1, 2}, low, ep(2), ep(3), ep(4))
+	packWindowDownload(t, w, 0.4)
+	editPack(t, w, func(seen []domain.SeenFile, pack []domain.PackFile) {
+		seen[0].Name, pack[0].Name = packName+"/"+low, packName+"/"+low
+	})
+	var gone []int64
+	im := &Importer{Store: w.s, OnDownloadRejected: func(_ context.Context, id int64) { gone = append(gone, id) }}
+	imp, err := im.Import(context.Background(), w.dlID, false, domain.System)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sl := w.slot(t, 1); sl.State != mediafiles.SlotRejected {
+		t.Fatalf("E01 %+v (import %s)", sl, imp.State)
+	}
+	if len(gone) != 0 {
+		t.Fatalf("a pack still arriving was named for removal: %v", gone)
+	}
+}
+
+// A refused download that seemed not to hold one of the asked episodes is
+// kept: that file may be there under an odd name, for an import by hand.
+func TestRefusedShowDownloadMissingAnEpisodeIsKept(t *testing.T) {
+	w := showSetup(t, []int{1, 3}, "Copper.Valley.S01E01.720p.WEB.H264-HOLYARRS.mkv", ep(2))
+	var gone []int64
+	im := &Importer{Store: w.s, OnDownloadRejected: func(_ context.Context, id int64) { gone = append(gone, id) }}
+	imp, err := im.Import(context.Background(), w.dlID, false, domain.System)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imp.State != "rejected" || len(gone) != 0 {
+		t.Fatalf("import %s, named for removal %v", imp.State, gone)
+	}
+}
+
+// A pack with one more episode than the show has (a split finale, a bonus):
+// the extra file is left alone, the History line names it, and the download
+// is not settled, so no cleanup removes the only copy (#2571).
+func TestPackExtraEpisodeHoldsTheDownload(t *testing.T) {
+	extra := "Copper.Valley.S01E05.1080p.WEB.H264-HOLYARRS.mkv"
+	extra2 := "Copper.Valley.S01E06.1080p.WEB.H264-HOLYARRS.mkv"
+	w := showSetup(t, []int{1, 2, 3, 4}, ep(1), ep(2), ep(3), ep(4), extra, extra2)
+	ctx := context.Background()
+	imp, err := (&Importer{Store: w.s}).Import(ctx, w.dlID, false, domain.System)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marked bool
+	for _, st := range imp.Plan {
+		if filepath.Base(st.SourceFile) == extra {
+			marked = st.Method == "skip" && st.Unmatched
+		}
+	}
+	if !marked {
+		t.Fatalf("the extra file is not marked unmatched: %+v", imp.Plan)
+	}
+	if imp.State != "partly_done" {
+		t.Fatalf("state %s: a file nobody took must not read as done", imp.State)
+	}
+	left, err := mediafiles.UnmatchedWaiting(ctx, w.s.Read(), []int64{w.dlID})
+	if err != nil || len(left[w.dlID]) != 2 || left[w.dlID][0] != extra || left[w.dlID][1] != extra2 {
+		t.Fatalf("waiting %v %v", left, err)
+	}
+	// One placed by hand later, linked to the download (its own newest import):
+	// the other still holds it; once both are placed the hold ends.
+	if err := w.s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO imports (download_id, kind, state, plan, mode, result, from_path, created_at, updated_at, created_by, updated_by)
+			SELECT download_id, kind, 'done', '[]', 'by_hand', json_array(json_object('source_file', json_extract(st.value, '$.source_file'), 'outcome', 'placed')),
+				from_path, created_at, updated_at, created_by, updated_by
+			FROM imports, json_each(imports.plan) st WHERE imports.id = ? AND json_extract(st.value, '$.unmatched') = 1
+			AND json_extract(st.value, '$.source_file') LIKE ?`, imp.ID, "%"+extra)
+		if err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := mediafiles.UnmatchedWaiting(ctx, w.s.Read(), []int64{w.dlID}); len(left[w.dlID]) != 1 || left[w.dlID][0] != extra2 {
+		t.Fatalf("after one by hand: %v", left)
+	}
+	if err := w.s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO imports (download_id, kind, state, plan, mode, result, from_path, created_at, updated_at, created_by, updated_by)
+			SELECT download_id, kind, 'done', '[]', 'by_hand', json_array(json_object('source_file', json_extract(st.value, '$.source_file'), 'outcome', 'placed')),
+				from_path, created_at, updated_at, created_by, updated_by
+			FROM imports, json_each(imports.plan) st WHERE imports.id = ? AND json_extract(st.value, '$.unmatched') = 1
+			AND json_extract(st.value, '$.source_file') LIKE ?`, imp.ID, "%"+extra2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := mediafiles.UnmatchedWaiting(ctx, w.s.Read(), []int64{w.dlID}); len(left) != 0 {
+		t.Fatalf("still held after it was placed by hand: %v", left)
+	}
+	var summary string
+	_ = w.s.ReadEvents().QueryRow("SELECT summary FROM events WHERE kind LIKE 'import_%' ORDER BY id DESC LIMIT 1").Scan(&summary)
+	if !strings.Contains(summary, extra) || !strings.Contains(summary, extra2) {
+		t.Errorf("History line %q does not name the file", summary)
+	}
+	if _, err := os.Stat(filepath.Join(w.dl, packName, extra2)); err != nil {
+		t.Error("the extra file was touched")
 	}
 }

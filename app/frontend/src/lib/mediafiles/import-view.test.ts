@@ -32,6 +32,12 @@ describe('sortFolders', () => {
 	it('puts the folders to check first, then by title, and the ones left alone last', () => {
 		expect(sortFolders([owned, heat, notes, amelie, alien]).map((x) => x.folder)).toEqual(['Alien (1979)', 'Amelie', 'Notes', 'Heat (1995)', 'Coco (2017)']);
 	});
+	it('lists the unsure folders from the surest match down, a folder with no match last of them', () => {
+		const mid = f('Zed', { status: 'unsure', match: { tmdb_id: '1', name: 'Zed', year: 2000, score: 0.7 } });
+		const low = f('Aaa', { status: 'unsure', match: { tmdb_id: '2', name: 'Aaa', year: 2000, score: 0.55 } });
+		const none = f('Mmm', { status: 'unsure' });
+		expect(sortFolders([none, low, mid, amelie, alien]).map((x) => x.folder)).toEqual(['Alien (1979)', 'Amelie', 'Zed', 'Aaa', 'Mmm']);
+	});
 	it('does not change the list it is given', () => {
 		const list = [heat, alien];
 		sortFolders(list);
@@ -75,6 +81,10 @@ describe('pickedOf and matchOptions', () => {
 		expect(matchOptions(dup, '1')).toEqual([{ value: '1', label: 'X (2000) · 100%' }]);
 		expect(matchOptions(amelie, '99', { '99': { name: 'Amélie Two', year: 2020 } }).map((o) => o.label)).toEqual(['Amélie (2001) · 85%', 'Amelia (2009) · 50%', 'Amélie Two (2020)']);
 		expect(matchOptions(notes, undefined)).toEqual([]);
+	});
+	it('tells same-name artists apart by their disambiguation (#741)', () => {
+		const twin = f('Twin', { match: { id: 'mbid:a1', tmdb_id: '', name: 'Twin', year: 0, score: 1, disambiguation: 'UK punk band' }, others: [{ id: 'mbid:a2', tmdb_id: '', name: 'Twin', year: 0, score: 1, disambiguation: 'US rapper' }, { id: 'mbid:a3', tmdb_id: '', name: 'Twin', year: 0, score: 1 }] });
+		expect(matchOptions(twin, 'mbid:a1').map((o) => o.label)).toEqual(['Twin (UK punk band) · 100%', 'Twin (US rapper) · 100%', 'Twin · 100%']);
 	});
 });
 

@@ -8,12 +8,11 @@
 	import ProgressBar from '#lib/ui/ProgressBar.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
+	import Field from '#lib/ui/Field.svelte';
 	import type { MenuItem } from '#lib/ui/Menu.svelte';
 	import { densityLabels, loadDensity, loadPosterSize, posterLabels, saveDensity, savePosterSize, type Density, type PosterSize } from '#lib/ui/library-art.ts';
-	import { reaskWhileFilling } from '#lib/music/index.ts';
 	import { DlFind } from '#lib/downloads/index.ts';
-	import { ImportList, ImportToolbar, adoptInParts, askThrough, canAdopt, cutFromJobs, cutKeyOf, cutsGone, findCut, findKept, holdWhile, importKey, itemsAreFiles, foldersThenNotes, jobForgotten, notesThenLocks, scansGone, staleCuts, keepAsking, partEnd, lookFail, quiet, scanEnd, scanFromFirstLeft, throughNow, type Cut, type PartResult, LibraryToolPage, PosterLightbox, TidyFolders, choices, fileName, findFolders, followJob, scanCount, waitOf, matchKey, canTick, pickedOf, readImportView, showIdOf, sortFolders, startPicks, statusCounts, statusLabel, tickCounts, type AdoptCandidate, type AdoptPlan, type AdoptResult, type ImportFilter, type ImportView, type JobView, type Named } from '#lib/mediafiles/index.ts';
-	import type { LookupArtist } from '#lib/music/index.ts';
+	import { ImportList, ImportToolbar, adoptInParts, askThrough, canAdopt, cutFromJobs, cutKeyOf, cutsGone, findCut, findKept, holdWhile, importKey, itemsAreFiles, foldersThenNotes, jobForgotten, notesThenLocks, scansGone, staleCuts, keepAsking, partEnd, lookFail, quiet, scanEnd, scanFromFirstLeft, throughNow, type Cut, type PartResult, LibraryToolPage, PosterLightbox, TidyFolders, choices, fileName, findFolders, finished, followJob, throughJobs, scanCount, waitOf, lookupIdHint, lookupMatches, matchKey, canTick, pickedOf, readImportView, showIdOf, sortFolders, startPicks, statusCounts, statusLabel, tickCounts, type AdoptCandidate, type AdoptPlan, type AdoptResult, type ImportFilter, type ImportView, type JobView, type Named } from '#lib/mediafiles/index.ts';
 	import { onDestroy, onMount } from 'svelte';
 	import { beforeNavigate } from '$app/navigation';
 	import { to } from '#lib/core/paths.ts';
@@ -22,11 +21,12 @@
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import { session } from '#lib/core/session.svelte.ts';
 	import { views as savedViews } from '#lib/core/views.svelte.ts';
-	import type { LibraryFolder, LookupMovie } from '#lib/core/types.ts';
+	import type { LibraryFolder } from '#lib/core/types.ts';
 	import { unit } from '#lib/mediafiles/index.ts';
-	import type { LookupShow } from '#lib/core/types.ts';
 	import { appLocale, ltr, t } from '#lib/core/i18n/i18n.svelte.ts';
+	import { seasonChoices } from '#lib/shows/index.ts';
 	import { serverWords } from '#lib/core/i18n/server-words.ts';
+	import { savedDefaults, type TitleDefaults } from '#lib/mediafiles/index.ts';
 
 	let folders = $state<LibraryFolder[]>([]);
 	let loaded = $state(false);
@@ -44,9 +44,13 @@
 	let adopting = $state(false);
 	// Follow what is brought in: it goes on my calendar (ticked by default).
 	let followAll = $state(true);
+	// The episodes a show brought in searches while missing: by default only what airs from now on.
+	let seasonsAll = $state('future');
 	let results = $state<PartResult[] | null>(null);
 	// A large selection goes in parts: how many folders are through so far.
 	let sent = $state<{ done: number; total: number } | null>(null);
+	// Every part is with the server: it goes on with this page closed, so leaving stops nothing.
+	let handed = $state(false);
 	// A large folder scanned in parts: where the next scan starts, kept after adopting.
 	let restFrom = $state('');
 	// Where this scan began, and where a scan reaches the first folder that did not go through.
@@ -147,6 +151,15 @@
 
 	/** The kind of the picked Library folder: movies, shows or music. */
 	const kind = $derived<'movie' | 'show' | 'music'>(plan?.kind ?? folderKind(folders.find((f) => f.id === folderId)?.kind));
+	// The import page adds one choice of its own after Future: the episodes on disk keep getting better copies too.
+	const importSeasons: [string, string, string][] = $derived(
+		seasonChoices.flatMap((c) => (c[0] === 'future' ? [c, ['have', t('library.import.seasonsHave'), t('library.import.seasonsHaveHelp')] as [string, string, string]] : [c]))
+	);
+	// A look-only folder is never searched, so it has no season choice to make.
+	const lookOnly = $derived(!!folders.find((f) => f.id === (plan?.library_folder_id ?? folderId))?.look_only);
+	// The saved Movies and TV default: with Keep up to date off, imported titles come in off, and the page says so.
+	let titleDefaults = $state<TitleDefaults | null>(null);
+	const keepOff = $derived(!lookOnly && (kind === 'movie' || (kind === 'show' && seasonsAll !== 'have')) && titleDefaults?.[kind].keep_up_to_date === false);
 	const word = $derived(kind === 'show' ? 'show' : kind === 'music' ? 'artist' : 'movie');
 	/** The picked Library folder keeps movies as files right in it. */
 	const flat = $derived(plan ? itemsAreFiles(plan) : kind === 'movie' && !!folders.find((f) => f.id === folderId)?.flat);
@@ -159,6 +172,7 @@
 	const running = $derived(!!job && !['done', 'failed', 'cancelled'].includes(job.State));
 	const okCount = $derived(results ? results.filter((r) => r.title_id && !r.error).length : 0);
 	const unknownCount = $derived(results ? results.filter((r) => r.notKnown).length : 0);
+	const extraCount = $derived(results ? results.filter((r) => r.extra_copies).length : 0);
 	// Folders the metadata server did not answer for: all of them, or how many.
 	const fail = $derived(plan ? lookFail(plan.folders) : null);
 
@@ -226,6 +240,7 @@
 		}
 	}
 	onMount(async () => {
+		void savedDefaults.load().then((d) => (titleDefaults = d), () => {});
 		let was: Cut | null = null;
 		let sc: { lf: number; job: number; from?: string } | null = null;
 		let scKey = '';
@@ -252,7 +267,9 @@
 			// A part the server no longer knows: how far it got cannot be told, so the note goes.
 			// A part not answered this time: the note stays as it is for the next visit, and this tab never clears it.
 			const note = cutFromJobs(was, jobs);
-			if (note === undefined) wasKey = '';
+			// Parts still with the server go on without this page: the page follows them again.
+			if (note !== undefined && jobs.some((j) => j && !finished(j))) void watchHanded(was, jobs);
+			else if (note === undefined) wasKey = '';
 			else if (!note) noteCut(null);
 			else if (folders.some((f) => f.id === was?.lf)) {
 				cut = { ...note, lf: was.lf };
@@ -280,14 +297,47 @@
 	onDestroy(() => {
 		gone = true;
 		// A sign-in that ended somewhere else (another tab) takes the page away without a page change of its own.
-		if (adopting && session.s.state !== 'signed_in') signedOut();
+		if (adopting && !handed && session.s.state !== 'signed_in') signedOut();
 	});
 	beforeNavigate((nav) => {
-		if (!adopting || nav.willUnload) return;
+		if (!adopting || handed || nav.willUnload) return;
 		if (session.s.state !== 'signed_in') return signedOut();
 		if (!confirm(t(importKey('leaveAsk', flat)))) nav.cancel();
 		else noteWhy('left');
 	});
+
+	// An import handed to the server before this page opened: shown until its parts finish, then
+	// told like one this page sent. A part not answered this time leaves the note for the next visit.
+	async function watchHanded(c: Cut, first: (JobView | null | undefined)[]) {
+		adopting = handed = true;
+		folderId = c.lf;
+		// Held like a sending tab's, so other tabs leave this note be while it is followed here.
+		const free = holdWhile(navigator.locks, wasKey);
+		let jobs = first;
+		try {
+			while (!gone && jobs.some((j) => j && !finished(j))) {
+				sent = { done: throughJobs(jobs), total: c.total };
+				await new Promise((r) => setTimeout(r, 3000));
+				// A poll not answered keeps what was last heard, so one blip never ends the watch.
+				const was = jobs;
+				jobs = await Promise.all(c.jobs.map((id, k) => api.get<JobView>(`/jobs/${id}`).catch((e) => (jobForgotten(e) ? null : was[k]))));
+			}
+			if (gone) return;
+			const note = cutFromJobs(c, jobs);
+			if (note === undefined) return;
+			if (note) {
+				cut = { ...note, lf: c.lf };
+				return;
+			}
+			noteCut(null);
+			const n = jobs.flatMap((j) => (j?.Result?.results as AdoptResult[] | undefined) ?? []).filter((x) => x.title_id && !x.error).length;
+			toasts.push(t(n === 1 ? 'library.import.adoptedOne' : 'library.import.adoptedMany', { n: n.toLocaleString(appLocale()), word: w, words: ws }), n ? 'ok' : 'info', { body: t('library.import.noFileMoved') });
+		} finally {
+			free();
+			adopting = handed = false;
+			sent = null;
+		}
+	}
 
 	function follow(id: number) {
 		return followJob(
@@ -371,31 +421,19 @@
 		term = f.parsed_name + (f.parsed_year ? ` ${f.parsed_year}` : '');
 		found = [];
 		lookError = '';
+		// The folder name is already in the box: search it straight away.
+		void lookup();
 	}
 
-	async function lookup(e: SubmitEvent) {
-		e.preventDefault();
+	async function lookup(e?: SubmitEvent) {
+		e?.preventDefault();
 		if (!term.trim()) return;
 		looking = true;
 		lookError = '';
 		try {
-			if (kind === 'music') {
-				const ask = () => api.get<{ artists: LookupArtist[]; pending?: boolean }>(`/artists/lookup?term=${encodeURIComponent(term.trim())}`);
-				// A name never searched before answers "pending" while the search runs: ask again quietly.
-				const artists = (await reaskWhileFilling(await ask(), ask, () => {})).artists;
-				found = artists.map((a) => ({ key: `mbid:${a.mbid}`, name: a.disambiguation ? `${a.name} (${a.disambiguation})` : a.name, poster: a.image, title_id: a.title_id }));
-				if (!found.length) lookError = t('library.import.nothingFound', { id: 'mbid:<id>' });
-			} else if (kind === 'show') {
-				const shows = (await api.get<{ shows: LookupShow[] }>(`/shows/lookup?term=${encodeURIComponent(term.trim())}`)).shows;
-				found = shows.map((s) => ({ key: showIdOf(s), name: s.name, year: s.year, poster: s.poster, title_id: s.title_id })).filter((s) => s.key);
-				if (!found.length) lookError = t('library.import.nothingFound', { id: 'tvdb:<id>' });
-			} else {
-				const m = term.trim().match(/^(.*?)\s+\(?((?:19|20)\d\d)\)?$/);
-				const ask = m ? `term=${encodeURIComponent(m[1])}&year=${m[2]}` : `term=${encodeURIComponent(term.trim())}`;
-				const movies = (await api.get<{ movies: LookupMovie[] }>(`/titles/lookup?${ask}`)).movies;
-				found = movies.map((x) => ({ key: x.ids.tmdb ?? '', name: x.name, year: x.year, poster: x.poster, title_id: x.title_id })).filter((x) => x.key);
-				if (!found.length) lookError = t('library.import.nothingFound', { id: 'tmdb:<id>' });
-			}
+			const of = kind === 'music' ? 'artist' : kind;
+			found = (await lookupMatches(of, term)).map((m) => (of === 'movie' ? { ...m, key: m.key.replace('tmdb:', '') } : m));
+			if (!found.length) lookError = t('library.import.nothingFound', { id: lookupIdHint[of] });
 		} catch (err) {
 			lookError = message(err);
 		} finally {
@@ -430,20 +468,23 @@
 			const all = await adoptInParts(
 				picks,
 				async (part) => {
-					const r = await answered(api.post<{ job_id: number }>(`/library-folders/${lf}/adopt`, { folders: part, follow: followAll }));
+					const r = await answered(api.post<{ job_id: number }>(`/library-folders/${lf}/adopt`, { folders: kind === 'show' && !lookOnly ? part.map((c) => ({ ...c, seasons: seasonsAll })) : part, follow: followAll }));
 					if (track) noteCut({ ...track, jobs: [...track.jobs, r.job_id] }, track.why === 'closed');
 					// The server took the part: from here a lost answer means "not known", never "not sent".
-					const end = await keepAsking(() => follow(r.job_id), () => gone);
-					const { res, fail } = partEnd(end, (m) => serverWords(m) || t('library.import.adoptUnfinished'));
-					if (fail && !partFail) partFail = fail;
-					return res;
+					return async () => {
+						const end = await keepAsking(() => follow(r.job_id), () => gone);
+						const { res, fail } = partEnd(end, (m) => serverWords(m) || t('library.import.adoptUnfinished'));
+						if (fail && !partFail) partFail = fail;
+						return res;
+					};
 				},
 				{ unknown: t('library.import.resultUnknown'), notSent: t('library.import.notSentRest') },
 				(done, total) => {
 					sent = { done, total };
 					job = null;
 				},
-				() => gone || lost
+				() => gone || lost,
+				() => (handed = true)
 			);
 			if (lost) signedOut();
 			if (gone || lost) return;
@@ -468,6 +509,7 @@
 		} finally {
 			free();
 			adopting = false;
+			handed = false;
 			job = null;
 			sent = null;
 		}
@@ -480,7 +522,7 @@
 	}
 </script>
 
-<svelte:window onbeforeunload={(e) => { if (adopting) e.preventDefault(); }} onpagehide={() => { if (adopting && track) noteCut(track, false); }} />
+<svelte:window onbeforeunload={(e) => { if (adopting && !handed) e.preventDefault(); }} onpagehide={() => { if (adopting && track) noteCut(track, false); }} />
 
 <svelte:head><title>{t('library.import.title')} · HolyArrs</title></svelte:head>
 
@@ -517,7 +559,7 @@
 			{@const through = throughNow(sent, scanCount(job?.ProgressNote))}
 			<div aria-live="polite" data-testid="adopt-progress">
 				<div class="bar"><ProgressBar value={sent.total ? (through / sent.total) * 100 : 0} label={t('library.import.progress')} /></div>
-				<p class="xs muted">{t('library.import.adoptCount', { done: through.toLocaleString(appLocale()), total: sent.total.toLocaleString(appLocale()) })} {t('library.import.keepOpen')}</p>
+				<p class="xs muted">{t('library.import.adoptCount', { done: through.toLocaleString(appLocale()), total: sent.total.toLocaleString(appLocale()) })} {t(handed ? 'library.import.closeOk' : 'library.import.keepOpen')}</p>
 				{#if waiting}<p class="xs muted" role="status" data-testid="adopt-waiting">{t('library.import.waiting', { left: waiting.left.toLocaleString(appLocale()), min: waiting.min.toLocaleString(appLocale()) })}</p>{/if}
 			</div>
 		{:else if running}
@@ -535,7 +577,8 @@
 		<section class="tp-sheet tp-pad" aria-labelledby="h-done" data-testid="adopt-results">
 			<h2 id="h-done" class="h2">{t('library.import.done')}</h2>
 			<p class="small">{t(okCount === 1 ? 'library.import.nowOne' : 'library.import.nowMany', { n: okCount.toLocaleString(appLocale()), word: w, words: ws })}</p>
-			{#if results.length > okCount + unknownCount}<p class="small bad-text" data-testid="adopt-not-count">{t('library.import.notCount', { n: (results.length - okCount - unknownCount).toLocaleString(appLocale()) })}</p>{/if}
+			{#if results.length > okCount + unknownCount + extraCount}<p class="small bad-text" data-testid="adopt-not-count">{t('library.import.notCount', { n: (results.length - okCount - unknownCount - extraCount).toLocaleString(appLocale()) })}</p>{/if}
+			{#if extraCount}<p class="small" data-testid="adopt-extra-count">{t('library.import.extraCount', { n: extraCount.toLocaleString(appLocale()) })}</p>{/if}
 			{#if unknownCount}<p class="small" data-testid="adopt-unknown-count">{t('library.import.unknownCount', { n: unknownCount.toLocaleString(appLocale()) })}</p>{/if}
 			{#if retryFrom !== null}<p class="small" data-testid="adopt-left">{t(importKey('leftHint', flat))}</p>{/if}
 			<ul class="list">
@@ -554,6 +597,8 @@
 							{/if}
 						{:else if r.notKnown}
 							<span class="small">{t('library.import.resultUnknown')}</span>
+						{:else if r.extra_copies}
+							<span class="small" data-testid="adopt-extra">{serverWords(r.error)}</span>
 						{:else}
 							<span class="small bad-text">{t('library.import.notAdopted', { why: serverWords(r.error) ?? '' })}</span>
 						{/if}
@@ -602,6 +647,16 @@
 				</div>
 			{/if}
 			<div class="row end">
+				{#if kind === 'show' && !lookOnly}
+					<Field id="import-seasons" style="flex: 1 1 100%" label={t('requests.addShow.seasons')} hint={importSeasons.find(([v]) => v === seasonsAll)?.[2]}>
+						<select id="import-seasons" class="input" bind:value={seasonsAll} disabled={adopting} aria-describedby="import-seasons-hint" data-testid="import-seasons">
+							{#each importSeasons as [v, l] (v)}<option value={v}>{l}</option>{/each}
+						</select>
+					</Field>
+				{/if}
+				{#if keepOff}
+					<p class="small muted" style="flex: 1 1 100%; margin: 0" data-testid="import-keep-off"><Words key="library.import.keepOff" links={{ a: to('/settings/title-defaults') }} /></p>
+				{/if}
 				<label class="checkline follow-all" data-testid="follow-box">
 					<input type="checkbox" bind:checked={followAll} disabled={adopting} />
 					<span><b>{t('library.import.follow')}</b><br /><span class="hint">{t('library.import.followHint')}</span></span>
@@ -698,7 +753,7 @@
 		flex-wrap: wrap;
 		gap: var(--s-2);
 	}
-	select.input { min-height: 40px; border-radius: 12px; border-color: color-mix(in srgb, var(--text) 10%, transparent); background: color-mix(in srgb, var(--text) 5%, transparent); font: 400 14.5px/1.3 var(--font-ui); }
+	select.input { min-height: 40px; border-radius: var(--r-card); border-color: color-mix(in srgb, var(--text) 10%, transparent); background: color-mix(in srgb, var(--text) 5%, transparent); font: 400 14.5px/1.3 var(--font-ui); }
 	@media (pointer: coarse) { select.input { min-height: 44px; } }
 	.look .input {
 		flex: 1 1 200px;

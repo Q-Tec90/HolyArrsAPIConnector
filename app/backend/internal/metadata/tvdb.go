@@ -334,7 +334,7 @@ func (d *TVDB) Show(ctx context.Context, id string) (Show, error) {
 				ep.Absolute = 0
 			}
 			if e.Aired != nil {
-				ep.AirDate, ep.AirDay = dayEnd(*e.Aired)
+				ep.AirDate, ep.AirDay = dayStart(*e.Aired)
 			}
 			out.Episodes = append(out.Episodes, ep)
 		}
@@ -342,8 +342,53 @@ func (d *TVDB) Show(ctx context.Context, id string) (Show, error) {
 			break
 		}
 	}
+	if sd.Language != "eng" {
+		d.englishEpisodeNames(ctx, v, out.Episodes)
+	}
 	out.finish()
 	return out, nil
+}
+
+// englishEpisodeNames swaps each episode's name for its English one. TVDB's
+// default list names episodes in the show's original language, so a Japanese
+// show's files were renamed in Japanese while the show itself is named in
+// English. An episode with no English name keeps its own, and when the
+// English list fails every episode keeps its name.
+func (d *TVDB) englishEpisodeNames(ctx context.Context, id string, eps []Episode) {
+	eng := map[string]string{}
+	for page := 0; page < tvdbMaxPages; page++ {
+		b, err := d.get(ctx, "/series/"+id+"/episodes/default/eng", url.Values{"page": {strconv.Itoa(page)}})
+		if err != nil {
+			return
+		}
+		var r struct {
+			Data struct {
+				Episodes []struct {
+					ID   int64  `json:"id"`
+					Name string `json:"name"`
+				} `json:"episodes"`
+			} `json:"data"`
+			Links struct {
+				Next *string `json:"next"`
+			} `json:"links"`
+		}
+		if json.Unmarshal(b, &r) != nil {
+			return
+		}
+		for _, e := range r.Data.Episodes {
+			if n := strings.TrimSpace(e.Name); n != "" {
+				eng[strconv.FormatInt(e.ID, 10)] = n
+			}
+		}
+		if r.Links.Next == nil || *r.Links.Next == "" {
+			break
+		}
+	}
+	for i := range eps {
+		if n, ok := eng[eps[i].ID]; ok {
+			eps[i].Name = n
+		}
+	}
 }
 
 type tvdbAlias struct {
@@ -357,6 +402,9 @@ type tvdbText struct {
 	Name     string   `json:"name"`
 	Overview string   `json:"overview"`
 	Aliases  []string `json:"aliases"`
+	// IsAlias marks an extra name TVDB lists as its own entry ("mia" for
+	// Made in Abyss); it never names the show.
+	IsAlias bool `json:"isAlias"`
 }
 
 // names sets the show's name and other names. TVDB's main name is the
@@ -370,8 +418,9 @@ type tvdbText struct {
 func (d *TVDB) names(ctx context.Context, out *Show, id, original string, langs []string, texts, overviews []tvdbText, aliases []tvdbAlias) {
 	var eng *tvdbText
 	for i := range texts {
-		if texts[i].Language == "eng" {
+		if texts[i].Language == "eng" && !texts[i].IsAlias {
 			eng = &texts[i]
+			break
 		}
 	}
 	if eng == nil && original != "eng" && slices.Contains(langs, "eng") {
@@ -429,6 +478,13 @@ func (d *TVDB) names(ctx context.Context, out *Show, id, original string, langs 
 	}
 	for _, a := range aliases {
 		more = append(more, a.Name)
+	}
+	// TVDB's English aliases listed as their own entries come last: a long
+	// show has dozens ("Pokémon Horizons: Season 3"), and the list is capped.
+	for _, t := range texts {
+		if t.Language == "eng" && t.IsAlias {
+			more = append(more, t.Name)
+		}
 	}
 	seen := map[string]bool{strings.ToLower(out.Name): true}
 	var kept []string

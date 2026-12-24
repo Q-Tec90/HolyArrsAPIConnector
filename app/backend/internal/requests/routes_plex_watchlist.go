@@ -68,6 +68,13 @@ type watchlistView struct {
 	WatchlistState
 	// On: the owner allows watchlists (Request rules).
 	On bool `json:"on"`
+	// AddOn: the owner allows adding asked titles to the Plex watchlist.
+	AddOn bool `json:"add_on"`
+	// FavouritesOn: the owner allows favourites; Favourite: this person has
+	// it on; FavouriteServer: Jellyfin or Emby when they have an account there.
+	FavouritesOn    bool   `json:"favourites_on"`
+	Favourite       bool   `json:"favourite"`
+	FavouriteServer string `json:"favourite_server,omitempty"`
 	// Everyone: the owner turned it on for everyone with a Plex sign-in.
 	Everyone bool `json:"everyone"`
 	// Linked: a Plex account is linked to this person; PlexName is its name.
@@ -100,7 +107,13 @@ func (h *WatchlistHandlers) watchlistView(r *http.Request) (watchlistView, error
 	if err != nil {
 		return watchlistView{}, err
 	}
-	v := watchlistView{WatchlistState: st, On: set.PlexWatchlists, MayAsk: mayAsk(r)}
+	v := watchlistView{WatchlistState: st, On: set.PlexWatchlists, AddOn: set.PlexWatchlistAdd, MayAsk: mayAsk(r), FavouritesOn: set.MediaFavourites}
+	if v.Favourite, err = favouritesOn(ctx, db, uid); err != nil {
+		return v, err
+	}
+	if v.FavouriteServer, err = favouriteServer(ctx, db, uid); err != nil {
+		return v, err
+	}
 	err = db.QueryRowContext(ctx, plexLinkNameSQL, uid).Scan(&v.PlexName)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, err
@@ -136,7 +149,11 @@ func (h *WatchlistHandlers) getMyWatchlist(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *WatchlistHandlers) putMyWatchlist(w http.ResponseWriter, r *http.Request) {
-	var body WatchlistSwitches
+	// favourite, when sent, saves only the Jellyfin or Emby switch.
+	var body struct {
+		WatchlistSwitches
+		Favourite *bool `json:"favourite"`
+	}
 	if !webserver.Decode(w, r, &body, `send {"movies": true, "shows": false}`) {
 		return
 	}
@@ -144,28 +161,61 @@ func (h *WatchlistHandlers) putMyWatchlist(w http.ResponseWriter, r *http.Reques
 		webserver.Fail(w, http.StatusForbidden, "your account may not ask for titles")
 		return
 	}
-	if body.Movies || body.Shows {
+	if body.Favourite != nil {
+		h.putFavourite(w, r, *body.Favourite)
+		return
+	}
+	if body.Movies || body.Shows || body.Add {
 		v, err := h.watchlistView(r)
 		if err != nil {
 			webserver.Internal(w, "api", err)
 			return
 		}
-		if !v.On {
+		if (body.Movies || body.Shows) && !v.On {
 			webserver.Fail(w, http.StatusConflict, "the owner has not turned on Plex watchlists in Request rules")
 			return
 		}
-		if !v.CanRead && !v.ReadByOwner {
+		if body.Add && !v.AddOn {
+			webserver.Fail(w, http.StatusConflict, "the owner has not turned on adding to Plex watchlists in Request rules")
+			return
+		}
+		if !v.CanRead && !(v.ReadByOwner && !body.Add) {
 			webserver.Fail(w, http.StatusConflict, "link your Plex account first")
 			return
 		}
 	}
 	uid := h.Person(r).UserID
-	if err := SaveWatchlistSwitches(r.Context(), h.Store, uid, body); err != nil {
+	if err := SaveWatchlistSwitches(r.Context(), h.Store, uid, body.WatchlistSwitches); err != nil {
 		webserver.Internal(w, "api", err)
 		return
 	}
 	if body.Movies || body.Shows {
 		h.queueWatchlist(r, uid)
+	}
+	h.getMyWatchlist(w, r)
+}
+
+// putFavourite saves the favourites switch alone, leaving the Plex ones as
+// they are.
+func (h *WatchlistHandlers) putFavourite(w http.ResponseWriter, r *http.Request, on bool) {
+	if on {
+		v, err := h.watchlistView(r)
+		if err != nil {
+			webserver.Internal(w, "api", err)
+			return
+		}
+		if !v.FavouritesOn {
+			webserver.Fail(w, http.StatusConflict, "the owner has not turned on favourites in Request rules")
+			return
+		}
+		if v.FavouriteServer == "" {
+			webserver.Fail(w, http.StatusConflict, "link your Jellyfin or Emby account first")
+			return
+		}
+	}
+	if err := saveFavouritesOn(r.Context(), h.Store, h.Person(r).UserID, on, time.Now().UTC()); err != nil {
+		webserver.Internal(w, "api", err)
+		return
 	}
 	h.getMyWatchlist(w, r)
 }

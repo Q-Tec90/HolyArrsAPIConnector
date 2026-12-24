@@ -49,7 +49,7 @@ Only the maintainer starts a release. Do not tag, publish or move an image tag o
 
 ## Publish plugins
 
-Plugins ship apart from the app, from the `HolyArrs/HolyArrs-Plugins` repo. Publish a new plugin version after the app release whose tag holds its source.
+Plugins ship apart from the app, from the `HolyArrs/HolyArrs-Plugins` repo, which also holds their source (Tailscale is `plugins/tailscale`). To publish a new version, tag that repo's commit `<id>-v<version>` (for example `tailscale-v1.0.1`), point `catalog/active/<id>.json` at that tag and commit, then:
 
 1. Try it first:
 
@@ -60,7 +60,7 @@ Plugins ship apart from the app, from the `HolyArrs/HolyArrs-Plugins` repo. Publ
 
    You should see the run pass `pluginkey check`. Nothing is committed.
 
-2. Run it again with `dry_run=false`. You should see the new version in `https://plugins.holyarrs.com/plugins.json`, and the run's last step verifies it.
+2. Run it again with `dry_run=false`. You should see the new version in `https://api.holyarrs.com/addons/plugins/plugins.json`, and the run's last step verifies it.
 3. To block a version, run `block.yml` the same way with `id` and `version`.
 
 See [Plugins](plugins.md) for what the job does.
@@ -78,7 +78,7 @@ The workflow starts only for an `X.Y.Z` tag and stops when the tag differs from 
 
 ### Image tags
 
-Each release pushes its version tag and `:latest`.
+Each release pushes its version tag, and `:latest` when it is the newest version.
 
 ### Take a release back
 
@@ -131,7 +131,7 @@ Body order: theme, Highlights, places (Requests, Library, Downloads, Indexers, A
 
 <details class="ha-more"><summary>The image workflow</summary>
 
-The `HolyArrs - Release` workflow starts when a version tag is pushed. It has three steps:
+The `HolyArrs - Release` workflow starts when a version tag is pushed. It checks `VERSION` and the published language packs, then:
 
 1. Build and push the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7`, with the version tag and `latest`.
 2. Update the Docker Hub description from `README.md`.
@@ -156,7 +156,7 @@ docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.versi
 `deploy/release/nas-template.py` writes an Unraid user template for one exact image. It pulls, installs and publishes nothing.
 
 ```sh
-python deploy/release/nas-template.py --image 'holyarrs/holyarrs@sha256:<digest>' --config '/mnt/<pool>/appdata/holyarrs-test' --movies /mnt/user/holyarrs-test-data/movies --downloads /mnt/user/holyarrs-test-data/downloads --port 6262 --output holyarrs-test.xml
+python deploy/release/nas-template.py --image 'holyarrs/holyarrs@sha256:<digest>' --config '/mnt/<pool>/appdata/holyarrs-test' --data /mnt/user/holyarrs-test-data --port 6262 --output holyarrs-test.xml
 ```
 
 Replace `<digest>` and `<pool>`.
@@ -165,7 +165,8 @@ Replace `<digest>` and `<pool>`.
 |---|---|
 | `--image` | The registry manifest digest, not a Docker image ID |
 | `--config` | A pool path. The tool refuses `/mnt/user` and `/mnt/user0` |
-| `--movies`, `--tv`, `--music`, `--downloads` | Optional. Separate paths are separate mounts, so imports copy |
+| `--data` | One shared folder with downloads and media inside; defaults to `/mnt/user/data`. Imports hardlink |
+| `--movies`, `--tv`, `--music`, `--downloads` | Optional, shown under Show more settings. Separate paths are separate mounts, so imports copy |
 | `--port` | Defaults to `6262` |
 | `--allowed-hosts` | Optional, comma-separated host names |
 | `--output` | The XML file to write |

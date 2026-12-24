@@ -9,7 +9,7 @@ Short answers, each with a link to the full page.
 
 ## What does HolyArrs do?
 
-It runs movies, shows and music in one app: requests, searching your sources, picking a release, sending it to your downloader, importing the file, subtitles and alerts. It works with qBittorrent, SABnzbd, Transmission, NZBGet, Deluge, rTorrent and aria2. It does not download by itself.
+It runs movies, shows and music in one app: requests, searching your indexers, picking a release, sending it to your downloader, importing the file, subtitles and alerts. It works with qBittorrent, SABnzbd, Transmission, NZBGet, Deluge, rTorrent and aria2. It does not download by itself.
 
 ## Do I need API keys for names and pictures?
 
@@ -39,13 +39,17 @@ No. Stored passwords, keys and tokens are locked with `holyarrs.key`, and backup
 
 Run `docker exec -it holyarrs /holyarrs reset-owner`. It asks for a new name and password and signs everyone out. The same command fixes an owner account someone else made. See [First run](../start/first-run/).
 
+## How do I take a title off the Never-add list?
+
+Open the title's page and press **Allow again**. To see the whole list, open **Settings › Lists & Tracking** and press **Remove** next to a title on the **Never-add list** card. Either way the title shows in Explore again and can be requested, added by hand or added by your lists.
+
 ## Why can't I open a shell in the container?
 
 The image holds only the HolyArrs program, so there is less for an attacker to use. [Troubleshooting](../help/troubleshooting/) shows a throwaway helper container for a closer look.
 
 ## Does HolyArrs send anything home?
 
-Only what the metadata server needs to answer a lookup. See [Metadata](../library/metadata/).
+Lookups for titles and pictures, plus a count of installs by country that you can turn off with **Count this install** in **Settings > General**. Your files, library, users and keys never leave your server. See [Metadata](../library/metadata/).
 
 ## Related
 

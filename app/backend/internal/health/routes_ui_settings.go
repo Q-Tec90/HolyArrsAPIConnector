@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/logs"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
@@ -25,6 +27,7 @@ const (
 	settingCountryCount = SettingCountryCount
 	// SettingSigninLibraryArt is "Show Library art on the sign-in page".
 	SettingSigninLibraryArt = "signin_library_art"
+	settingDiscreetSignin   = "discreet_signin"
 )
 
 // UIHandlers serves GET and PUT /settings/ui. SetArtworkCap (may be nil)
@@ -51,6 +54,7 @@ type UISettings struct {
 	// SigninLibraryArt: "Show Library art on the sign-in page" (Library
 	// titles first). Off shows trending titles only. Default off.
 	SigninLibraryArt bool `json:"signin_library_art"`
+	DiscreetSignin   bool `json:"discreet_signin"`
 	// ArtworkCacheGB is the picture cache's size: 1, 2, 5, 10 or 20 GB.
 	// Default 5 (decision 0002).
 	ArtworkCacheGB int `json:"artwork_cache_gb"`
@@ -61,9 +65,22 @@ type UISettings struct {
 	// CountInstall: "Count this install" in the metadata server's
 	// per-country install total. Default on.
 	CountInstall bool `json:"count_install"`
+	// LogLevel is how much HolyArrs writes to its log: error, warn, info
+	// (default) or verbose (adds a line for each file a job handles).
+	LogLevel string `json:"log_level"`
+}
+
+// settingLogLevel is the "Log level" setting's key.
+const settingLogLevel = "log_level"
+
+// ApplyLogLevel puts the saved log level in force (at start and after each
+// change).
+func (h *UIHandlers) ApplyLogLevel(ctx context.Context) {
+	logs.SetLevel(UISettingsOf(ctx, h.Store).LogLevel)
 }
 
 // settingArtworkCache is the picture cache size in GB; artworkCacheSizes the choices.
+const SettingArtworkCache = settingArtworkCache
 const settingArtworkCache = "artwork_cache_gb"
 
 var artworkCacheSizes = map[int]bool{1: true, 2: true, 5: true, 10: true, 20: true}
@@ -85,7 +102,9 @@ func UISettingsOf(ctx context.Context, st *database.Store) UISettings {
 		gb = int(library.DefaultArtworkCap >> 30)
 	}
 	k := database.ReadHistoryKeep(ctx, st.Read())
-	return UISettings{AutoplayTrailers: v != "off", SigninLibraryArt: l == "on", ArtworkCacheGB: gb,
+	ll, _ := database.Setting(ctx, st.Read(), "this_app", settingLogLevel)
+	lvl, _ := logs.ParseLevel(ll)
+	return UISettings{LogLevel: lvl, AutoplayTrailers: v != "off", SigninLibraryArt: l == "on", DiscreetSignin: DiscreetSigninOn(ctx, st), ArtworkCacheGB: gb,
 		HistoryRoutineDays: k.RoutineDays, HistoryOtherDays: k.OtherDays, CountInstall: CountInstall(ctx, st.Read())}
 }
 
@@ -106,12 +125,14 @@ func (h *UIHandlers) put(w http.ResponseWriter, r *http.Request) {
 	// older pages may still send it, and like any field not listed here it
 	// is ignored.
 	var in struct {
-		AutoplayTrailers *bool `json:"autoplay_trailers"`
-		SigninLibraryArt *bool `json:"signin_library_art"`
-		ArtworkCacheGB   *int  `json:"artwork_cache_gb"`
-		RoutineDays      *int  `json:"history_routine_days"`
-		OtherDays        *int  `json:"history_other_days"`
-		CountInstall     *bool `json:"count_install"`
+		AutoplayTrailers *bool   `json:"autoplay_trailers"`
+		SigninLibraryArt *bool   `json:"signin_library_art"`
+		DiscreetSignin   *bool   `json:"discreet_signin"`
+		ArtworkCacheGB   *int    `json:"artwork_cache_gb"`
+		RoutineDays      *int    `json:"history_routine_days"`
+		OtherDays        *int    `json:"history_other_days"`
+		CountInstall     *bool   `json:"count_install"`
+		LogLevel         *string `json:"log_level"`
 	}
 	if !webserver.Decode(w, r, &in, `send {"autoplay_trailers": true, "signin_library_art": true, "artwork_cache_gb": 5, "count_install": true}`) {
 		return
@@ -138,6 +159,26 @@ func (h *UIHandlers) put(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if in.LogLevel != nil {
+		// What the app writes to its log is an admin's call, like History.
+		if who, signed := webserver.From(r.Context()); !signed || who.Role != webserver.RoleOwner {
+			webserver.Fail(w, http.StatusForbidden, "only the owner may change the log level")
+			return
+		}
+		lvl, ok := logs.ParseLevel(*in.LogLevel)
+		if !ok || strings.TrimSpace(*in.LogLevel) == "" {
+			webserver.Fail(w, http.StatusBadRequest, "log_level is error, warn, info or verbose")
+			return
+		}
+		if err := h.Store.Write(r.Context(), func(tx *sql.Tx) error {
+			return database.PutSetting(tx, "this_app", settingLogLevel, lvl, h.Actor(r), time.Now())
+		}); err != nil {
+			webserver.Internal(w, "api", err)
+			return
+		}
+		h.ApplyLogLevel(r.Context())
+		logs.Alwaysf("settings: log level set to %s", logs.CurrentLevel())
+	}
 	if in.ArtworkCacheGB != nil {
 		if !artworkCacheSizes[*in.ArtworkCacheGB] {
 			webserver.Fail(w, http.StatusBadRequest, "artwork_cache_gb is 1, 2, 5, 10 or 20")
@@ -151,7 +192,12 @@ func (h *UIHandlers) put(w http.ResponseWriter, r *http.Request) {
 		}
 		h.ApplyArtworkCap(r.Context())
 	}
-	for key, on := range map[string]*bool{settingAutoplay: in.AutoplayTrailers, SettingSigninLibraryArt: in.SigninLibraryArt, settingCountryCount: in.CountInstall} {
+	for key, on := range map[string]*bool{
+		settingAutoplay:         in.AutoplayTrailers,
+		SettingSigninLibraryArt: in.SigninLibraryArt,
+		settingDiscreetSignin:   in.DiscreetSignin,
+		settingCountryCount:     in.CountInstall,
+	} {
 		if on == nil {
 			continue
 		}
@@ -178,4 +224,12 @@ func AutoplayOn(ctx context.Context, st *database.Store) bool {
 // SigninLibraryArtOn reads "Show Library art on the sign-in page".
 func SigninLibraryArtOn(ctx context.Context, st *database.Store) bool {
 	return UISettingsOf(ctx, st).SigninLibraryArt
+}
+
+// ValidArtworkGB says gb is one of the picture cache sizes Settings offers.
+func ValidArtworkGB(gb int) bool { return artworkCacheSizes[gb] }
+
+// DiscreetSigninOn reports whether the sign-in page uses its plain layout.
+func DiscreetSigninOn(ctx context.Context, st *database.Store) bool {
+	return database.SettingOr(ctx, st.Read(), "this_app", settingDiscreetSignin, "") == "on"
 }

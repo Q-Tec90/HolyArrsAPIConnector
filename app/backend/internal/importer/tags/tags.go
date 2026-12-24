@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -24,6 +25,7 @@ type Tags struct {
 	// MusicBrainz ids, when a tagger wrote them; only well-formed ids are kept.
 	// ArtistID holds every artist id of the track, space-separated.
 	ArtistID       string `json:"artist_id,omitempty"`
+	AlbumArtistID  string `json:"album_artist_id,omitempty"` // the same, for the album's artists
 	ReleaseGroupID string `json:"release_group_id,omitempty"`
 	ReleaseID      string `json:"release_id,omitempty"`
 	RecordingID    string `json:"recording_id,omitempty"`
@@ -42,15 +44,23 @@ const (
 )
 
 // ErrNoTags says the file holds no tag this package reads.
-var ErrNoTags = errors.New("no ID3v2 or FLAC tags")
+var ErrNoTags = errors.New("no ID3v2, FLAC or MP4 tags")
 
 // ErrNotRegular says the path is not a regular file.
 var ErrNotRegular = errors.New("not a regular file")
 
-// ReadFile reads the tags of an MP3 or FLAC file.
+// ReadFile reads the tags of an MP3, FLAC or MP4 (.m4a) file.
 // Anything but a regular file (a folder, a link, a device or pipe) is
-// refused before it is opened.
+// refused before it is opened. A path with a ".." part is refused, and the
+// rest must be absolute (it starts at its volume's root).
 func ReadFile(path string) (Tags, error) {
+	if hasDotDot(path) {
+		return Tags{}, ErrNotRegular
+	}
+	path = filepath.Clean(path)
+	if !strings.HasPrefix(path, filepath.VolumeName(path)+string(filepath.Separator)) {
+		return Tags{}, ErrNotRegular
+	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return Tags{}, err
@@ -66,6 +76,16 @@ func ReadFile(path string) (Tags, error) {
 	return Read(f)
 }
 
+// hasDotDot says whether a path has a ".." part (with either separator).
+func hasDotDot(p string) bool {
+	for _, part := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == 0x5c }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // Read reads the tags at the start of r.
 func Read(r io.ReadSeeker) (Tags, error) {
 	var magic [4]byte
@@ -77,6 +97,13 @@ func Read(r io.ReadSeeker) (Tags, error) {
 		return readID3(r, magic[3])
 	case string(magic[:]) == "fLaC":
 		return readFLAC(r)
+	}
+	// An MP4 file (.m4a, .mp4) opens with a box size, then "ftyp".
+	var kind [4]byte
+	if _, err := io.ReadFull(r, kind[:]); err == nil && string(kind[:]) == "ftyp" {
+		if _, err := r.Seek(0, io.SeekStart); err == nil {
+			return readMP4(r)
+		}
 	}
 	return Tags{}, ErrNoTags
 }
@@ -141,19 +168,26 @@ func (t *Tags) set(key, v string) {
 			t.AlbumArtist = clean(v)
 		}
 	case "MUSICBRAINZ_ARTISTID", "MUSICBRAINZ ARTIST ID":
-		// A track with a featured artist lists several ids; keep each, space-separated.
-		for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == ';' || r == '/' || r == ',' || r == 0 }) {
-			var id string
-			if setID(&id, part); id != "" && !strings.Contains(t.ArtistID, id) && len(t.ArtistID) < 200 {
-				t.ArtistID = strings.TrimSpace(t.ArtistID + " " + id)
-			}
-		}
+		addIDs(&t.ArtistID, v)
+	case "MUSICBRAINZ_ALBUMARTISTID", "MUSICBRAINZ ALBUM ARTIST ID":
+		addIDs(&t.AlbumArtistID, v)
 	case "MUSICBRAINZ_RELEASEGROUPID", "MUSICBRAINZ RELEASE GROUP ID":
 		setID(&t.ReleaseGroupID, v)
 	case "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID":
 		setID(&t.ReleaseID, v)
-	case "MUSICBRAINZ_TRACKID":
+	case "MUSICBRAINZ_TRACKID", "MUSICBRAINZ TRACK ID":
 		setID(&t.RecordingID, v)
+	}
+}
+
+// addIDs keeps every id of a value, space-separated: a track with a featured
+// artist lists several.
+func addIDs(dst *string, v string) {
+	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == ';' || r == '/' || r == ',' || r == 0 }) {
+		var id string
+		if setID(&id, part); id != "" && !strings.Contains(*dst, id) && len(*dst) < 200 {
+			*dst = strings.TrimSpace(*dst + " " + id)
+		}
 	}
 }
 
@@ -263,6 +297,12 @@ func readID3(r io.Reader, ver byte) (Tags, error) {
 			// A user text frame: a description, a NUL, then the value.
 			if desc, val, ok := userText(body); ok {
 				t.set(desc, val)
+			}
+		case id == "UFID" || id == "UFI":
+			// Picard, beets and Mp3tag keep the MusicBrainz recording id here:
+			// an owner, a NUL, then the id, with no encoding byte (#1076).
+			if owner, val, ok := bytes.Cut(body, []byte{0}); ok && string(owner) == "http://musicbrainz.org" {
+				setID(&t.RecordingID, string(val))
 			}
 		case len(id) > 0 && id[0] == 'T' && len(body) > 0:
 			t.set(id, id3Text(body))

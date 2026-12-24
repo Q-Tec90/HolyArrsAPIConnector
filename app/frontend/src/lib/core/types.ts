@@ -1,7 +1,7 @@
 // Shapes of the API answers the frontend reads.
 
 export interface CopyFile {
-	ID: number; VersionID: number; RelativePath: string; Size: number; AddedAt: string; State?: string; Protected?: boolean; MediaInfo?: Record<string, unknown> | null; ReleaseName?: string | null; Quality?: Record<string, unknown> | null;
+	ID: number; VersionID: number; RelativePath: string; Size: number; AddedAt: string; State?: string; Origin?: string; Protected?: boolean; MediaInfo?: Record<string, unknown> | null; ReleaseName?: string | null; Quality?: Record<string, unknown> | null;
 }
 
 export interface SlotView {
@@ -11,6 +11,8 @@ export interface SlotView {
 	state: string;
 	state_label: string;
 	reason?: string;
+	/** The file plays far from the movie's runtime, in the server's words. */
+	length_off?: string;
 	active_download_id?: number;
 	download?: DownloadView;
 	file?: Omit<CopyFile, "ID" | "VersionID"> & Partial<Pick<CopyFile, "ID" | "VersionID">> | null;
@@ -20,6 +22,9 @@ export interface TitleView {
 	id: number;
 	kind: string;
 	name: string;
+	/** The details source's name; custom_name says name is the user's own title. */
+	provider_name?: string;
+	custom_name?: boolean; search_words?: string[];
 	year?: number;
 	overview?: string;
 	original_language?: string;
@@ -67,8 +72,16 @@ export interface TitleView {
 	last_activity?: string;
 	versions: VersionView[];
 	slots: SlotView[];
+	// Resolutions a show's episode files are at (Library list only).
+	resolutions?: number[];
+	// Extra copies of the title found on disk (Library list only).
+	extra_copies?: number;
+	// How many of a show's versions have a present episode file (Library list only).
+	file_versions?: number;
 	asks?: Ask[];
 	show?: ShowInfo;
+	// The different qualities among a show's files (title page only).
+	show_files?: { Quality?: Record<string, unknown> | null; MediaInfo?: Record<string, unknown> | null }[];
 	artist?: ArtistInfo;
 }
 
@@ -105,6 +118,7 @@ export interface AlbumSummary {
 	disambiguation?: string;
 	release_date?: string;
 	included: boolean;
+	edition?: boolean; // an extra edition kept as its own album
 	keep_up_to_date: boolean;
 	dropped?: boolean;
 	pressings: number;
@@ -135,11 +149,15 @@ export interface SeasonSummary {
 	missing: number;
 	not_out_yet: number;
 	better_wanted: number;
+	// Episodes whose own Keep up to date switch is on.
+	kept?: number;
 	downloading?: number;
 	failed?: number;
 	next_air_date?: string;
 	next_air_day?: string;
 	dropped?: boolean;
+	// Each Version's own counts by Version id; only on one show's page, for a show with more than one.
+	by_version?: Record<string, Pick<SeasonSummary, 'in_library' | 'missing' | 'better_wanted' | 'downloading' | 'failed'>>;
 }
 
 export interface ShowInfo {
@@ -151,6 +169,10 @@ export interface ShowInfo {
 	new_seasons: string;
 	// Episodes ahead a season pack fetches; 0 or missing gets the whole season.
 	pack_window?: number;
+	// The show's own season folder choice ('' follows the naming setting), that setting, and season 1's folder name.
+	season_folders?: '' | 'on' | 'off';
+	naming_season_folders?: boolean;
+	season_folder_name?: string;
 	status: string;
 	network?: string;
 	air_time?: string;
@@ -158,6 +180,8 @@ export interface ShowInfo {
 	seasons: SeasonSummary[];
 	episodes: number;
 	missing: number;
+	// Aired episodes with no file, kept up to date or not.
+	gaps?: number;
 	not_out_yet: number;
 	in_library: number;
 	better_wanted: number;
@@ -177,8 +201,8 @@ export interface EpisodeSlot {
 	reason?: string;
 	file_id?: number;
 	good_enough?: boolean;
-	// Set when the list is asked for with points=1.
-	points?: number;
+	keep_up_to_date?: boolean; // This Version's own choice; absent when it follows the episode and the Version.
+	points?: number; // set when the list is asked for with points=1
 	good_enough_points?: number;
 }
 
@@ -209,7 +233,15 @@ export interface VersionView {
 	pick_rules_name: string;
 	library_folder_id: number;
 	folder_path: string;
+	/** A pinned Downloader for this Version; missing means automatic selection. */
+	downloader_id?: number;
+	/** This Version's own Downloader category; missing uses the Downloader's. */
+	category?: string;
 	keep_up_to_date: boolean;
+	/** What this Version wants of a show's episodes listed later: follow the episode and the Version, want them, or skip them. */
+	new_episodes: 'follow' | 'want' | 'skip';
+	/** The Version's Library folder is look-only: HolyArrs never changes or deletes its files. */
+	look_only?: boolean;
 }
 
 export interface Movie {
@@ -220,23 +252,27 @@ export interface Movie {
 	runtime?: number;
 	ids: Record<string, string>;
 	poster?: string;
+	backdrop?: string;
+	logo?: string;
 	cinema_date?: string;
 	digital_date?: string;
 	physical_date?: string;
 }
 
-export interface LookupMovie extends Movie {
+export interface LookupMovie extends Movie, ServerOwned {
+	/** Picked wide card art and logo, as Explore's cards have. */
+	card?: { card_art?: string; card_logo?: string; art_has_title?: boolean };
 	title_id?: number;
 	never_add: boolean;
 	ask?: AskBrief;
 	ask_4k?: AskBrief;
 	has_4k?: boolean;
-	/** Hidden from browsing; managers still find it to add it. */
-	hidden?: boolean;
+	hidden?: boolean; // hidden from browsing; managers still find it to add it
 }
 
 export type AskState = 'asked' | 'approved' | 'turned_down' | 'available';
 
+/** owned_on: the media servers holding it in a library counted as owned. */ export type ServerOwned = { owned_on?: string[] };
 export interface AskBrief {
 	id: number;
 	state: AskState;
@@ -253,13 +289,17 @@ export interface Who {
 }
 
 export interface AskStep {
-	kind: 'searching' | 'downloading' | 'importing' | 'waiting_on_admin' | 'waiting' | 'not_out';
+	kind: 'searching' | 'downloading' | 'importing' | 'waiting_on_admin' | 'waiting' | 'not_out' | 'not_kept';
 	text?: string;
 	searched_at?: string;
 	next_search?: string;
+	/** Every missing part was downloaded and failed; it is looked for again (waiting only). */
+	failed?: boolean;
+	/** When something not out yet comes out (not_out only). */
+	out_at?: string;
 }
 
-export interface Ask {
+export interface Ask extends ServerOwned {
 	id: number;
 	kind: string;
 	tmdb_id: string;
@@ -283,6 +323,8 @@ export interface Ask {
 	title_id?: number;
 	// via_plugin is the plugin that made the request for the person.
 	via_plugin?: string;
+	// library_folder_id is the Library folder chosen when asking, used when approved unless the approver picks another.
+	library_folder_id?: number;
 	asked_by: Who;
 	asked_at: string;
 	people: (Who & { asked_at: string; from_watchlist?: boolean })[];
@@ -329,7 +371,8 @@ export type Moment =
 	| 'artwork'
 	| 'health'
 	| 'needs_decision'
-	| 'plugin_message';
+	| 'plugin_message'
+	| 'daily_summary';
 
 export interface AlertView {
 	id: number;
@@ -339,7 +382,7 @@ export interface AlertView {
 	moments: Moment[];
 	secret?: string;
 	bot_token?: string;
-	chat_id?: string;
+	chat_id?: string; thread_id?: string;
 	server_url?: string;
 	topic?: string;
 	user_key?: string;
@@ -362,6 +405,8 @@ export interface LibraryFolder {
 	id: number;
 	path: string;
 	kind: string;
+	// The turned-on storage group the folder is in; empty or missing for none.
+	storage_group?: string;
 	label: string;
 	default_pick_rules_id: number | null;
 	free_space: number;
@@ -376,6 +421,16 @@ export interface LibraryFolder {
 	look_only?: boolean;
 	/** Movies sit as files right in this folder, no folder each. */
 	flat?: boolean;
+	/** What a plugin changes in each new file after import (held back). */
+	process_recipe?: ProcessRecipe;
+}
+
+/** What a plugin changes in a new file after import. */
+export interface ProcessRecipe {
+	/** Two-letter language of the audio track players start with. */
+	default_audio?: string;
+	/** Drop the audio tracks outside the folder's audio for new titles. */
+	keep_audio?: boolean;
 }
 
 export interface Reason {
@@ -415,6 +470,10 @@ export interface ReleaseView {
 	source_id: number;
 	source_name: string;
 	info_url?: string;
+	freeleech?: boolean;
+	double_upload?: boolean;
+	// Estimated from the size and the runtime, in bits per second.
+	est_bitrate?: number;
 	slot_id?: number;
 	version?: string;
 	title_id?: number;
@@ -444,6 +503,7 @@ export interface ReleasePage {
 	limit: number;
 	offset: number;
 	running_job_ids?: number[];
+	sources?: { id: number; name: string }[];
 	// The Pick rules changed after the listed search, so its verdicts may be out of date.
 	rules_changed?: boolean;
 	// Only with no releases: the newest finished search and what came of it.
@@ -501,6 +561,8 @@ export interface EventRecord {
 	// asked_names are the askers' current names by saved id (marked when deleted).
 	asked_names?: string[];
 	title_name?: string;
+	// The English name, when title_name is in another language.
+	title_original?: string;
 	episode?: string;
 	version?: string;
 	artwork?: string;
@@ -514,71 +576,20 @@ export interface EventPage {
 	offset: number;
 }
 
-export interface HealthCheck {
-	id: number;
-	key: string;
-	kind: 'library_folder' | 'disk_space' | 'source' | 'downloader' | 'backups' | 'update' | 'config_disk' | 'config_folder' | 'waiting_downloads' | 'clear_waiting' | 'save_folder' | 'no_downloader' | 'same_downloader' | 'people_check';
-	subject: string;
-	state: 'ok' | 'warning' | 'error';
-	message: string;
-	since: string;
-	checked_at: string;
-	confirmed?: 'ok' | 'warning' | 'error';
-}
-
-export interface CalendarEntry {
-	title_id: number;
-	name: string;
-	year?: number;
-	kind: 'cinema' | 'digital' | 'physical' | 'episode' | 'album';
-	date: string;
-	part_id?: number;
-	album?: string;
-	album_type?: string;
-	tracks?: number;
-	have?: number;
-	item_id?: number;
-	season?: number;
-	episode?: number;
-	episode_name?: string;
-	tmdb?: string;
-	air_day?: string;
-	timed?: boolean;
-	runtime?: number;
-	network?: string;
-	state?: string;
-	keep_up_to_date?: boolean;
-	versions?: { label: string; state: string }[];
-	poster?: string;
-	backdrop?: string;
-	still?: string;
-	genres?: string[];
-	directors?: string[];
-	cast?: string[];
-	collection?: string;
-	studio?: string;
-	cinema_date?: string;
-	home_date?: string;
-	length_min?: number;
-	nth?: number;
-	following?: boolean;
-	followers?: CalendarFollower[];
-	followers_hidden?: number;
-}
-
-export interface CalendarFollower {
-	id: number;
-	name: string;
-	avatar?: string;
-	me?: boolean;
-}
-
 export interface PickRulesView {
 	id: number;
 	name: string;
 	kinds: string[];
 	preset: boolean;
 	in_use?: number;
+	/** The steps the set may pick, lowest first, and where it stops looking for better. */
+	allowed?: string[];
+	stops_at?: string;
+	/** A ready-made set that no longer picks the steps it shipped with. */
+	steps_edited?: boolean;
+	/** The Library folders new titles on these rules go to; 0 is none. */
+	movie_folder_id?: number;
+	show_folder_id?: number;
 }
 
 export interface PickRulesStep {
@@ -614,6 +625,7 @@ export interface DownloadView {
 }
 
 export interface DownloadRow extends DownloadView {
+	spaceNote?: string;
 	phase: string;
 	name: string;
 	title_id?: number;
@@ -633,10 +645,15 @@ export interface DownloadRow extends DownloadView {
 	clear_waiting?: { next_try: string; tries: number; reason?: string };
 	can_act: boolean;
 	client_locked?: boolean;
+	/** An ended job on a read-only Downloader: Remove only hides it here, and the Downloader keeps it. */
+	hide_only?: boolean;
 	/** Its Downloader was removed and no other one holds it: Remove clears HolyArrs' own record only. */
 	downloader_gone?: boolean;
 	/** Finished and still waiting for its import: Import again asks for it. */
 	can_import?: boolean;
+	/** A plugin is working on the files before the import, and what it says it is doing. */
+	processing?: boolean;
+	processing_note?: string;
 	/** A refused import: why (the importer's words) and the folder Import files by hand opens on. */
 	refused_why?: string;
 	/** Episodes a partly done import still waits for; remove after seeding holds the torrent until they are in. */
@@ -669,16 +686,16 @@ export interface DownloadRow extends DownloadView {
 	downloader_id?: number;
 	hash?: string;
 	category?: string;
+	tags?: string[];
+	/** HolyArrs started this download itself. */
+	automatic?: boolean;
 	live_key?: string;
+	/** Torrents of one Downloader seeding the same data (cross-seeds) share a group. */
+	group?: string;
+	/** A grouped row: every torrent in its group, this one included. */
+	members?: DownloadRow[];
 	// A season pack taken a few episodes at a time: the episodes switched on and how many of the pack's episodes that is.
-	pack?: PackRange;
-}
-
-export interface PackRange {
-	from: number;
-	to: number;
-	taken: number;
-	total: number;
+	pack?: { from: number; to: number; taken: number; total: number };
 }
 
 export interface EpisodeLine {
@@ -690,6 +707,8 @@ export interface EpisodeLine {
 	state: string;
 	track?: boolean;
 }
+
+export type DecisionCopy = { name?: string; size?: number; read?: ReleaseRead; runtime?: number };
 
 export interface Decision {
 	slot_id: number;
@@ -703,6 +722,8 @@ export interface Decision {
 	release_id?: number;
 	release_name?: string;
 	has_copy: boolean;
+	copy?: DecisionCopy;
+	incoming?: DecisionCopy;
 	since: string;
 	// When the import is tried again on its own; absent when the card waits for a person.
 	retry_at?: string;
@@ -717,6 +738,8 @@ export interface Decision {
 	import_file?: string;
 	// The finished download's folder; Import files by hand opens there.
 	import_folder?: string;
+	/** A file HolyArrs did not place sits where this one goes: Replace it or Keep the one there. */
+	in_the_way?: boolean;
 	// Import again reads the download's folder right now.
 	reading?: boolean;
 }
@@ -743,7 +766,9 @@ export interface SearchView {
 	error?: string;
 }
 
-export interface LookupShow {
+export interface LookupShow extends ServerOwned {
+	/** Picked wide card art and logo, as Explore's cards have. */
+	card?: { card_art?: string; card_logo?: string; art_has_title?: boolean };
 	source: string;
 	name: string;
 	year?: number;
@@ -753,43 +778,16 @@ export interface LookupShow {
 	runtime?: number;
 	ids: Record<string, string>;
 	poster?: string;
+	logo?: string;
+	backdrop?: string;
 	seasons?: { number: number; name?: string }[];
 	title_id?: number;
 	never_add?: boolean;
 	ask?: AskBrief;
-	/** Hidden from browsing; managers still find it to add it. */
-	hidden?: boolean;
+	hidden?: boolean; // hidden from browsing; managers still find it to add it
 }
 
-export interface ApiKey {
-	id: number;
-	label: string;
-	hint: string;
-	created_at: string;
-	last_used_at?: string;
-	scopes?: string[];
-	mcp_groups?: string[];
-}
-
-export interface UpdateInfo {
-	on: boolean;
-	feed: string;
-	checked_at?: string;
-	latest?: string;
-	newer: boolean;
-	link?: string;
-	no_release?: boolean;
-	problem?: string;
-	version: string;
-}
-
-/** One hide from GET /api/v1/hidden: a title (tmdb_id, name) or a genre, for everyone (user_id 0) or one person. */
-export interface Hide {
-	id: number;
-	kind: 'movie' | 'show';
-	tmdb_id?: string;
-	genre?: string;
-	name?: string;
-	user_id: number;
-	created_at: string;
-}
+// API keys, update check, hides and health checks live in types-system.ts; re-exported here so imports stay the same.
+export type { ApiKey, UpdateInfo, OutsideState, Hide, HealthCheck } from './types-system.ts';
+// Calendar answers live in types-system.ts too.
+export type { CalendarEntry, CalendarFollower } from './types-system.ts';

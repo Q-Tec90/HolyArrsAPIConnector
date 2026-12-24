@@ -95,7 +95,9 @@ func (m *Manager) packPending(ctx context.Context, dr domain.Downloader, d domai
 	if err == nil {
 		return
 	}
-	_ = m.ControlEngine(ctx, dr, func(e Engine) error { return e.Remove(ctx, d.ExternalID, true) })
+	_ = m.ControlEngine(ctx, dr, func(e Engine) error {
+		return e.Remove(ctx, d.ExternalID, m.sharedKeep(ctx, e, dr, []string{d.ExternalID})[d.ExternalID] == "")
+	})
 	next := d
 	next.State = "failed"
 	reason := "the season pack's files could not be chosen: " + err.Error()
@@ -127,6 +129,9 @@ func (m *Manager) choosePackFiles(ctx context.Context, dr domain.Downloader, d d
 			return ErrNotSupported
 		}
 		return asInspector(e, func(t TorrentInspector) error {
+			// A magnet runs until its file list arrives (see Qbittorrent.Add); a qBittorrent
+			// older than 4.5 does not stop it then, so hold it while the files are chosen.
+			_ = c.PauseItem(ctx, d.ExternalID)
 			if err := t.SetFilePriority(ctx, d.ExternalID, off, 0); err != nil {
 				return err
 			}
@@ -165,17 +170,32 @@ func (m *Manager) buildPack(ctx context.Context, d domain.Download, files []Torr
 		refs[i] = e.ref
 		byItem[e.ref.ItemID] = e
 	}
+	show := mediafiles.ShowOfSlot(ctx, m.Store.Read(), d.SlotIDs[0])
+	all := make([]importer.Candidate, len(files))
+	for i, f := range files {
+		all[i] = importer.Candidate{Path: f.Name, Size: f.Size}
+	}
+	// How the files count shows only against every season's running numbers.
+	its, err := mediafiles.EpisodesOfTitle(ctx, m.Store.Read(), show.ID)
+	if err != nil {
+		return nil, err
+	}
+	whole := make([]mediafiles.EpisodeRef, len(its))
+	for i, it := range its {
+		whole[i] = mediafiles.RefOf(it)
+	}
+	by := mediafiles.NumberingOf(importer.EpisodeFileNames(all), show, nil, order, whole, func(id int64) bool { return slices.Contains(d.SlotIDs, byItem[id].slotID) })
 	var out []domain.PackFile
 	sizes := map[int]int64{}
 	for i, f := range files {
 		if !importer.IsVideo(path.Ext(f.Name)) {
 			continue
 		}
-		p := releasename.Parse(path.Base(f.Name), releasename.Hints{Show: true})
+		p := mediafiles.ParseForShow(path.Base(f.Name), releasename.Hints{}, show, nil, order, whole, by)
 		if mediafiles.IsPack(p) {
 			continue
 		}
-		found, why := mediafiles.MatchEpisodes(p, order, refs)
+		found, _, why := mediafiles.MatchRun(p, order, refs)
 		if why != "" || len(found) == 0 {
 			continue
 		}

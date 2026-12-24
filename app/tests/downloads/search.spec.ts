@@ -38,7 +38,6 @@ async function searchAll(sheet: Locator, count: number) {
 }
 
 const release = (scope: Locator, part: string) => scope.getByTestId('release').filter({ has: scope.page().locator('.rs-name', { hasText: part }) });
-// The verdict a row says out loud ("Turned down", "Chosen"); a Release that passed and lost has none.
 const verdict = (row: Locator) => row.locator('.rs-verdict');
 
 test.beforeAll(async ({ browser }) => {
@@ -90,8 +89,8 @@ test('Choose a release shows every Release with its verdict and plain reasons; t
 	await expect(sheet).toBeHidden();
 	const again = await chooseRelease(page);
 	await again.getByRole('tab', { name: /^All/ }).click();
-	await expect(verdict(release(again, '.HDCAM.'))).toHaveText('Chosen');
-	await expect(release(again, '.HDCAM.')).toContainText('Sent');
+	await expect(verdict(release(again, '.HDCAM.'))).toHaveText('Previously chosen');
+	await expect(release(again, '.HDCAM.')).not.toContainText('Sent');
 	await page.keyboard.press('Escape');
 	await expect(again).toBeHidden();
 });
@@ -115,6 +114,52 @@ test('a movie not out yet: every Release is listed, and one that did not pass is
 	await expect(again.getByTestId('release')).toHaveCount(3);
 	await expect(again.getByText('Sent', { exact: true })).toHaveCount(0);
 	await page.keyboard.press('Escape');
+});
+
+// A torrent's files, read from its .torrent only when its row asks: the 1080p copy says 3 files and lists
+// them biggest first; the 720p copy's site refuses its file, which is said in plain words. At phone width too.
+test('Choose a release lists the files inside a torrent', async () => {
+	await openMovie(page, 'The Lantern Keepers');
+	const sheet = await chooseRelease(page);
+	await sheet.getByRole('tab', { name: /^All/ }).click();
+	await expect(sheet.getByTestId('release')).toHaveCount(3);
+	const best = release(sheet, '.1080p.');
+	const files = best.getByRole('button', { name: '3 files' });
+	await expect(files).toHaveAttribute('aria-expanded', 'false');
+	await files.click();
+	await expect(files).toHaveAttribute('aria-expanded', 'true');
+	const list = best.getByTestId('release-file-list').locator('li');
+	await expect(list).toHaveCount(3);
+	await expect(list.first()).toContainText('The.Lantern.Keepers.2031.1080p.WEB-DL.H264-HOLYARRS.mkv');
+	await expect(list.nth(1)).toContainText('Sample/sample.mkv');
+	await expect(list.last()).toContainText('Torrent downloaded from lab.txt');
+	const a11y = await new AxeBuilder({ page }).include('[data-testid="release-sheet"]').analyze();
+	expect(a11y.violations).toEqual([]);
+	await page.screenshot({ path: process.env.HOLYARRS_E2E_SHOTS ? `${process.env.HOLYARRS_E2E_SHOTS}/958-desktop.png` : undefined });
+	// Closed and opened again: the list is kept, not read again.
+	await files.click();
+	await expect(best.getByTestId('release-file-list')).toHaveCount(0);
+	await files.click();
+	await expect(list).toHaveCount(3);
+
+	const other = release(sheet, '.720p.');
+	await other.getByRole('button', { name: 'Files', exact: true }).click();
+	await expect(other.getByTestId('release-file-list')).toContainText('The torrent file could not be read from the source.');
+
+	await page.keyboard.press('Escape');
+	await expect(sheet).toBeHidden();
+	// At phone width the sheet opens again and the list fits without sideways scrolling.
+	await page.setViewportSize({ width: 390, height: 844 });
+	const phone = await chooseRelease(page);
+	await phone.getByRole('tab', { name: /^All/ }).click();
+	const phoneBest = release(phone, '.1080p.');
+	await phoneBest.getByRole('button', { name: '3 files' }).click();
+	await expect(phoneBest.getByTestId('release-file-list').locator('li')).toHaveCount(3);
+	await noSidewaysScroll(page);
+	await page.screenshot({ path: process.env.HOLYARRS_E2E_SHOTS ? `${process.env.HOLYARRS_E2E_SHOTS}/958-phone.png` : undefined });
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await page.keyboard.press('Escape');
+	await expect(phone).toBeHidden();
 });
 
 test('a movie with two Versions: Choose a release searches it', async () => {
@@ -164,17 +209,17 @@ test('Settings > Search: the three settings are saved and a wrong interval is re
 	await page.goto('/settings/search');
 	await expect(page.getByRole('heading', { level: 1, name: 'Search' })).toBeVisible();
 	await openAdvanced(page);
-	await expect(page.getByLabel('Check Source feeds every (minutes)')).toHaveValue('15');
-	await page.getByLabel('Check Source feeds every (minutes)').fill('5');
+	await expect(page.getByLabel('Check Indexer feeds every')).toHaveValue('15');
+	await page.getByLabel('Check Indexer feeds every').fill('5');
 	await page.getByRole('button', { name: 'Save' }).click();
 	await expect(page.getByRole('alert')).toContainText('10 to 120');
-	await page.getByLabel('Check Source feeds every (minutes)').fill('30');
+	await page.getByLabel('Check Indexer feeds every').fill('30');
 	await page.getByLabel('Titles to search each night').fill('7');
 	await page.getByLabel('Also find better copies each night').check();
 	await page.getByRole('button', { name: 'Save' }).click();
 	await expect(page.getByText('Search settings saved')).toBeVisible();
 	await page.reload();
-	await expect(page.getByLabel('Check Source feeds every (minutes)')).toHaveValue('30');
+	await expect(page.getByLabel('Check Indexer feeds every')).toHaveValue('30');
 	await expect(page.getByLabel('Titles to search each night')).toHaveValue('7');
 	await expect(page.getByLabel('Also find better copies each night')).toBeChecked();
 });
@@ -188,8 +233,8 @@ test('Settings > Search: the early and fake switches are saved', async () => {
 	await openAdvanced(page);
 	await expect(page.getByTestId('hold-unknown')).not.toBeChecked();
 	await page.getByLabel('Hours a Release may be early').fill('48');
-	await page.getByLabel('Smallest video file to place (MB)').fill('0');
-	await page.getByLabel('Episode length when not known (minutes)').fill('30');
+	await page.getByLabel('Smallest video file to import').fill('0');
+	await page.getByLabel('Episode length when not known').fill('30');
 	// The downloads in these tests are tiny stand-in files: the size floors
 	// at import stay off from here on (the Go tests cover them).
 	await page.getByTestId('import-floors').uncheck();
@@ -197,10 +242,10 @@ test('Settings > Search: the early and fake switches are saved', async () => {
 	await expect(page.getByText('Search settings saved')).toBeVisible();
 	await page.reload();
 	await expect(page.getByLabel('Hours a Release may be early')).toHaveValue('48');
-	await expect(page.getByLabel('Episode length when not known (minutes)')).toHaveValue('30');
+	await expect(page.getByLabel('Episode length when not known')).toHaveValue('30');
 	await expect(page.getByTestId('import-floors')).not.toBeChecked();
 	await page.getByLabel('Hours a Release may be early').fill('24');
-	await page.getByLabel('Episode length when not known (minutes)').fill('20');
+	await page.getByLabel('Episode length when not known').fill('20');
 	await page.getByRole('button', { name: 'Save' }).click();
 	await expect(page.getByText('Search settings saved').first()).toBeVisible();
 });
@@ -239,7 +284,8 @@ test('a member sees none of the search screens', async ({ browser }) => {
 
 test('no serious accessibility issues on the filled search screens', async () => {
 	const scan = async (where: string) => {
-		await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
+		// The movie opens on its Library tab (#1737), where a running download's bar loops; endless animations never finish.
+		await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => a.effect?.getComputedTiming().iterations !== Infinity).map((a) => a.finished.catch(() => undefined))));
 		const r = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze();
 		const bad = r.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
 		expect.soft(bad.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).slice(0, 3).join(', ')}`), where).toEqual([]);

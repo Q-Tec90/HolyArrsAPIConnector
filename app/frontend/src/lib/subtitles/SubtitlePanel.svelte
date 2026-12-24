@@ -5,6 +5,7 @@
 	import WishEditor from './LanguageWants.svelte';
 	import {
 		fileName,
+		foundSrt,
 		fromWords,
 		kindLabel,
 		langName,
@@ -18,6 +19,7 @@
 		scoreLines,
 		sourceLabel,
 		syncBody,
+		canUndoSync,
 		translateBody,
 		translateSources,
 		wantLabel,
@@ -31,6 +33,7 @@
 		type Translator,
 		type Want
 	} from './api.ts';
+	import { ask } from '#lib/ui/ask.svelte.ts';
 	import { onMount } from 'svelte';
 	import { to } from '../core/paths.ts';
 	import { api, message } from '../core/api.ts';
@@ -53,10 +56,11 @@
 	const idp = $derived(itemId ? `sub-e${itemId}` : `sub-t${titleId}`);
 	let data = $state<TitleSubtitles | null>(null);
 	let langs = $state<Language[]>([]);
-	let set = $state<Pick<SubtitleSettings, 'pass_mark_movie' | 'pass_mark_episode' | 'sync_from_fps' | 'sync_to_fps' | 'sync_step_ms' | 'languages'> | null>(null);
+	let set = $state<Pick<SubtitleSettings, 'pass_mark_movie' | 'pass_mark_episode' | 'sync_from_fps' | 'sync_to_fps' | 'sync_step_ms' | 'languages' | 'show_languages' | 'search_movies' | 'search_shows'> | null>(null);
 	let error = $state('');
 	let searching = $state(false);
 	let cleaning = $state(0); // a subtitle id, or -1 for the whole title
+	let undoing = $state(0);
 
 	let editing = $state(false);
 	let own = $state(false);
@@ -92,18 +96,21 @@
 
 	const passMark = $derived(set ? (movie ? set.pass_mark_movie : set.pass_mark_episode) : 0);
 	const step = $derived(set?.sync_step_ms ?? 500);
-	const myFiles = $derived((data?.files ?? []).filter((f) => !itemId || f.item_id === itemId));
+	const myFiles = $derived(data?.files ?? []);
 	const ownRow = $derived((data?.wishes ?? []).find((w) => (itemId ? w.item_id === itemId : !w.item_id && !w.version_id)));
 	const resolved = $derived(myFiles[0]?.wish);
 	const shown = $derived.by(() => {
+		// A kind switched off in Settings wins over the title's own languages.
+		const off = resolved ? resolved.from === 'off' : !!set && !(movie ? set.search_movies : set.search_shows);
+		if (off) return { languages: [], from: 'off' };
 		if (ownRow) return { languages: ownRow.languages, from: itemId ? 'episode' : 'title' };
 		if (resolved) return resolved;
-		return set ? { languages: set.languages, from: 'default' } : null;
+		return set ? { languages: (movie ? null : set.show_languages) ?? set.languages, from: 'default' } : null;
 	});
 
 	async function load() {
 		try {
-			data = await api.get<TitleSubtitles>(`/titles/${titleId}/subtitles`);
+			data = await api.get<TitleSubtitles>(`/titles/${titleId}/subtitles${itemId ? `?item_id=${itemId}` : ''}`);
 			missingCount = myFiles.reduce((n, f) => n + missing(f.subtitles).length, 0);
 			error = '';
 		} catch (e) {
@@ -228,8 +235,10 @@
 	async function choose(fileId: number, site: string, key: string) {
 		choosingKey = key;
 		try {
-			const r = await api.post<{ path: string }>(`/files/${fileId}/subtitles/choose`, { site, key });
-			toasts.push(t('subtitles.panel.chosen'), 'ok', { body: fileName(r.path) });
+			const r = await api.post<{ path: string; making?: boolean }>(`/files/${fileId}/subtitles/choose`, { site, key });
+			// A plugin site makes it in a Job of its own, which can take a while.
+			if (r.making) toasts.push(t('subtitles.panel.making'), 'ok');
+			else toasts.push(t('subtitles.panel.chosen'), 'ok', { body: fileName(r.path) });
 			choosing = 0;
 			await load();
 		} catch (e) {
@@ -267,6 +276,20 @@
 		}
 	}
 
+	// Puts back the text from before the Sync fix; the synced one goes to the holding folder.
+	async function undoSync(id: number) {
+		undoing = id;
+		try {
+			await api.post(`/subtitles/${id}/sync/undo`, {});
+			toasts.push(t('subtitles.panel.syncUndone'), 'ok', { body: t('subtitles.panel.oldInHolding') });
+			await load();
+		} catch (e) {
+			toasts.push(t('subtitles.panel.undoFailed'), 'fail', { body: message(e) });
+		} finally {
+			undoing = 0;
+		}
+	}
+
 	function openTurn(s: SubtitleRow) {
 		closeForms();
 		turning = s.ID;
@@ -275,12 +298,33 @@
 	}
 
 	// Runs the cleanup steps from Settings again; the text before goes to the holding folder.
-	async function clean(id?: number) {
+	// A subtitle another app left there is cleaned only after the owner says yes.
+	async function clean(id?: number, found = false) {
+		let others = 0;
+		if (!id) {
+			// Clean all covers the whole title, but an episode's panel loaded only its own Files.
+			let all = data;
+			if (itemId) {
+				cleaning = -1;
+				try {
+					all = await api.get<TitleSubtitles>(`/titles/${titleId}/subtitles`);
+				} catch (e) {
+					toasts.push(t('subtitles.panel.cleanFailed'), 'fail', { body: message(e) });
+					return;
+				} finally {
+					cleaning = 0;
+				}
+			}
+			others = (all?.files ?? []).flatMap((f) => present(f.subtitles)).filter(foundSrt).length;
+		}
+		if (found && !(await ask(t('subtitles.panel.cleanFoundAsk'), { yes: t('subtitles.panel.clean') }))) return;
+		if (others && !(await ask(t('subtitles.panel.cleanAllFoundAsk', { n: others }), { yes: t('subtitles.panel.cleanAll') }))) return;
+		const q = found || others ? '?found=true' : '';
 		cleaning = id ?? -1;
 		try {
 			const r = id
-				? await api.post<{ changed: boolean }>(`/subtitles/${id}/clean`, {})
-				: await api.post<{ changed: number }>(`/titles/${titleId}/subtitles/clean`, {});
+				? await api.post<{ changed: boolean }>(`/subtitles/${id}/clean${q}`, {})
+				: await api.post<{ changed: number }>(`/titles/${titleId}/subtitles/clean${q}`, {});
 			const n = typeof r.changed === 'number' ? r.changed : r.changed ? 1 : 0;
 			if (n) toasts.push(id ? t('subtitles.panel.cleaned') : t('subtitles.panel.cleanedCount', { n }), 'ok', { body: t('subtitles.panel.oldInHolding') });
 			else toasts.push(t('subtitles.panel.nothingToClean'), 'ok');
@@ -314,7 +358,7 @@
 		<Button size="sm" icon="search" onclick={search} disabled={searching} busy={searching} data-testid="subtitle-search">
 			{t('subtitles.panel.look')}
 		</Button>
-		{#if showFiles && myFiles.some((f) => present(f.subtitles).some((s) => ours(s) && s.relative_path?.endsWith('.srt')))}
+		{#if showFiles && myFiles.some((f) => present(f.subtitles).some((s) => (ours(s) && s.relative_path?.endsWith('.srt')) || foundSrt(s)))}
 			<Button size="sm" variant="plain" onclick={() => clean()} disabled={cleaning !== 0} busy={cleaning === -1} data-testid="subtitle-clean-all">{t('subtitles.panel.cleanAll')}</Button>
 		{/if}
 	</div>
@@ -327,7 +371,7 @@
 			<div class="wish">
 				<p class="small" data-testid="subtitle-wish">
 					<b>{t('subtitles.panel.languages')}</b>
-					<span class="wish-v">{shown ? wishLine(shown.languages, langs) : '…'}{#if shown}{' · '}<span class="muted">{fromWords(shown.from, movie)}</span>{/if}</span>
+					<span class="wish-v">{shown ? wishLine(shown.languages, langs) : '…'}{#if shown}{' · '}{#if shown.from === 'off' && session.can('settings')}<a class="muted" href={to('/settings/subtitles')} data-testid="subtitle-off-link">{fromWords(shown.from, movie)}</a>{:else}<span class="muted">{fromWords(shown.from, movie)}</span>{/if}{/if}</span>
 				</p>
 				<Button variant="plain" size="sm" onclick={startWish} aria-label={t('subtitles.panel.changeLanguages')} data-testid="subtitle-wish-change">{t('subtitles.panel.change')}</Button>
 			</div>
@@ -385,13 +429,18 @@
 										{#if ours(s)}
 											<span class="row sub-actions">
 												<Button variant="plain" size="sm" onclick={() => openSync(s)} aria-label={t('subtitles.panel.syncFor', { name: langName(s.language, langs) })} data-testid="subtitle-sync">{t('subtitles.panel.syncFix')}</Button>
+												{#if canUndoSync(s)}<Button variant="plain" size="sm" onclick={() => undoSync(s.ID)} disabled={undoing !== 0} busy={undoing === s.ID} aria-label={t('subtitles.panel.undoSyncFor', { name: langName(s.language, langs) })} data-testid="subtitle-undo-sync">{t('subtitles.panel.undoSync')}</Button>{/if}
 												{#if s.relative_path?.endsWith('.srt')}<Button variant="plain" size="sm" onclick={() => clean(s.ID)} disabled={cleaning !== 0} busy={cleaning === s.ID} aria-label={t('subtitles.panel.cleanFor', { name: langName(s.language, langs) })} data-testid="subtitle-clean">{t('subtitles.panel.clean')}</Button>{/if}
 												<Button variant="plain" size="sm" onclick={() => openTurn(s)} aria-label={t('subtitles.panel.turnDownFor', { name: langName(s.language, langs) })} data-testid="subtitle-turn-down">{t('subtitles.panel.turnDown')}</Button>
+											</span>
+										{:else if foundSrt(s)}
+											<span class="row sub-actions">
+												<Button variant="plain" size="sm" onclick={() => clean(s.ID, true)} disabled={cleaning !== 0} busy={cleaning === s.ID} aria-label={t('subtitles.panel.cleanFor', { name: langName(s.language, langs) })} data-testid="subtitle-clean-found">{t('subtitles.panel.clean')}</Button>
 											</span>
 										{/if}
 									</div>
 									<p class="xs muted">
-										{sourceLabel(s)}{#if s.saved_at} · {t('subtitles.panel.savedAt', { when: dateTime(s.saved_at) })}{/if}{#if s.relative_path} · <span class="mono">{fileName(s.relative_path)}</span>{/if}
+										{sourceLabel(s)}{#if s.saved_at}{' · '}{t('subtitles.panel.savedAt', { when: dateTime(s.saved_at) })}{/if}{#if s.relative_path}{' · '}<span class="mono">{fileName(s.relative_path)}</span>{/if}
 									</p>
 									{#if syncing === s.ID}
 										<form class="inline" onsubmit={sync} aria-label={t('subtitles.panel.syncFix')}>
@@ -507,7 +556,7 @@
 													<div class="sub-top">
 														<span class="grow">
 															<span class="mono small rel">{c.release_names?.[0] ?? c.title ?? c.key}</span>
-															<span class="xs muted">{c.site}{#if c.machine_made} · {madeLabel(c.machine_made)}{/if}{#if c.hearing_impaired} · {t('subtitles.panel.cHi')}{/if}{#if c.forced} · {t('subtitles.panel.cForced')}{/if}{#if c.trusted} · {t('subtitles.panel.cTrusted')}{/if}{#if c.downloads} · {t('subtitles.panel.cDownloads', { count: c.downloads })}{/if}</span>
+															<span class="xs muted">{c.site}{#if c.machine_made}{' · '}{madeLabel(c.machine_made)}{/if}{#if c.hearing_impaired}{' · '}{t('subtitles.panel.cHi')}{/if}{#if c.forced}{' · '}{t('subtitles.panel.cForced')}{/if}{#if c.trusted}{' · '}{t('subtitles.panel.cTrusted')}{/if}{#if c.downloads}{' · '}{t('subtitles.panel.cDownloads', { count: c.downloads })}{/if}</span>
 														</span>
 														<span class="chip {c.score.refused ? 'fail' : passes(c.score.total, passMark) ? 'ok' : 'wait'}" data-testid="subtitle-choice-score">{c.score.total}/100</span>
 														<Button variant="plain" size="sm" disabled={!!choosingKey} busy={choosingKey === c.key} onclick={() => choose(f.file_id, c.site, c.key)} aria-label={t('subtitles.panel.chooseFrom', { name: c.release_names?.[0] ?? c.key, site: c.site })}>{t('subtitles.panel.choose')}</Button>
@@ -563,7 +612,7 @@
 		margin: 0;
 		padding: 14px 20px;
 		border: 0;
-		border-radius: 16px;
+		border-radius: var(--r-panel);
 		background: var(--surface-2);
 	}
 	.wish {
@@ -584,7 +633,7 @@
 		margin-top: var(--s-3);
 		padding: var(--s-4);
 		border: 1px solid var(--line);
-		border-radius: 6px;
+		border-radius: var(--r-sm);
 		background: var(--surface-2, var(--surface-3));
 	}
 	.group {

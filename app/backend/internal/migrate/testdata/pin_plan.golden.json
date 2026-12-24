@@ -63,6 +63,9 @@
               "never": [
                 ""
               ],
+              "keep": [
+                ""
+              ],
               "blocked_groups": [
                 ""
               ],
@@ -106,7 +109,8 @@
               ],
               "devices": [
                 ""
-              ]
+              ],
+              "release_policy": "s"
             },
             "traits": [
               {
@@ -181,6 +185,9 @@
             },
             "release_gate": "s",
             "gate_delay_days": 7,
+            "episode_order": "s",
+            "new_seasons": "s",
+            "season_folders": "s",
             "qualities": {
               "s": "s"
             },
@@ -191,6 +198,12 @@
                   "number": 0
                 }
               ]
+            },
+            "releases": {
+              "s": {
+                "name": "s",
+                "group": "s"
+              }
             },
             "history": [
               {
@@ -207,7 +220,35 @@
                 "size": 7
               }
             ],
-            "app": "s"
+            "app": "s",
+            "four_k": {
+              "library": "s",
+              "folder": "s",
+              "pick_rules": "s",
+              "keep_up_to_date": true,
+              "seasons_off": [
+                0
+              ],
+              "episodes_off": [
+                {
+                  "season": 0,
+                  "episode": 0
+                }
+              ],
+              "qualities": {
+                "": ""
+              },
+              "releases": {
+                "": {}
+              },
+              "file": "s",
+              "unresolved": "s",
+              "from": "s",
+              "old_episodes": {
+                "": null
+              }
+            },
+            "file": "s"
           },
           "never_add": {
             "kind": "s",
@@ -245,8 +286,23 @@
               "s"
             ],
             "priority": 7,
+            "use_for": {
+              "feed": true,
+              "auto_search": true,
+              "hand_search": true
+            },
             "needs_key": true,
-            "on": true
+            "on": true,
+            "same_as": [
+              {
+                "app": "s",
+                "name": "s",
+                "url": "s"
+              }
+            ],
+            "through": [
+              "s"
+            ]
           },
           "downloader": {
             "kind": "s",
@@ -274,12 +330,17 @@
               {
                 "language": "s",
                 "hearing_impaired": "s",
-                "forced": true
+                "forced": true,
+                "audio": "s"
               }
             ],
+            "shows": true,
             "site_kind": "s",
             "site_url": "s",
-            "needs_account": true
+            "needs_account": true,
+            "search_off": [
+              "s"
+            ]
           },
           "person": {
             "app": "s",
@@ -333,6 +394,7 @@
             "smtp_user": "s",
             "staff_to": "s",
             "chat_id": "s",
+            "thread_id": "s",
             "server_url": "s",
             "allow_local": true,
             "moments": [
@@ -341,7 +403,8 @@
           },
           "file_rules": {
             "kind": "s",
-            "unkeep_deleted": true
+            "unkeep_deleted": true,
+            "look_again": true
           },
           "turn_down": {
             "kind": "s",

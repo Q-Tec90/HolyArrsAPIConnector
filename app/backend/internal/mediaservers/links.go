@@ -3,7 +3,6 @@ package mediaservers
 import (
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"log"
 	"net"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 )
 
@@ -83,11 +83,25 @@ func (l *Linker) WatchLinks(ctx context.Context, titleID int64) ([]WatchLink, er
 	if err != nil {
 		return nil, err
 	}
+	shown := map[string]bool{}
 	for _, m := range ms {
+		if isPlugin(m) {
+			u, err := l.pluginItemLink(ctx, m, t.Kind, ids)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				log.Printf("media servers: %s: open link: %v", m.Name, err)
+			} else if u != "" && !shown[u] {
+				shown[u] = true
+				out = append(out, WatchLink{Server: m.Name, Kind: m.Kind, URL: u})
+			}
+			continue
+		}
 		if m.Kind != "plex" {
 			m.WebURL = browserAddress(m)
 		}
-		if m.TokenSecretID == nil || (m.Kind != "plex" && m.WebURL == "") || (m.Kind != "plex" && m.Kind != "jellyfin" && m.Kind != "emby") {
+		if m.TokenSecretID == nil || (m.Kind != "plex" && m.WebURL == "") || (m.Kind != "plex" && m.Kind != "jellyfin" && m.Kind != "emby" && m.Kind != "silo") {
 			continue
 		}
 		item, sid, err := l.findItem(ctx, m, t.Kind, ids)
@@ -98,8 +112,10 @@ func (l *Linker) WatchLinks(ctx context.Context, titleID int64) ([]WatchLink, er
 			log.Printf("media servers: %s: open link: %v", m.Name, err)
 			continue
 		}
-		if item != "" {
-			out = append(out, WatchLink{Server: m.Name, Kind: m.Kind, URL: watchURL(m, item, sid)})
+		// Two rows for one server give the same link; keep the first.
+		if u := watchURL(m, item, sid); item != "" && !shown[u] {
+			shown[u] = true
+			out = append(out, WatchLink{Server: m.Name, Kind: m.Kind, URL: u})
 		}
 	}
 	return out, nil
@@ -122,6 +138,12 @@ func (l *Linker) findItem(ctx context.Context, m domain.MediaServer, kind string
 		if err == nil {
 			sid, err = l.plexMachineID(ctx, m)
 		}
+	} else if m.Kind == "silo" {
+		typ := "movie"
+		if kind == "show" {
+			typ = "series"
+		}
+		items, err = l.siloItems(ctx, m, typ)
 	} else {
 		itemType := "Movie"
 		if kind == "show" {
@@ -153,11 +175,27 @@ func firstOf(items map[string]string, ids []string) string {
 // and later ignore AnyProviderIdEquals, so the list is read whole.
 func (l *Linker) jellyItems(ctx context.Context, m domain.MediaServer, itemType string) (map[string]string, error) {
 	out := map[string]string{}
+	err := l.jellyWalk(ctx, m, "", itemType, func(item string, ids []string) {
+		for _, id := range ids {
+			out[id] = item
+		}
+	})
+	return out, err
+}
+
+// jellyWalk reads every item of itemType (Movie, Series) on a Jellyfin or
+// Emby server, or in one of its libraries (parent; "" for all), a page at
+// a time, with its ids (tvdb:1, tmdb:2, imdb:tt3).
+func (l *Linker) jellyWalk(ctx context.Context, m domain.MediaServer, parent, itemType string, each func(item string, ids []string)) error {
+	in := ""
+	if parent != "" {
+		in = "&ParentId=" + url.QueryEscape(parent)
+	}
 	for start := 0; ; start += watchPage {
-		b, err := l.do(ctx, m, http.MethodGet, "/Items?Recursive=true&IncludeItemTypes="+itemType+"&Fields=ProviderIds&EnableImages=false&EnableUserData=false"+
+		b, err := l.do(ctx, m, http.MethodGet, "/Items?Recursive=true&IncludeItemTypes="+itemType+in+"&Fields=ProviderIds&EnableImages=false&EnableUserData=false"+
 			"&StartIndex="+strconv.Itoa(start)+"&Limit="+strconv.Itoa(watchPage), nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var r struct {
 			Items []struct {
@@ -166,17 +204,19 @@ func (l *Linker) jellyItems(ctx context.Context, m domain.MediaServer, itemType 
 			}
 		}
 		if err := json.Unmarshal(b, &r); err != nil {
-			return nil, errors.New("the server's answer was not an item list")
+			return errors.New("the server's answer was not an item list")
 		}
 		for _, it := range r.Items {
+			var ids []string
 			for k, v := range it.ProviderIDs {
 				if k = strings.ToLower(k); v != "" && (k == "tvdb" || k == "tmdb" || k == "imdb") {
-					out[k+":"+v] = it.ID
+					ids = append(ids, k+":"+v)
 				}
 			}
+			each(it.ID, ids)
 		}
 		if len(r.Items) < watchPage {
-			return out, nil
+			return nil
 		}
 	}
 }
@@ -211,37 +251,12 @@ func (l *Linker) plexKeys(ctx context.Context, m domain.MediaServer, kind string
 		if s.Type != "movie" {
 			continue
 		}
-		for start := 0; ; start += watchPage {
-			b, err := l.do(ctx, m, http.MethodGet, "/library/sections/"+url.PathEscape(s.Key)+"/all?type=1&includeGuids=1"+plexRange(start), nil)
-			if err != nil {
-				return nil, err
+		if err := l.plexWalk(ctx, m, s, func(_ string, it plexItem, ids []string) {
+			for _, id := range ids {
+				out[id] = it.ratingKey
 			}
-			var mc struct {
-				Videos []struct {
-					RatingKey string `xml:"ratingKey,attr"`
-					GUID      string `xml:"guid,attr"`
-					Guids     []struct {
-						ID string `xml:"id,attr"`
-					} `xml:"Guid"`
-				} `xml:"Video"`
-			}
-			if err := xml.Unmarshal(b, &mc); err != nil {
-				return nil, errors.New("the server's answer was not a Plex movie list")
-			}
-			for _, v := range mc.Videos {
-				gs := []string{v.GUID}
-				for _, g := range v.Guids {
-					gs = append(gs, g.ID)
-				}
-				for _, g := range gs {
-					if id := plexGUID(g); id != "" {
-						out[id] = v.RatingKey
-					}
-				}
-			}
-			if len(mc.Videos) < watchPage {
-				break
-			}
+		}); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -257,7 +272,7 @@ func (l *Linker) plexMachineID(ctx context.Context, m domain.MediaServer) (strin
 	var mc struct {
 		ID string `xml:"machineIdentifier,attr"`
 	}
-	if err := xml.Unmarshal(b, &mc); err != nil || mc.ID == "" {
+	if err := outbound.UnmarshalXML(b, &mc); err != nil || mc.ID == "" {
 		return "", errors.New("the server's answer was not its Plex identity")
 	}
 	return mc.ID, nil
@@ -265,8 +280,11 @@ func (l *Linker) plexMachineID(ctx context.Context, m domain.MediaServer) (strin
 
 // watchURL is item's page in the server's web app: Plex's details page
 // (at app.plex.tv, or the server's own web app when it has a browser
-// address), Jellyfin's details page or Emby's item page.
+// address), Jellyfin's details page, Emby's item page or Silo's item page.
 func watchURL(m domain.MediaServer, item, serverID string) string {
+	if m.Kind == "silo" {
+		return m.WebURL + "/item/" + url.PathEscape(item)
+	}
 	if m.Kind == "plex" {
 		web := "https://app.plex.tv/desktop"
 		if m.WebURL != "" {
@@ -281,7 +299,7 @@ func watchURL(m domain.MediaServer, item, serverID string) string {
 	return m.WebURL + "/web/#/details?" + q
 }
 
-// browserAddress is where browsers open a Jellyfin or Emby server: its
+// browserAddress is where browsers open a Jellyfin, Emby or Silo server: its
 // browser address, else its connection address when a browser elsewhere can
 // reach that too (an IP that is not loopback, or a dotted name). Docker-only
 // names like http://jellyfin:8096 and localhost give none, so no button.

@@ -115,6 +115,34 @@ func (h *OrganiseHandlers) dismissLeftover(w http.ResponseWriter, r *http.Reques
 	webserver.WriteJSON(w, http.StatusOK, map[string]any{"file_id": fid, "dismissed": body.Dismissed})
 }
 
+// deleteLeftover deletes one leftover copy of a title: it goes to the
+// holding folder, where Recently deleted can restore it.
+func (h *OrganiseHandlers) deleteLeftover(w http.ResponseWriter, r *http.Request) {
+	t, ok := h.TitleID(w, r)
+	if !ok {
+		return
+	}
+	fid, err := strconv.ParseInt(r.PathValue("fid"), 10, 64)
+	if err != nil || fid <= 0 {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	p, err := h.Lib.RemoveLeftover(r.Context(), t.ID, fid, webserver.ActorOr(r, database.Actor{Kind: "user", ID: 1}))
+	var kept ErrFileKept
+	switch {
+	case errors.Is(err, ErrNoSuchFile):
+		webserver.Fail(w, http.StatusNotFound, "no such file in this title")
+	case errors.As(err, &kept), errors.Is(err, ErrProtectedFile):
+		webserver.WriteJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "plan": p})
+	case errors.Is(err, ErrAlreadyRemoved):
+		webserver.Fail(w, http.StatusConflict, err.Error())
+	case err != nil:
+		webserver.Internal(w, "api", err)
+	default:
+		webserver.WriteJSON(w, http.StatusOK, p)
+	}
+}
+
 // rescanTitle queues one Job that refreshes the title's episode list and
 // looks at its folder again; GET /api/v1/jobs/{id} gives the counts.
 func (h *OrganiseHandlers) rescanTitle(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +157,51 @@ func (h *OrganiseHandlers) rescanTitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	webserver.WriteJSON(w, http.StatusAccepted, map[string]any{"job_id": id})
+}
+
+// relinkFolder points a Version at the folder its title was renamed to on
+// disk, and scans the title again.
+func (h *OrganiseHandlers) relinkFolder(w http.ResponseWriter, r *http.Request) {
+	t, ok := h.TitleID(w, r)
+	if !ok {
+		return
+	}
+	vid, err := strconv.ParseInt(r.PathValue("vid"), 10, 64)
+	if err != nil || vid <= 0 {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	var body struct {
+		Folder string `json:"folder"`
+	}
+	if !webserver.Decode(w, r, &body, `send {"folder": "<the folder's name inside the Library folder>"}`) {
+		return
+	}
+	res, err := h.Lib.RelinkFolder(r.Context(), t.ID, vid, body.Folder, h.actor(r))
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	webserver.WriteJSON(w, http.StatusOK, res)
+}
+
+// relinkCandidates answers the folders a renamed Version may now be in.
+func (h *OrganiseHandlers) relinkCandidates(w http.ResponseWriter, r *http.Request) {
+	t, ok := h.TitleID(w, r)
+	if !ok {
+		return
+	}
+	vid, err := strconv.ParseInt(r.PathValue("vid"), 10, 64)
+	if err != nil || vid <= 0 {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	out, missing, err := h.Lib.RelinkCandidates(r.Context(), t.ID, vid)
+	if err != nil {
+		h.Fail(w, err)
+		return
+	}
+	webserver.WriteJSON(w, http.StatusOK, map[string]any{"folders": out, "missing": missing})
 }
 
 func (h *OrganiseHandlers) actor(r *http.Request) domain.Actor {
@@ -157,4 +230,35 @@ func (h *OrganiseHandlers) slotPoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	webserver.WriteJSON(w, http.StatusOK, p)
+}
+
+// leftoverVersion makes a leftover cut of a movie its own Version, sharing
+// the movie's folder (#1790). Nothing on disk moves.
+func (h *OrganiseHandlers) leftoverVersion(w http.ResponseWriter, r *http.Request) {
+	t, ok := h.TitleID(w, r)
+	if !ok {
+		return
+	}
+	fid, err := strconv.ParseInt(r.PathValue("fid"), 10, 64)
+	if err != nil || fid <= 0 {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	var body struct {
+		Label string `json:"label"`
+	}
+	if r.ContentLength != 0 && !webserver.Decode(w, r, &body, `send {"label": "<Version name>"}, or nothing to name it from the file`) {
+		return
+	}
+	v, err := h.Lib.LeftoverVersion(r.Context(), t.ID, fid, body.Label, h.actor(r))
+	switch {
+	case errors.Is(err, ErrNoSuchFile):
+		webserver.Fail(w, http.StatusNotFound, "no such file in this title")
+	case errors.Is(err, ErrNotACut), errors.Is(err, ErrVersionLabel), errors.Is(err, ErrVersionFolder):
+		webserver.Fail(w, http.StatusConflict, err.Error())
+	case err != nil:
+		h.Fail(w, err)
+	default:
+		webserver.WriteJSON(w, http.StatusCreated, map[string]any{"version_id": v.ID, "label": v.Label, "edition": v.Edition})
+	}
 }

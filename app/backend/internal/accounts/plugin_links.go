@@ -87,12 +87,18 @@ func newLinkCode(plugin, external string, now time.Time) string {
 	}
 }
 
-// takeLinkCode uses a code once.
-func takeLinkCode(code string, now time.Time) (linkCode, bool) {
+// cleanLinkCode accepts 48210937 as well as 4821-0937.
+func cleanLinkCode(code string) string {
 	code = strings.TrimSpace(code)
 	if len(code) == 8 && !strings.Contains(code, "-") {
 		code = code[:4] + "-" + code[4:]
 	}
+	return code
+}
+
+// takeLinkCode uses a code once.
+func takeLinkCode(code string, now time.Time) (linkCode, bool) {
+	code = cleanLinkCode(code)
 	linkMu.Lock()
 	c, ok := linkCodes[code]
 	delete(linkCodes, code)
@@ -103,10 +109,25 @@ func takeLinkCode(code string, now time.Time) (linkCode, bool) {
 	return c, true
 }
 
+// peekLinkCode reads a code without using it, so the person can see who
+// they are about to link before they say yes.
+func peekLinkCode(code string, now time.Time) (linkCode, bool) {
+	linkMu.Lock()
+	c, ok := linkCodes[cleanLinkCode(code)]
+	linkMu.Unlock()
+	if !ok || now.After(c.until) || PluginTokenScopes(c.plugin) == nil {
+		return linkCode{}, false
+	}
+	return c, true
+}
+
 func (a *Auth) pluginLinkRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/v1/plugin-hooks/link", a.pluginLinkCode)
+	m.HandleFunc("GET /api/v1/plugin-hooks/links", a.pluginOwnLinks)
+	m.HandleFunc("DELETE /api/v1/plugin-hooks/links/{user}", a.removePluginOwnLink)
 	m.HandleFunc("GET /api/v1/my/plugin-links", a.myPluginLinks)
 	m.HandleFunc("POST /api/v1/my/plugin-links", a.addMyPluginLink)
+	m.HandleFunc("GET /api/v1/my/plugin-links/code/{code}", a.peekMyPluginLink)
 	m.HandleFunc("DELETE /api/v1/my/plugin-links/{plugin}", a.removeMyPluginLink)
 }
 
@@ -130,7 +151,51 @@ func (a *Auth) pluginLinkCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := newLinkCode(who.PluginID, ext, a.now())
-	writeJSON(w, http.StatusOK, map[string]any{"code": code, "expires": a.now().Add(linkLife).UTC()})
+	// link_path opens My account with the code filled in: the plugin puts the
+	// address people open HolyArrs at in front and sends it as a button.
+	writeJSON(w, http.StatusOK, map[string]any{"code": code, "expires": a.now().Add(linkLife).UTC(),
+		"link_path": webserver.URLBaseFrom(r.Context()) + "/settings/account?link=" + code})
+}
+
+// pluginOwnLinks: a plugin reads who linked it, with the outside account it
+// named when it asked for each code. Without this it never learns who typed
+// a code, so it cannot name anyone in PluginForUserHeader.
+func (a *Auth) pluginOwnLinks(w http.ResponseWriter, r *http.Request) {
+	who, ok := webserver.From(r.Context())
+	if !ok || who.Via != "plugin" || who.UserID != 0 {
+		fail(w, http.StatusForbidden, "only a running plugin calls this")
+		return
+	}
+	ls, err := pluginLinksFor(r.Context(), a.s.Read(), who.PluginID)
+	if err != nil {
+		webserver.Internal(w, "accounts", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"links": ls})
+}
+
+// removePluginOwnLink: a plugin drops its own link to one person (they
+// unlinked in the outside service); it can then no longer act for them.
+func (a *Auth) removePluginOwnLink(w http.ResponseWriter, r *http.Request) {
+	who, ok := webserver.From(r.Context())
+	if !ok || who.Via != "plugin" || who.UserID != 0 {
+		fail(w, http.StatusForbidden, "only a running plugin calls this")
+		return
+	}
+	user, err := strconv.ParseInt(r.PathValue("user"), 10, 64)
+	if err != nil || user <= 0 {
+		fail(w, http.StatusBadRequest, "name the person by their user id")
+		return
+	}
+	err = a.s.WriteCore(r.Context(), func(tx *sql.Tx) error {
+		return removePluginLink(r.Context(), tx, who.PluginID, user)
+	})
+	if err != nil {
+		webserver.Internal(w, "accounts", err)
+		return
+	}
+	log.Printf("accounts: plugin %s removed its link to user %d", who.PluginID, user)
+	a.pluginOwnLinks(w, r)
 }
 
 func (a *Auth) myPluginLinks(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +243,28 @@ func (a *Auth) addMyPluginLink(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("accounts: user %d linked plugin %s", me.UserID, c.plugin)
 	a.myPluginLinks(w, r)
+}
+
+// peekMyPluginLink shows which plugin and outside account a code from a link
+// belongs to, without using it. Wrong codes count against the same limit as
+// typed ones, so it cannot be used to guess.
+func (a *Auth) peekMyPluginLink(w http.ResponseWriter, r *http.Request) {
+	me, ok := webserver.From(r.Context())
+	if !ok || me.Via == "plugin" || me.Via == "local_network" || me.UserID == 0 {
+		fail(w, http.StatusForbidden, "sign in to link a plugin to your account")
+		return
+	}
+	if tooManyLinkFails(me.UserID, a.now()) {
+		fail(w, http.StatusTooManyRequests, "too many wrong codes; try again in ten minutes")
+		return
+	}
+	c, ok := peekLinkCode(r.PathValue("code"), a.now())
+	if !ok {
+		linkFailed(me.UserID, a.now())
+		fail(w, http.StatusNotFound, "that code is wrong or has run out; ask the plugin for a new one")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"plugin": c.plugin, "external": c.external})
 }
 
 func (a *Auth) removeMyPluginLink(w http.ResponseWriter, r *http.Request) {

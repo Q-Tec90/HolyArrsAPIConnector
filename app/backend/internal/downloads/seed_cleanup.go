@@ -76,14 +76,30 @@ func (m *Manager) tidy(ctx context.Context) {
 // cleanSeeded removes every candidate whose seeding is done. Candidates are
 // read from their Downloader by hash, never from a background list.
 func (m *Manager) cleanSeeded(ctx context.Context) {
-	found, err := seedCandidates(ctx, m.Store.Read())
+	found, refused, err := seedCandidates(ctx, m.Store.Read())
 	if err != nil || len(found) == 0 {
 		return
 	}
 	// Only after a done import, with nothing placing or waiting for a person.
+	// A torrent Discard marked goes while its refusal is still the last word;
+	// one imported by hand since goes as any imported torrent.
 	var list []domain.Download
+	ids := make([]int64, 0, len(found))
 	for _, d := range found {
-		if ok, err := mediafiles.ImportSettled(ctx, m.Store.Read(), d.ID, d.SlotIDs); err == nil && ok {
+		ids = append(ids, d.ID)
+	}
+	// A video no episode fits keeps its torrent: it is the only copy (#2571).
+	unmatched, uerr := mediafiles.UnmatchedWaiting(ctx, m.Store.Read(), ids)
+	for _, d := range found {
+		if uerr != nil || len(unmatched[d.ID]) > 0 {
+			continue
+		}
+		ok, err := mediafiles.ImportSettled(ctx, m.Store.Read(), d.ID, d.SlotIDs)
+		refused[d.ID] = err == nil && !ok && refused[d.ID]
+		if refused[d.ID] {
+			ok, err = mediafiles.ImportRefused(ctx, m.Store.Read(), d.ID, d.SlotIDs)
+		}
+		if err == nil && ok {
 			list = append(list, d)
 		}
 	}
@@ -103,13 +119,30 @@ func (m *Manager) cleanSeeded(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		var global *qbitGlobalLimits
+		globalRead := false
 		for _, d := range dls {
 			j, ok := jobs[strings.ToLower(d.ExternalID)]
 			if !ok || packStillOpen(d) {
 				continue
 			}
-			if why := seedingDone(dr, j); why != "" {
-				m.removeSeeded(ctx, dr, e, d, j, why)
+			g := dr.SeedGoal
+			if sg := sourceSeedGoal(ctx, m.Store.Read(), d); sg != nil {
+				g = *sg
+			}
+			// No goal anywhere: a paused qBittorrent torrent is done only
+			// once it hit a share limit, so a pause by hand keeps it.
+			if !hasSeedGoal(dr, g) && dr.Adapter == "qbittorrent" && clientStopped(dr.Adapter, j) {
+				if !globalRead {
+					globalRead = true
+					global = m.globalLimitsOf(ctx, dr)
+				}
+				if met, known := qbitLimitMet(j, global, m.now()); known && !met {
+					continue
+				}
+			}
+			if why := seedingDoneGoal(dr, g, j); why != "" {
+				m.removeSeeded(ctx, dr, e, d, j, why, refused[d.ID])
 			}
 		}
 	}
@@ -169,14 +202,23 @@ func packStillOpen(d domain.Download) bool {
 // seedingDone says why seeding of j is done, or "" while it is not. An errored
 // torrent is never done.
 func seedingDone(dr domain.Downloader, j Job) string {
+	return seedingDoneGoal(dr, dr.SeedGoal, j)
+}
+
+// hasSeedGoal says g is a goal dr can check.
+func hasSeedGoal(dr domain.Downloader, g domain.SeedGoal) bool {
+	return seedGoalAdapters[dr.Adapter] && ((g.Ratio != nil && *g.Ratio > 0) || (g.Minutes != nil && *g.Minutes > 0))
+}
+
+// seedingDoneGoal is seedingDone with goal g: the Source's when it has one,
+// else the Downloader's.
+func seedingDoneGoal(dr domain.Downloader, g domain.SeedGoal, j Job) string {
 	if j.State != StateFinished || j.Progress < 1 || clientError(j.Detail) {
 		return ""
 	}
-	g := dr.SeedGoal
 	// With a goal set, a pause (by hand or by a lower client limit) is not
 	// enough: the goal must be met too.
-	hasGoal := seedGoalAdapters[dr.Adapter] && ((g.Ratio != nil && *g.Ratio > 0) || (g.Minutes != nil && *g.Minutes > 0))
-	if !hasGoal && clientStopped(dr.Adapter, j) {
+	if !hasSeedGoal(dr, g) && clientStopped(dr.Adapter, j) {
 		return dr.Name + " stopped seeding it"
 	}
 	if !seedGoalAdapters[dr.Adapter] {
@@ -220,13 +262,18 @@ func clientError(detail string) bool {
 }
 
 // removeSeeded ends d as cleaned and asks the Downloader to let go of it. A
-// client that does not answer is asked again on a later sync.
-func (m *Manager) removeSeeded(ctx context.Context, dr domain.Downloader, e Engine, d domain.Download, j Job, why string) {
-	deleteFiles, kept := dr.SeedGoal.DeleteFiles, ""
+// client that does not answer is asked again on a later sync. A refused
+// download placed nothing in the Library, so its files go with it, as
+// Remove failed downloads says, unless keepFilesWhy keeps them.
+func (m *Manager) removeSeeded(ctx context.Context, dr domain.Downloader, e Engine, d domain.Download, j Job, why string, refused bool) {
+	deleteFiles, kept := dr.SeedGoal.DeleteFiles || refused, ""
 	if deleteFiles {
 		if kept = m.keepFilesWhy(ctx, e, dr, j); kept != "" {
 			deleteFiles = false
 		}
+	}
+	if refused {
+		why += "; its import was refused"
 	}
 	reason := "removed after seeding: " + why
 	next := d
@@ -243,6 +290,11 @@ func (m *Manager) removeSeeded(ctx context.Context, dr domain.Downloader, e Engi
 	}
 	m.publish("download", next)
 	if err := e.Remove(ctx, d.ExternalID, deleteFiles); err != nil && !errors.Is(err, ErrNotFound) {
+		if why := refusal(err); why != "" {
+			m.removalRefused(ctx, &next, dr, why, deleteFiles)
+			return
+		}
+		m.removalLater(ctx, d.ID, "")
 		m.event(ctx, &next, "download_not_removed", fmt.Sprintf("Could not remove the seeded download from %s: %v; HolyArrs tries again on the next sync", dr.Name, firstLine(err.Error())))
 		return
 	}
@@ -286,21 +338,11 @@ func (m *Manager) keepFilesWhy(ctx context.Context, e Engine, dr domain.Download
 	if dr.Protocol == "usenet" {
 		return ""
 	}
-	all, err := listEverything(ctx, e, dr)
+	all, err := m.clientJobs(ctx, e, dr)
 	if err != nil {
-		return "HolyArrs could not check whether another torrent uses them"
+		return cantCheckShared
 	}
-	sep := theirSep(content)
-	for _, o := range all {
-		oc := contentOf(o)
-		if oc == "" || strings.EqualFold(o.ID, j.ID) {
-			continue
-		}
-		if oc == content || strings.HasPrefix(oc, content+sep) || strings.HasPrefix(content, oc+sep) {
-			return "another torrent in " + dr.Name + " uses " + content
-		}
-	}
-	return ""
+	return sharedWhy(dr, all, j, func(Job) bool { return false })
 }
 
 // contentOf is where a job's data is, as the client sees it.

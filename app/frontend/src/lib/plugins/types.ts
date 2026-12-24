@@ -34,6 +34,8 @@ export interface Plugin {
 	author?: string;
 	description?: string;
 	icon?: string;
+	/** Download types the plugin brings itself, such as soulseek. */
+	download_types?: string[];
 	/** The robot's copy of the logo on the plugin site: images/<id>/icon-256.webp. Wins over icon. */
 	icon_url?: string;
 	access: PluginAccess | null;
@@ -63,6 +65,8 @@ export interface Plugin {
 	install_step?: 'downloading' | 'checking' | 'starting';
 	/** Why the last install failed, until the next try. */
 	install_error?: string;
+	/** Theme files of the installed version that were skipped, and why (plain server words). */
+	theme_warnings?: string[];
 	/** What the installed version may reach, when a newer version is listed. */
 	installed_access?: PluginAccess;
 	/** The app version the listed version needs, when newer than this app. */
@@ -75,6 +79,8 @@ export interface Plugin {
 	grants?: Record<string, FolderGrant>;
 	/** Hosts the owner added (a self-hosted Headscale), "name" or "name:port". */
 	owner_hosts?: string[];
+	/** An import-check plugin: hold downloads in Review when it cannot answer, instead of importing them unchecked. */
+	import_check_hold?: boolean;
 	/** How often it tried to reach a blocked address since it started. */
 	blocked_count?: number;
 	/** A plugin from the developer folder (unsigned); dev_error says why its files can't be read. */
@@ -108,7 +114,7 @@ export interface PluginResources {
 }
 
 /** Why the system can't give plugins the file lock. */
-export type FileLockReason = 'old_kernel' | 'blocked' | 'turned_off';
+export type FileLockReason = 'old_kernel' | 'blocked' | 'turned_off' | 'check_failed';
 
 export interface PluginOverview {
 	key_set: boolean;
@@ -126,12 +132,20 @@ export interface PluginOverview {
 	no_file_lock_asked?: boolean;
 	/** The system can't keep plugins to the websites they list (network lock); the same choice as the file lock. */
 	no_net_lock?: boolean;
+	/** This system can't apply the memory, process and CPU caps. */
+	no_caps?: boolean;
 	net_lock_reason?: FileLockReason;
 	allow_no_net_lock?: boolean;
 	no_net_lock_asked?: boolean;
 	/** The owner runs unsigned plugins from dev_dir. */
 	dev_mode?: boolean;
+	/** False when HOLYARRS_ADDON_UPDATES=off or offline mode stops the automatic checks. */
+	auto_updates?: boolean;
+	/** HOLYARRS_OFFLINE is on: Refresh, installs and updates are off. */
+	offline?: boolean;
 	dev_dir?: string;
+	/** The language packs' download numbers; that card is not a listed plugin. */
+	language_packs?: Plugin['stats'];
 	plugins: Plugin[];
 }
 
@@ -146,6 +160,12 @@ export interface TailscaleStatus {
 	last_updated?: string;
 	login_expiry?: string;
 	connection?: string;
+	/** What the plugin reports about Tailscale Funnel; missing on plugin 1.0. */
+	funnel?: 'off' | 'on' | 'not_allowed' | 'https_off' | 'failed';
+	funnel_error?: string;
+	https?: boolean;
+	/** The owner's switch. */
+	funnel_wanted?: boolean;
 }
 
 /** One declared settings field. Values travel as text: toggles are "true"/"false". */

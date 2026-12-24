@@ -43,7 +43,8 @@ var RoutineEventKinds = []string{
 // without end. setting_changed is the older kind that held the values sent;
 // rows of it already saved stay hidden from History readers too.
 // secrets_imported is the owner's import of a secrets file (credentials).
-var AuditEventKinds = []string{"signed_in", "sign_in_failed", "signed_out", "api_key_created", "api_key_deleted", "settings_changed", "setting_changed", "secrets_imported", "account_changed", "backup_used", "control_used"}
+// file_saved is a Library file someone saved to their own device.
+var AuditEventKinds = []string{"signed_in", "sign_in_failed", "signed_out", "api_key_created", "api_key_deleted", "settings_changed", "setting_changed", "secrets_imported", "account_changed", "backup_used", "control_used", "file_saved"}
 
 // DefaultHistoryKeep: routine work for 30 days, everything else forever.
 var DefaultHistoryKeep = HistoryKeep{RoutineDays: 30}
@@ -130,4 +131,40 @@ func (s *Store) PruneEvents(ctx context.Context, k HistoryKeep, now time.Time) (
 		}
 	}
 	return total, nil
+}
+
+// EventsUsage counts the Events and what they take in the events database.
+func (s *Store) EventsUsage(ctx context.Context) (rows int64, bytes int64, err error) {
+	err = s.ReadEvents().QueryRowContext(ctx, "SELECT count(*), coalesce(sum(length(kind)+length(summary)+length(data)+length(actor)+96),0) FROM events").Scan(&rows, &bytes)
+	return rows, bytes, err
+}
+
+// ClearRoutineEvents removes the Routine Events (searches, feed checks,
+// refreshed details, folder scans) since the given time (zero: all of
+// them) and returns how many went. The audit trail and the things people
+// did stay.
+func (s *Store) ClearRoutineEvents(ctx context.Context, since time.Time) (int, error) {
+	in := "'" + strings.Join(RoutineEventKinds, "','") + "'"
+	total := 0
+	for {
+		var n int64
+		err := s.WriteEvents(ctx, func(tx *sql.Tx) error {
+			q, args := "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE kind IN ("+in+") LIMIT ?)", []any{pruneBatch}
+			if !since.IsZero() {
+				q, args = "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE kind IN ("+in+") AND at >= ? LIMIT ?)", []any{FormatTime(since), pruneBatch}
+			}
+			res, err := tx.Exec(q, args...)
+			if err == nil {
+				n, err = res.RowsAffected()
+			}
+			return err
+		})
+		total += int(n)
+		if err != nil || n < pruneBatch {
+			return total, err
+		}
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+	}
 }

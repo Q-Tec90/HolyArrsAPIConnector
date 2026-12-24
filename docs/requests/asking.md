@@ -30,6 +30,18 @@ The whole show means every season except specials, plus seasons that come out la
 
 Albums already in the Library cannot be ticked. For an artist already in the Library, ask for missing albums from the artist page.
 
+## From an outside list
+
+An outside list can make requests instead of adding titles to the Library: open **Settings > Lists & Tracking**, change the list and turn on **Make Requests instead**. They are made in the name of the person who last saved the list and follow that person's approval rules. A title the list has already requested, or that someone else asked for, is not requested again, so a declined or removed request stays that way.
+
+## Your own accounts
+
+Under **Settings > Account** you can link your own accounts. Each shows once the owner has set it up:
+
+- Trakt or Simkl, to bring in what you watch there.
+- WeTrakr, to keep your requests and watchlist in step.
+- Your media server, to mark what you request as a favourite once it arrives.
+
 ## Take it back
 
 While a request waits, open it on the Requests page and press **Take back**. You can ask again later.
@@ -62,6 +74,9 @@ You get a message on the Requests page when a request is approved, declined or r
 
 **Symptom:** a season or album cannot be ticked.
 **Cause:** it is already in the Library.
+
+**Symptom:** a title shows **On** and a server's name, with no **Request** button, or a request says it is already on that server.
+**Cause:** the owner counts that Plex, Jellyfin or Emby library as owned, so the title is there to watch. **Fix:** watch it there. For a show you can still pick the seasons the server lacks. See [Count libraries as owned](../library/media-servers.md#count-libraries-as-owned).
 
 ## Related
 

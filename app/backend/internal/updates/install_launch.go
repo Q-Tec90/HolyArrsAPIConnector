@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/files"
 )
 
 // Launcher runs first at every start. It picks the program to run: a
@@ -143,7 +143,7 @@ func (l *Launcher) refuse(f folder, cur Installed) string {
 // revert points the launcher back at the previous version (or the image),
 // restores the database copy when one was made, and skips bad from now on.
 func (l *Launcher) revert(f folder, bad, why string) {
-	f.addSkip(bad)
+	_ = f.addSkip(bad)
 	_ = os.RemoveAll(f.path(bad))
 	to, toVersion := "the image's "+l.ImageVersion, l.ImageVersion
 	var prev Installed
@@ -224,7 +224,7 @@ func copyAtomic(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := files.CopyData(out, in); err != nil {
 		out.Close()
 		os.Remove(tmp)
 		return err

@@ -37,13 +37,17 @@ var slotMoves = map[SlotState][]SlotState{
 	// was skipped by hand).
 	// searching -> needs_a_decision: a search after a failed Download found
 	// nothing else that passes (stage 4.0.3).
-	SlotSearching: {SlotChosen, SlotHeld, SlotWanted, SlotBetterWanted, SlotNotOutYet, SlotNeedsADecision},
+	// searching -> in_library: a hand search for a copy whose file is gone
+	// from disk found nothing, so the Slot goes back to where it was.
+	// searching, chosen -> stalled: nothing else was sent, and the stalled
+	// download the search started from is still in the Downloader.
+	SlotSearching: {SlotChosen, SlotHeld, SlotWanted, SlotBetterWanted, SlotNotOutYet, SlotNeedsADecision, SlotInLibrary, SlotStalled},
 	// held -> searching: a hand search or hand choice; held -> wanted or
 	// better_wanted: the Held Release was removed by hand.
 	SlotHeld: {SlotChosen, SlotSearching, SlotWanted, SlotBetterWanted},
 	// An abandoned send with an unknown outcome needs a person's decision;
 	// returning it to wanted would let automation choose it again.
-	SlotChosen:      {SlotDownloading, SlotWanted, SlotNeedsADecision},
+	SlotChosen:      {SlotDownloading, SlotWanted, SlotNeedsADecision, SlotStalled},
 	SlotDownloading: {SlotStalled, SlotFailed, SlotImporting},
 	// stalled -> failed: marked failed by hand, or acted on after the
 	// act-after time (stage 4.0.4).
@@ -56,8 +60,10 @@ var slotMoves = map[SlotState][]SlotState{
 	SlotImporting: {SlotNeedsADecision, SlotRejected, SlotInLibrary, SlotWanted, SlotBetterWanted},
 	// needs_a_decision -> searching / chosen / better_wanted: a person
 	// searches again, chooses a Release by hand or stops looking with a
-	// copy in place (stage 4.1.2).
-	SlotNeedsADecision: {SlotImporting, SlotWanted, SlotSearching, SlotChosen, SlotBetterWanted},
+	// copy in place (stage 4.1.2). needs_a_decision -> in_library: the
+	// download waiting on the decision was removed and the Slot already has a
+	// good-enough File (#1070).
+	SlotNeedsADecision: {SlotImporting, SlotWanted, SlotSearching, SlotChosen, SlotBetterWanted, SlotInLibrary},
 	SlotRejected:       {SlotSearching},
 	// in_library -> searching: a Release chosen by hand replaces a File
 	// that is already good enough.

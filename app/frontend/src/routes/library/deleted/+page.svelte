@@ -17,6 +17,7 @@
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import { plainReason } from '#lib/core/plain.ts';
 	import { appLocale, t } from '#lib/core/i18n/i18n.svelte.ts';
+	import { session } from '#lib/core/session.svelte.ts';
 
 	// Recently deleted: files deleted by hand and copies an upgrade replaced, waiting in the holding folder. Pick some and Restore puts them back; when another file sits in a copy's place, the person chooses: swap back, keep both, or cancel. Nothing is ever overwritten.
 
@@ -116,6 +117,28 @@
 	$effect(() => {
 		if (!askOpen && taken.length) taken = [];
 	});
+
+	// Delete now: the owner empties picked files from the holding folder before their days are up. It cannot be undone, so it asks first.
+	let sureOpen = $state(false);
+	async function deleteNow() {
+		const ids = [...picked];
+		if (!ids.length || busy) return;
+		busy = true;
+		try {
+			const r = await api.post<{ results: RestoreResult[] }>('/holding/delete', { ids });
+			const n = r.results.filter((x) => x.result === 'deleted').length;
+			const bad = r.results.find((x) => x.result !== 'deleted' && x.result !== 'not in a holding folder');
+			if (n) toasts.push(t(n === 1 ? 'library.deleted.deletedOne' : 'library.deleted.deletedMany', { n }), 'ok');
+			if (bad) toasts.push(t('library.deleted.deleteFailed'), 'fail', { body: bad.result });
+			sureOpen = false;
+			picked = new Set();
+			await load();
+		} catch (e) {
+			toasts.push(t('library.deleted.deleteFailed'), 'fail', { body: message(e) });
+		} finally {
+			busy = false;
+		}
+	}
 </script>
 
 <svelte:head><title>{t('library.deleted.title')} · HolyArrs</title></svelte:head>
@@ -123,13 +146,18 @@
 <LibraryToolPage title={t('library.deleted.title')} count={loaded && !error && files.length ? t('mediafiles.unit.file.' + (files.length === 1 ? 'one' : 'other'), { n: files.length.toLocaleString(appLocale()) }) : ''}>
 	{#snippet bar()}
 		{#if replacedN && replacedN < files.length}
-			<SegmentedControl size="sm" label={t('library.deleted.show')} bind:value={reason} options={[{ value: 'all', label: t('library.deleted.all') }, { value: 'deleted', label: t('library.deleted.tagDeleted') }, { value: 'replaced', label: t('library.deleted.tagReplaced') }]} testid="deleted-reason" />
+			<SegmentedControl size="sm" fit label={t('library.deleted.show')} bind:value={reason} options={[{ value: 'all', label: t('library.deleted.all') }, { value: 'deleted', label: t('library.deleted.tagDeleted') }, { value: 'replaced', label: t('library.deleted.tagReplaced') }]} testid="deleted-reason" />
 		{/if}
 		<span class="tp-gap"></span>
 		<span class="tp-cap">
 			<Button variant="primary" icon="refresh" onclick={restore} disabled={!picked.size} {busy} data-testid="restore-deleted">
 				{t('library.deleted.restore')}{picked.size ? ` ${picked.size}` : ''}
 			</Button>
+			{#if session.can('owner')}
+				<Button variant="destructive" icon="trash" onclick={() => (sureOpen = true)} disabled={!picked.size} {busy} data-testid="delete-now">
+					{t('library.deleted.deleteNow')}{picked.size ? ` ${picked.size}` : ''}
+				</Button>
+			{/if}
 		</span>
 	{/snippet}
 
@@ -178,6 +206,16 @@
 {/if}
 </LibraryToolPage>
 
+<Sheet bind:open={sureOpen} title={t(picked.size === 1 ? 'library.deleted.deleteAskOne' : 'library.deleted.deleteAskMany', { n: picked.size })} size="sm">
+	<div class="ask" data-testid="delete-now-ask">
+		<p class="ask-why">{t('library.deleted.deleteAskBody')}</p>
+		<div class="ask-actions">
+			<Button variant="plain" onclick={() => (sureOpen = false)} disabled={busy} data-testid="delete-now-cancel">{t('library.deleted.cancel')}</Button>
+			<Button variant="destructive" onclick={deleteNow} {busy} data-testid="delete-now-yes">{t('library.deleted.deleteYes')}</Button>
+		</div>
+	</div>
+</Sheet>
+
 <Sheet bind:open={askOpen} title={t('library.deleted.takenTitle')} size="sm">
 	<div class="ask" data-testid="restore-taken">
 		<p class="ask-why">{t('library.deleted.takenBody', { name: asking?.name ?? '' })}</p>
@@ -208,7 +246,7 @@
 	.top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 	.name { color: var(--text); font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
 	a.name:hover { text-decoration: underline; text-underline-offset: 3px; }
-	.tag { padding: 3px 7px; border-radius: 6px; background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-muted); font: 600 11px/1 var(--font-ui); }
+	.tag { padding: 3px 7px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text-muted); font: 600 11px/1 var(--font-ui); }
 	.tag.rep { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-text); }
 	.grow { flex: 1; min-width: 0; font: var(--t-callout); font-variant-numeric: tabular-nums; }
 	.path { overflow-wrap: anywhere; }
@@ -216,14 +254,14 @@
 	.left.soon { color: var(--fail-text); }
 	.ask { display: grid; gap: 16px; }
 	.ask-why { margin: 0; color: var(--text-muted); }
-	.ask-rows { display: grid; border-radius: 14px; background: var(--surface-2); overflow: hidden; }
+	.ask-rows { display: grid; border-radius: calc(14px * var(--radius-scale, 1)); background: var(--surface-2); overflow: hidden; }
 	.ask-row { display: grid; gap: 3px; padding: 14px 16px; border: 0; background: none; color: var(--text); text-align: start; cursor: pointer; font: inherit; }
 	.ask-row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
-	.ask-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+	.ask-row:focus-visible { outline: none; box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--text, #fff) 35%, transparent); }
 	.ask-row + .ask-row { box-shadow: inset 0 .5px 0 color-mix(in srgb, var(--text) 10%, transparent); }
 	.ask-row b { font: 600 15px/1.2 var(--font-ui); }
 	.ask-row small { color: var(--text-muted); font: var(--t-footnote); }
-	.ask-actions { display: flex; justify-content: flex-end; }
+	.ask-actions { display: flex; justify-content: flex-end; gap: 8px; }
 	@media (max-width: 639px) {
 		.all { padding: 0 16px; }
 		.row-item { flex-wrap: wrap; align-items: flex-start; }

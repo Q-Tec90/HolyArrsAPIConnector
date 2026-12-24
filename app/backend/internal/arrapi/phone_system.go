@@ -117,6 +117,14 @@ func (h *handler) removeDownloads(w http.ResponseWriter, r *http.Request, ids []
 			internalError(w, err)
 			return
 		}
+		// A download already removed is off the queue here: a second remove
+		// is refused, as before. Only the Downloads page asks a waiting
+		// removal again.
+		var d domain.Download
+		if database.Get(ctx, h.Store.Read(), "downloads", id, &d) == nil && d.State == "cleaned" {
+			message(w, http.StatusConflict, downloads.ErrNotActive.Error())
+			return
+		}
 	}
 	if h.Downloads == nil || h.Downloads() == nil {
 		message(w, http.StatusServiceUnavailable, "Downloads are not running in HolyArrs right now.")
@@ -190,7 +198,7 @@ func (h *handler) blockRows(ctx context.Context) ([]blockRow, error) {
 		}
 		why, _ := x.Verdict["turned_down_reason"].(string)
 		row := blockRow{ID: x.ID, SourceTitle: x.Name, Languages: []language{}, Quality: qualityOfRelease(h.side, x.Name), CustomFormats: []any{},
-			Date: utc(x.UpdatedAt), Protocol: x.Protocol, Indexer: x.SourceName, Message: why}
+			Date: utc(x.UpdatedAt), Protocol: arrProtocol(x.Protocol), Indexer: x.SourceName, Message: why}
 		if kind == "show" {
 			row.SeriesID = x.TitleID
 			for _, sl := range x.MatchedSlotIDs {

@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -25,6 +26,7 @@ type fakeTrakt struct {
 	valid      string // the access token Trakt still takes
 	revoked    []string
 	sawSecret  bool // a request carried a client secret
+	needSecret bool // an older Trakt app: the token step wants the secret
 	calls      map[string]int
 	srv        *httptest.Server
 }
@@ -55,7 +57,7 @@ func newFakeTrakt(t *testing.T) *fakeTrakt {
 			_ = json.NewEncoder(w).Encode(map[string]any{"device_code": "dev-1", "user_code": "ABCD1234", "verification_url": "https://trakt.tv/activate", "expires_in": 600, "interval": 5})
 		case "/oauth/device/token":
 			switch {
-			case body["code"] != "dev-1" || body["client_secret"] != "" && body["client_secret"] != "csecret":
+			case body["code"] != "dev-1" || body["client_secret"] != "" && body["client_secret"] != "csecret" || f.needSecret && body["client_secret"] == "":
 				w.WriteHeader(http.StatusUnauthorized)
 			case f.deny:
 				w.WriteHeader(http.StatusTeapot)
@@ -97,11 +99,18 @@ func traktAuthRig(t *testing.T, f *fakeTrakt, now *time.Time) *TraktAuth {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Write(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO users(id, created_at, created_by, updated_at, updated_by, name, role, password_hash) VALUES
+			(1, 't', '{}', 't', '{}', 'luis', 'owner', ''), (2, 't', '{}', 't', '{}', 'ana', 'member', '')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	v, err := secrets.Open(context.Background(), st, make([]byte, secrets.KeySize))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &TraktAuth{Secrets: v, Base: f.srv.URL, Now: func() time.Time { return *now }}
+	return &TraktAuth{Secrets: v, Base: f.srv.URL, Now: func() time.Time { return *now }, OwnerID: func(context.Context) int64 { return 1 }}
 }
 
 // TestTraktDeviceSignIn: the device sign-in needs the app's id and secret,
@@ -116,7 +125,7 @@ func TestTraktDeviceSignIn(t *testing.T) {
 	if _, err := a.StartSignIn(ctx, 1, by); !errors.Is(err, ErrTraktNoApp) {
 		t.Fatalf("no app: %v", err)
 	}
-	if _, err := a.CheckSignIn(ctx); !errors.Is(err, ErrTraktNoSignIn) {
+	if _, err := a.CheckSignIn(ctx, 1, false); !errors.Is(err, ErrTraktNoSignIn) {
 		t.Fatalf("check before start: %v", err)
 	}
 	if err := a.Secrets.SetSetting(ctx, TraktKeyGroup, TraktKeyName, "cid", by); err != nil {
@@ -129,22 +138,22 @@ func TestTraktDeviceSignIn(t *testing.T) {
 	if err != nil || code.UserCode != "ABCD1234" || code.VerificationURL != "https://trakt.tv/activate" || code.Interval != 5 {
 		t.Fatalf("start %+v %v", code, err)
 	}
-	if st := a.Status(ctx); !st.Waiting || st.SignedIn || !st.ClientID || !st.ClientSecret {
+	if st := a.Status(ctx, 1); !st.Waiting || st.SignedIn || !st.ClientID || !st.ClientSecret {
 		t.Fatalf("status while waiting %+v", st)
 	}
-	if s, err := a.CheckSignIn(ctx); s != TraktWaiting || err != nil {
+	if s, err := a.CheckSignIn(ctx, 1, false); s != TraktWaiting || err != nil {
 		t.Fatalf("first check %q %v", s, err)
 	}
 	// Asked again within the interval: Trakt is not asked.
-	if s, _ := a.CheckSignIn(ctx); s != TraktWaiting || f.calls["/oauth/device/token"] != 1 {
+	if s, _ := a.CheckSignIn(ctx, 1, false); s != TraktWaiting || f.calls["/oauth/device/token"] != 1 {
 		t.Fatalf("second check %q, Trakt asked %d times", s, f.calls["/oauth/device/token"])
 	}
 	f.approved = true
 	now = now.Add(6 * time.Second)
-	if s, err := a.CheckSignIn(ctx); s != TraktSignedIn || err != nil {
+	if s, err := a.CheckSignIn(ctx, 1, false); s != TraktSignedIn || err != nil {
 		t.Fatalf("approved %q %v", s, err)
 	}
-	st := a.Status(ctx)
+	st := a.Status(ctx, 1)
 	if !st.SignedIn || st.Username != "pawel" || st.PersonID != 1 || st.Waiting || st.ExpiresAt == nil || !st.ExpiresAt.Equal(time.Date(2026, 11, 21, 12, 0, 6, 0, time.UTC)) {
 		t.Fatalf("signed-in status %+v", st)
 	}
@@ -152,7 +161,7 @@ func TestTraktDeviceSignIn(t *testing.T) {
 	if strings.Contains(string(raw), "access-") || strings.Contains(string(raw), "rfrsh-") || strings.Contains(string(raw), "csecret") {
 		t.Fatalf("status shows a secret: %s", raw)
 	}
-	if a.Person(ctx) != 1 {
+	if !a.SignedIn(ctx, 1) {
 		t.Fatal("person not kept")
 	}
 	// Denied and expired codes end the wait.
@@ -161,23 +170,23 @@ func TestTraktDeviceSignIn(t *testing.T) {
 	}
 	f.deny = true
 	now = now.Add(6 * time.Second)
-	if s, _ := a.CheckSignIn(ctx); s != TraktDenied {
+	if s, _ := a.CheckSignIn(ctx, 1, false); s != TraktDenied {
 		t.Fatalf("denied %q", s)
 	}
-	if a.Status(ctx).Waiting {
+	if a.Status(ctx, 1).Waiting {
 		t.Fatal("still waiting after a denied code")
 	}
 	if _, err := a.StartSignIn(ctx, 1, by); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(11 * time.Minute)
-	if a.Status(ctx).Waiting {
+	if a.Status(ctx, 1).Waiting {
 		t.Fatal("still waiting after the code ran out")
 	}
-	if s, _ := a.CheckSignIn(ctx); s != TraktExpired {
+	if s, _ := a.CheckSignIn(ctx, 1, false); s != TraktExpired {
 		t.Fatalf("expired %q", s)
 	}
-	if a.Status(ctx).Waiting {
+	if a.Status(ctx, 1).Waiting {
 		t.Fatal("still waiting after an expired code")
 	}
 }
@@ -193,7 +202,7 @@ func signedIn(t *testing.T, a *TraktAuth, f *fakeTrakt, now *time.Time) {
 	if _, err := a.StartSignIn(ctx, 1, by); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := a.CheckSignIn(ctx); s != TraktSignedIn || err != nil {
+	if s, err := a.CheckSignIn(ctx, 1, false); s != TraktSignedIn || err != nil {
 		t.Fatalf("sign-in %q %v", s, err)
 	}
 }
@@ -207,29 +216,29 @@ func TestTraktTokenRefresh(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	a := traktAuthRig(t, f, &now)
 	signedIn(t, a, f, &now)
-	if id, tok, err := a.Access(ctx); id != "cid" || tok != "access-1" || err != nil {
+	if id, tok, err := a.Access(ctx, 1); id != "cid" || tok != "access-1" || err != nil {
 		t.Fatalf("fresh token %q %q %v", id, tok, err)
 	}
 	now = now.Add(23*time.Hour + 30*time.Minute)
-	if _, tok, err := a.Access(ctx); tok != "access-2" || err != nil || f.calls["/oauth/token"] != 1 {
+	if _, tok, err := a.Access(ctx, 1); tok != "access-2" || err != nil || f.calls["/oauth/token"] != 1 {
 		t.Fatalf("refreshed token %q %v (%d refreshes)", tok, err, f.calls["/oauth/token"])
 	}
-	if err := a.Read(ctx, "/sync/watched/movies", &[]any{}); err != nil {
+	if err := a.Read(ctx, 1, "/sync/watched/movies", &[]any{}); err != nil {
 		t.Fatalf("read with the new token: %v", err)
 	}
 	f.refreshBad = true
 	now = now.Add(24 * time.Hour)
-	if _, _, err := a.Access(ctx); !errors.Is(err, ErrTraktSignedOut) {
+	if _, _, err := a.Access(ctx, 1); !errors.Is(err, ErrTraktSignedOut) {
 		t.Fatalf("refused refresh: %v", err)
 	}
-	st := a.Status(ctx)
-	if st.SignedIn || st.Problem == "" || a.Person(ctx) != 0 {
+	st := a.Status(ctx, 1)
+	if st.SignedIn || st.Problem == "" || a.SignedIn(ctx, 1) {
 		t.Fatalf("after a refused refresh %+v", st)
 	}
-	if _, tok, err := a.Access(ctx); tok != "" || err != nil || f.calls["/oauth/token"] != 2 {
+	if _, tok, err := a.Access(ctx, 1); tok != "" || err != nil || f.calls["/oauth/token"] != 2 {
 		t.Fatalf("signed out: token %q %v, %d refreshes", tok, err, f.calls["/oauth/token"])
 	}
-	if err := a.Read(ctx, "/sync/watched/movies", &[]any{}); !errors.Is(err, ErrTraktSignedOut) {
+	if err := a.Read(ctx, 1, "/sync/watched/movies", &[]any{}); !errors.Is(err, ErrTraktSignedOut) {
 		t.Fatalf("read signed out: %v", err)
 	}
 }
@@ -243,25 +252,25 @@ func TestTraktRevokedAndSignOut(t *testing.T) {
 	a := traktAuthRig(t, f, &now)
 	signedIn(t, a, f, &now)
 	f.valid = "revoked"
-	if err := a.Read(ctx, "/sync/watched/movies", &[]any{}); !errors.Is(err, ErrTraktSignedOut) {
+	if err := a.Read(ctx, 1, "/sync/watched/movies", &[]any{}); !errors.Is(err, ErrTraktSignedOut) {
 		t.Fatalf("revoked token: %v", err)
 	}
-	if st := a.Status(ctx); st.SignedIn || !strings.Contains(st.Problem, "sign in with Trakt again") {
+	if st := a.Status(ctx, 1); st.SignedIn || !strings.Contains(st.Problem, "sign in with Trakt again") {
 		t.Fatalf("after revoke %+v", st)
 	}
 	// Refused for an older token leaves a newer sign-in alone.
 	signedIn(t, a, f, &now)
-	a.Refused(ctx, "access-1")
-	if !a.Status(ctx).SignedIn {
+	a.Refused(ctx, 1, "access-1")
+	if !a.Status(ctx, 1).SignedIn {
 		t.Fatal("an old token's refusal ended a newer sign-in")
 	}
-	if err := a.SignOut(ctx, database.Actor{Kind: "user", ID: 1}); err != nil {
+	if err := a.SignOut(ctx, 1, database.Actor{Kind: "user", ID: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.revoked) != 1 || f.revoked[0] != f.valid {
 		t.Fatalf("revoked %v", f.revoked)
 	}
-	if st := a.Status(ctx); st.SignedIn || st.Problem != "" || st.Username != "" {
+	if st := a.Status(ctx, 1); st.SignedIn || st.Problem != "" || st.Username != "" {
 		t.Fatalf("after sign-out %+v", st)
 	}
 }
@@ -285,18 +294,18 @@ func TestTraktDeviceSignInWithoutSecret(t *testing.T) {
 	if _, err := a.StartSignIn(ctx, 1, by); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := a.CheckSignIn(ctx); s != TraktSignedIn || err != nil {
+	if s, err := a.CheckSignIn(ctx, 1, false); s != TraktSignedIn || err != nil {
 		t.Fatalf("device sign-in %q %v", s, err)
 	}
 	if err := a.SetSecret(ctx, "", by); err != nil {
 		t.Fatal(err)
 	}
 	f.sawSecret = false
-	if st := a.Status(ctx); !st.SignedIn || st.Waiting || st.ClientSecret || st.Username != "pawel" {
+	if st := a.Status(ctx, 1); !st.SignedIn || st.Waiting || st.ClientSecret || st.Username != "pawel" {
 		t.Fatalf("status after sign-in %+v", st)
 	}
 	now = now.Add(24 * time.Hour)
-	if _, tok, err := a.Access(ctx); tok != "access-2" || err != nil || f.sawSecret {
+	if _, tok, err := a.Access(ctx, 1); tok != "access-2" || err != nil || f.sawSecret {
 		t.Fatalf("refresh without a secret: %q %v (secret sent %v)", tok, err, f.sawSecret)
 	}
 }
@@ -338,10 +347,9 @@ func TestTraktRatingsClientIDOnly(t *testing.T) {
 	}
 }
 
-// TestTraktSignInNeedsSecret: Trakt needs the client secret to finish and
-// to refresh a sign-in, so a sign-in only starts once both are saved, and
-// Trakt is not asked before that.
-func TestTraktSignInNeedsSecret(t *testing.T) {
+// TestTraktSignInSecretOptional: a sign-in needs the client id; the client
+// secret is optional because new Trakt apps have none.
+func TestTraktSignInSecretOptional(t *testing.T) {
 	cases := []struct {
 		name, id, secret string
 		want             error
@@ -349,7 +357,7 @@ func TestTraktSignInNeedsSecret(t *testing.T) {
 	}{
 		{"nothing saved", "", "", ErrTraktNoApp, 0},
 		{"secret only", "", "csecret", ErrTraktNoApp, 0},
-		{"client id only", "cid", "", ErrTraktNoSecret, 0},
+		{"client id only", "cid", "", nil, 1},
 		{"both saved", "cid", "csecret", nil, 1},
 	}
 	for _, c := range cases {
@@ -376,5 +384,38 @@ func TestTraktSignInNeedsSecret(t *testing.T) {
 				t.Fatalf("Trakt asked %d times, want %d", got, c.asked)
 			}
 		})
+	}
+}
+
+// TestTraktSignInWantsSecret: an older Trakt app that has a secret, with no
+// secret saved here: the sign-in starts, and when Trakt refuses the token
+// step the person is told to save the secret.
+func TestTraktSignInWantsSecret(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeTrakt(t)
+	f.needSecret, f.approved = true, true
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	a := traktAuthRig(t, f, &now)
+	by := database.Actor{Kind: "user", ID: 1}
+	if err := a.Secrets.SetSetting(ctx, TraktKeyGroup, TraktKeyName, "cid", by); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.StartSignIn(ctx, 1, by); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	if _, err := a.CheckSignIn(ctx, 1, false); !errors.Is(err, ErrTraktWantsSecret) {
+		t.Fatalf("check: %v, want ErrTraktWantsSecret", err)
+	}
+	// With the secret saved, the same app signs in.
+	if err := a.SetSecret(ctx, "csecret", by); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.StartSignIn(ctx, 1, by); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	if st, err := a.CheckSignIn(ctx, 1, false); err != nil || st != TraktSignedIn {
+		t.Fatalf("with secret: %q %v", st, err)
 	}
 }

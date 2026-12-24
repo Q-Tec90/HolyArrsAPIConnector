@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { reducedMotion } from '#lib/core/motion.ts';
 	import Words from '#lib/ui/Words.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { supportLinks } from './support-links.ts';
@@ -68,7 +69,7 @@
 	}
 
 	// Motion is skipped for people who ask for less of it.
-	const reduce = () => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+	const reduce = () => reducedMotion();
 	// Every timer goes through later so close and skip can cancel them all.
 	const later = (ms: number, f: () => void) => timers.push(setTimeout(f, ms));
 	const wait = (ms: number) => new Promise<void>((r) => later(ms, r));
@@ -302,7 +303,7 @@
 	.wx { width: 30px; font-size: 14px; letter-spacing: 0; }
 	.wskip { padding: 0 10px; }
 	.wx:hover, .wskip:hover { background: var(--coal); color: var(--cream); }
-	.wx:focus-visible, .wskip:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+	.wx:focus-visible, .wskip:focus-visible { outline: 2px solid color-mix(in srgb, var(--text, #fff) 35%, transparent); outline-offset: 2px; }
 	.wbar :global(.lift) { transform: translateY(-5px) rotate(-14deg); box-shadow: 0 3px 0 var(--coal); }
 	.wbar :global(.bonk) { animation: bonk 260ms ease-out; }
 	@media (pointer: coarse) { .wx { width: 44px; height: 44px; } .wskip { height: 44px; } }

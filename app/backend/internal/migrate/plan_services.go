@@ -10,7 +10,10 @@ import (
 	"strings"
 	"time"
 
+	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/downloads"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/subtitles"
 )
 
@@ -74,7 +77,7 @@ func webURL(raw string) string {
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		host = rest[:i]
 	}
-	if host == "" || strings.Contains(host, "@") || strings.ContainsAny(raw, " \t") {
+	if host == "" || strings.Contains(host, "@") || strings.ContainsAny(raw, " \t") || !outbound.ASCIIHost(host) {
 		return ""
 	}
 	return raw
@@ -100,7 +103,7 @@ func (b *builder) indexers(s *Snapshot) {
 		if format == "" {
 			why := "HolyArrs reads Torznab, Newznab and RSS Sources; add this one through the Sources bridge"
 			if s.Kind == Prowlarr {
-				why = "a Prowlarr site definition; HolyArrs reaches such sites through the Sources bridge (Settings > Sources)"
+				why = "a Prowlarr site definition; HolyArrs reaches such sites through the Prowlarr or Jackett bridge (Settings › Indexers)"
 			}
 			b.not(GroupSources, from, ix.Name, why)
 			continue
@@ -130,7 +133,7 @@ func (b *builder) indexers(s *Snapshot) {
 		if format == "newznab" || ix.Protocol == "usenet" {
 			protocol = "usenet"
 		}
-		sp := &SourcePlan{Format: format, Protocol: protocol, URL: u, Kinds: sourceKinds(s.Kind), On: ix.Enabled}
+		sp := &SourcePlan{Format: format, Protocol: protocol, URL: u, Kinds: sourceKinds(s.Kind), UseFor: sourceUseFor(format, ix.Settings), On: ix.Enabled}
 		if ix.Priority >= 1 && ix.Priority <= 50 {
 			sp.Priority = ix.Priority
 		} else {
@@ -177,28 +180,8 @@ func (b *builder) indexers(s *Snapshot) {
 				it.Detail += "; used proxy " + clip(px.Name, 80) + " there; set a proxy on this Source"
 			}
 		}
-		if prev := b.sameSource(it.Key, sp); prev != nil {
-			// The same indexer in another app: one Source serves both kinds.
-			for _, k := range sp.Kinds {
-				if !slices.Contains(prev.Kinds, k) {
-					prev.Kinds = append(prev.Kinds, k)
-				}
-				if cs := sp.Categories[k]; len(cs) > 0 && len(prev.Categories[k]) == 0 {
-					if prev.Categories == nil {
-						prev.Categories = map[string][]int{}
-					}
-					prev.Categories[k] = cs
-				}
-			}
-			for _, c := range sp.MultiLanguages {
-				if !slices.Contains(prev.MultiLanguages, c) {
-					prev.MultiLanguages = append(prev.MultiLanguages, c)
-				}
-			}
-			b.p.Mapped = append(b.p.Mapped, from)
-		} else {
-			b.addTagged(s.Kind, GroupSources, it, ix.Tags)
-		}
+		// The same indexer in another app, or Prowlarr's copy of it, is one Source.
+		b.addSource(s, ix, it, true)
 		keys := make([]string, 0, len(ix.Settings))
 		for k := range ix.Settings {
 			keys = append(keys, k)
@@ -217,18 +200,32 @@ func (b *builder) indexers(s *Snapshot) {
 	}
 }
 
-// sameSource finds the Source already planned under this key when it is
-// the same feed (format and address), or nil.
-func (b *builder) sameSource(key string, sp *SourcePlan) *SourcePlan {
-	if !b.keys[key] {
-		return nil
-	}
-	for _, it := range b.items[GroupSources].Items {
-		if it.Key == key && it.Source != nil && it.Source.Format == sp.Format && it.Source.URL == sp.URL && it.Source.Protocol == sp.Protocol {
-			return it.Source
+// sourceUseFor maps the old app's per-indexer RSS and search toggles onto
+// HolyArrs's SourceUse flags when at least one toggle is present.
+func sourceUseFor(format string, settings map[string]any) *domain.SourceUse {
+	has := false
+	for _, k := range []string{"link.enablerss", "link.enableautomaticsearch", "link.enableinteractivesearch"} {
+		if _, ok := settings[k]; ok {
+			has = true
+			break
 		}
 	}
-	return nil
+	if !has {
+		return nil
+	}
+	feed := true
+	if v, ok := settings["link.enablerss"]; ok {
+		feed = boolean(v)
+	}
+	auto := format != "rss"
+	if v, ok := settings["link.enableautomaticsearch"]; ok {
+		auto = auto && boolean(v)
+	}
+	hand := format != "rss"
+	if v, ok := settings["link.enableinteractivesearch"]; ok {
+		hand = hand && boolean(v)
+	}
+	return &domain.SourceUse{Feed: feed, AutoSearch: auto, HandSearch: hand}
 }
 
 func anyKey(m map[string]any, key string) any {
@@ -424,7 +421,7 @@ var patternWords = [][2]string{
 	{"S{season:00}E{episode:00}", "{episode}"}, {"s{season:00}e{episode:00}", "{episode}"},
 	{"{Movie TitleThe}", "{sort_title}"}, {"{Movie Title}", "{title}"}, {"{Movie CleanTitle}", "{title}"},
 	{"{Series TitleThe}", "{sort_title}"}, {"{Series TitleYear}", "{title} ({year})"}, {"{Series Title}", "{title}"}, {"{Series CleanTitle}", "{title}"},
-	{"{Release Year}", "{year}"}, {"{Series Year}", "{year}"}, {"{Quality Full}", "{quality}"}, {"{Quality Title}", "{quality}"},
+	{"{Release Year}", "{year}"}, {"{Series Year}", "{year}"}, {"{Quality Full}", "{quality_full}"}, {"{Quality Title}", "{quality_title}"}, {"{Quality Proper}", "{proper}"},
 	{"{Edition Tags}", "{edition}"}, {"{Release Group}", "{group}"}, {"{TmdbId}", "{tmdb}"}, {"{TvdbId}", "{tvdb}"}, {"{ImdbId}", "{imdb}"},
 	{"{Original Title}", "{release}"}, {"{Episode Title}", "{episode_title}"}, {"{Episode CleanTitle}", "{episode_title}"},
 	{"{Air-Date}", "{air_date}"}, {"{Air Date}", "{air_date}"}, {"{absolute:000}", "{absolute}"}, {"{absolute:00}", "{absolute}"},
@@ -432,7 +429,13 @@ var patternWords = [][2]string{
 	{"{Artist NameThe}", "{artist_sort}"}, {"{Artist Name}", "{artist}"}, {"{Artist CleanName}", "{artist}"},
 	{"{Album Title}", "{album}"}, {"{Album CleanTitle}", "{album}"}, {"{Album Type}", "{album_type}"}, {"{Album Disambiguation}", "{edition}"},
 	{"{Track Title}", "{track_title}"}, {"{Track CleanTitle}", "{track_title}"}, {"{Track ArtistName}", "{track_artist}"},
-	{"{track:00}", "{track}"}, {"{track:0}", "{track}"}, {"{medium:00}", "{disc}"}, {"{medium:0}", "{disc}"},
+	{"{track:00}", "{track}"}, {"{track:0}", "{track}"}, {"{medium:00}", "{disc}"}, {"{medium:0}", "{disc}"}, {"{Medium Format}", "{medium_format}"},
+	// MediaInfo words with one of ours that gives the same value, written both ways as TRaSH does. The rest stay
+	// unmatched, 3D too: " {[MediaInfo 3D]}{[Quality Full]}" with the brackets moved out loses its space when empty.
+	{"{MediaInfo AudioCodec}", "{audio}"}, {"{Mediainfo AudioCodec}", "{audio}"}, {"{MediaInfo AudioChannels}", "{audio_channels}"},
+	{"{Mediainfo AudioChannels}", "{audio_channels}"}, {"{MediaInfo AudioLanguages}", "{audio_languages}"}, {"{Mediainfo AudioLanguages}", "{audio_languages}"},
+	{"{MediaInfo VideoCodec}", "{video_codec}"}, {"{Mediainfo VideoCodec}", "{video_codec}"}, {"{MediaInfo VideoBitDepth}", "{bit_depth}"},
+	{"{Mediainfo VideoBitDepth}", "{bit_depth}"}, {"{MediaInfo VideoDynamicRangeType}", "{hdr_type}"}, {"{Mediainfo VideoDynamicRangeType}", "{hdr_type}"},
 }
 
 var (
@@ -444,7 +447,11 @@ var (
 // false when a word has no match in the pattern's part (words, as ourWords
 // or musicOurWords).
 func translatePattern(p string, words map[string]bool) (string, string, bool) {
-	out := clip(p, 200)
+	// Refused, not cut short: TRaSH's names run past 200 characters.
+	out := clip(p, mediafiles.MaxPattern+1)
+	if len(out) > mediafiles.MaxPattern {
+		return "", "it is longer than a HolyArrs pattern can be", false
+	}
 	// Their "{(Release Year)}" and "{-Release Group}" carry the text around a
 	// word inside its braces (TRaSH's names use them); ours put it outside.
 	out = wrappedWord.ReplaceAllString(out, "$1{$2}$3") // a plain {word} stays as it is
@@ -481,13 +488,15 @@ func translatePattern(p string, words map[string]bool) (string, string, bool) {
 
 var ourWords = map[string]bool{"title": true, "sort_title": true, "year": true, "quality": true, "resolution": true, "source": true,
 	"edition": true, "group": true, "tmdb": true, "tvdb": true, "imdb": true, "release": true, "season": true, "episode": true,
-	"episode_title": true, "air_date": true, "absolute": true, "season_padded": true}
+	"episode_title": true, "air_date": true, "absolute": true, "season_padded": true,
+	"quality_full": true, "quality_title": true, "proper": true, "audio": true, "audio_channels": true, "audio_languages": true,
+	"video_codec": true, "bit_depth": true, "hdr_type": true}
 
 // musicOurWords are the words music patterns take: a movie or show word
 // there (such as {quality}) is listed as no match, not moved to fail the
 // whole Lidarr naming line.
 var musicOurWords = map[string]bool{"artist": true, "artist_sort": true, "album": true, "album_type": true, "disc": true, "track": true,
-	"track_title": true, "track_artist": true, "year": true, "edition": true}
+	"track_title": true, "track_artist": true, "year": true, "edition": true, "medium_format": true}
 
 // splitMusicPattern splits a Lidarr track pattern, which may hold the album
 // folder (and a disc folder) before its file name, into those parts.
@@ -631,95 +640,6 @@ func musicPatterns(key, p string) (map[string]string, string) {
 		out["disc_folders"] = "true"
 	}
 	return out, ""
-}
-
-// subtitleSiteKinds maps their subtitle site names to ours.
-var subtitleSiteKinds = map[string]string{"podnapisi": "podnapisi", "gestdown": "gestdown", "yifysubtitles": "yifysubtitles",
-	"tvsubtitles": "tvsubtitles", "bsplayer": "bsplayer", "napiprojekt": "napiprojekt"}
-
-func (b *builder) subtitles(s *Snapshot) {
-	b.cover("subtitles")
-	sub := s.Subtitles
-	if sub == nil {
-		return
-	}
-	// The default profile's languages become the default wishes.
-	def := num(sub.Defaults["movie_default_profile"])
-	if def == 0 {
-		def = num(sub.Defaults["serie_default_profile"])
-	}
-	var wants []SubtitleWant
-	used := -1
-	for i, p := range sub.Profiles {
-		if p.ID == def && def != 0 {
-			used = i
-			for _, l := range p.Languages {
-				if code := clip(l.Language, 8); code != "" && len(wants) < 20 {
-					hi := "normal"
-					if l.HI {
-						hi = "hi"
-					}
-					wants = append(wants, SubtitleWant{Language: code, HearingImpaired: hi, Forced: l.Forced})
-				}
-			}
-		}
-	}
-	langFrom := b.from("subtitles.languages", -1)
-	if used < 0 {
-		for _, l := range sub.Languages {
-			if code := clip(l, 8); code != "" && len(wants) < 20 {
-				wants = append(wants, SubtitleWant{Language: code, HearingImpaired: "normal"})
-			}
-		}
-	} else {
-		langFrom = b.from("subtitles.profiles", used)
-		if len(sub.Languages) > 0 {
-			b.not(GroupSubtitles, b.from("subtitles.languages", -1), strings.Join(sub.Languages, ", "), "the default profile's languages were imported; the other enabled languages are only choices in Bazarr")
-		}
-	}
-	if len(wants) > 0 {
-		var names []string
-		for _, w := range wants {
-			names = append(names, w.Language)
-		}
-		b.add(GroupSubtitles, Item{Key: "subtitles:languages", Name: "Default subtitle languages", From: langFrom,
-			Detail: strings.Join(names, ", "), Why: "new movies and shows wish for these languages", Subtitles: &SubtitlePlan{Languages: wants}})
-	}
-	for i, p := range sub.Profiles {
-		if i == used {
-			continue
-		}
-		b.not(GroupSubtitles, b.from("subtitles.profiles", i), p.Name, "HolyArrs has one default list of languages and a list per title; set this one on the titles that used it")
-	}
-	for i, pr := range sub.Providers {
-		from := b.from("subtitles.providers", i)
-		kind := subtitleSiteKinds[strings.ToLower(pr.Kind)]
-		if kind == "" {
-			why := "HolyArrs has no subtitle site of this kind yet"
-			if strings.EqualFold(pr.Kind, "addic7ed") {
-				why = "HolyArrs reaches Addic7ed subtitles through Gestdown, with no account; add Gestdown under Settings > Subtitles"
-			}
-			b.not(GroupSubtitles, from, pr.Name, why)
-			continue
-		}
-		b.add(GroupSubtitles, Item{Key: "subtitle_site:" + kind, Name: clip(pr.Name, 100), From: from, Detail: "subtitle site " + kind,
-			Subtitles: &SubtitlePlan{SiteKind: kind}})
-	}
-	keys := make([]string, 0, len(sub.Defaults))
-	for k := range sub.Defaults {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		from := b.from("subtitles.defaults", -1) + "." + k
-		switch k {
-		case "movie_default_profile", "serie_default_profile":
-			if used >= 0 {
-				continue
-			}
-		}
-		b.not(GroupSubtitles, from, k, "no HolyArrs subtitle setting matches it")
-	}
 }
 
 // personKey names a person from an app.

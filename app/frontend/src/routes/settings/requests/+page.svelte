@@ -6,7 +6,7 @@
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import SaveBar from '#lib/ui/SaveBar.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
-	import { PlexFriends, QualityLines, StreamingServices, approveChanges, approveRows, type ApproveRow, type ApproveUser, type AskSettings, type QualityLine } from '#lib/requests/index.ts';
+	import { PlexFriends, WetrakrAppCard, QualityLines, StreamingServices, approveChanges, approveRows, type ApproveRow, type ApproveUser, type AskSettings, type QualityLine } from '#lib/requests/index.ts';
 	import { onMount } from 'svelte';
 	import { to } from '#lib/core/paths.ts';
 	import { api } from '#lib/core/api.ts';
@@ -14,7 +14,7 @@
 	import { session } from '#lib/core/session.svelte.ts';
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import type { LibraryFolder, PickRulesView } from '#lib/core/types.ts';
-	import { StreamingCleanup } from '#lib/mediafiles/index.ts';
+	import { StreamingCleanup, grouped } from '#lib/mediafiles/index.ts';
 
 	let settings = $state<AskSettings>({
 		movies_per_week: 10,
@@ -31,10 +31,23 @@
 		four_k_pick_rules_id: 0,
 		show_four_k_library_folder_id: 0,
 		show_four_k_pick_rules_id: 0,
+		anime_library_folder_id: 0,
+		show_anime_library_folder_id: 0,
+		anime_pick_rules_id: 0,
+		show_anime_pick_rules_id: 0,
+		anime_four_k: '',
+		show_anime_four_k: '',
+		anime_four_k_library_folder_id: 0,
+		show_anime_four_k_library_folder_id: 0,
+		anime_four_k_pick_rules_id: 0,
+		show_anime_four_k_pick_rules_id: 0,
 		plex_watchlists: false,
 		plex_watchlists_everyone: false,
+		plex_watchlist_add: false,
+		media_favourites: false,
 		plex_friends: false,
 		owner_auto_approve: true,
+		owner_auto_approve_shows: true,
 		streaming_region: '',
 		streaming_services: [],
 		skip_on_services: false
@@ -64,6 +77,11 @@
 	const showRules = $derived(rules.filter((r) => !r.kinds.length || r.kinds.includes('show')));
 	const musicFolders = $derived(folders.filter((f) => f.kind === 'music'));
 	const musicRules = $derived(rules.filter((r) => !r.kinds.length || r.kinds.includes('music')));
+	// Anime movies and anime shows each have their own folder, quality and 4K choice.
+	const animeKinds = $derived([
+		{ id: 'ask-anime', title: t('settings.requests.animeMovies'), folders: movieFolders, rules: movieRules, folder: 'anime_library_folder_id', quality: 'anime_pick_rules_id', fourK: 'anime_four_k', fourKFolder: 'anime_four_k_library_folder_id', fourKQuality: 'anime_four_k_pick_rules_id' },
+		{ id: 'ask-show-anime', title: t('settings.requests.animeShows'), folders: showFolders, rules: showRules, folder: 'show_anime_library_folder_id', quality: 'show_anime_pick_rules_id', fourK: 'show_anime_four_k', fourKFolder: 'show_anime_four_k_library_folder_id', fourKQuality: 'show_anime_four_k_pick_rules_id' }
+	] as const);
 	const kinds = $derived([
 		{ key: 'movies_per_week', id: 'per-week-movies', label: t('settings.requests.movieReq'), hint: '' },
 		{ key: 'shows_per_week', id: 'per-week-shows', label: t('settings.requests.showReq'), hint: t('settings.requests.showReqHint') },
@@ -72,13 +90,16 @@
 
 	// What people can ask for: each line's name, whether it is shown and its place. Standard and 4K take their Pick rules from the settings above; a line the owner added has its own.
 	const lineKinds = $derived([
-		{ kind: 'movie', title: t('settings.requests.movieReq'), plain: settings.pick_rules_id, fourK: settings.four_k_pick_rules_id, rules: movieRules },
-		{ kind: 'show', title: t('settings.requests.showReq'), plain: settings.show_pick_rules_id, fourK: settings.show_four_k_pick_rules_id, rules: showRules }
+		{ kind: 'movie', title: t('settings.requests.movieReq'), plain: settings.pick_rules_id, fourK: settings.four_k_pick_rules_id, rules: movieRules, folders: movieFolders },
+		{ kind: 'show', title: t('settings.requests.showReq'), plain: settings.show_pick_rules_id, fourK: settings.show_four_k_pick_rules_id, rules: showRules, folders: showFolders }
 	] as const);
 	function lineHint(l: QualityLine, plain: number, fourK: number): string {
-		const id = l.id.startsWith('own-') ? l.pick_rules_id : l.extra ? fourK : plain;
+		const own = l.id.startsWith('own-');
+		// An owner's line says what its switch says now, before it is saved.
+		const extra = own ? l.own_copy : l.extra;
+		const id = own ? l.pick_rules_id : l.extra ? fourK : plain;
 		const name = id ? (rules.find((r) => r.id === id)?.name ?? '') : t(l.extra ? 'settings.requests.fourKNamedRules' : 'settings.requests.folderQuality');
-		const line = t(l.extra ? 'settings.requests.choiceOwn' : 'settings.requests.choiceMain', { rules: name });
+		const line = t(extra ? 'settings.requests.choiceOwn' : 'settings.requests.choiceMain', { rules: name });
 		return l.ready ? line : `${line}. ${t('settings.requests.choiceNotReady')}`;
 	}
 
@@ -102,14 +123,16 @@
 			people = [];
 		} else {
 			users = (await api.get<{ users: ApproveUser[] }>('/users')).users;
-			people = approveRows(users, settings.owner_auto_approve !== false, { id: session.s.id, role: session.s.role });
+			people = approveRows(users, { movies: settings.owner_auto_approve !== false, shows: settings.owner_auto_approve_shows !== false }, { id: session.s.id, role: session.s.role });
 		}
 		savedPeople = JSON.stringify(people);
 	}
 
-	function setOn(r: ApproveRow, on: boolean) {
-		r.on = on;
-		if (r.owner) settings.owner_auto_approve = on;
+	function setOn(r: ApproveRow, kind: 'movies' | 'shows', on: boolean) {
+		r[kind] = on;
+		if (!r.owner) return;
+		if (kind === 'movies') settings.owner_auto_approve = on;
+		else settings.owner_auto_approve_shows = on;
 	}
 
 	onMount(async () => {
@@ -152,9 +175,9 @@
 	}
 </script>
 
-<svelte:head><title>{t('settings.requests.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.requests.label')} · HolyArrs</title></svelte:head>
 
-<PageHeader title={t('settings.requests.title')} />
+<PageHeader title={t('core.settings.requests.label')} />
 
 {#if !loaded}
 	<SkSettings rows={3} />
@@ -179,10 +202,11 @@
 				</span>
 			</fieldset>
 		</SettingsCard>
-		<SettingsCard id="approved-asks" title={t('settings.requests.approved')}>
+		<SettingsCard id="approved-asks" title={t('settings.requests.approved')} advancedName={t('settings.requests.approvedAdvanced')}>
 			<Field id="ask-folder" label={t('settings.requests.movieFolder')}>
 				<select id="ask-folder" class="input" bind:value={settings.library_folder_id}>
-					<option value={0}>{t('settings.requests.firstMovie')}</option>
+					<!-- 0 lets the storage groups pick when they hold a folder of the kind, else it is the first folder. -->
+					<option value={0}>{grouped(folders, 'movie') ? t('requests.add.autoFolder') : t('settings.requests.firstMovie')}</option>
 					{#each movieFolders as f (f.id)}
 						<option value={f.id}>{f.label || f.path} ({f.path})</option>
 					{/each}
@@ -190,7 +214,7 @@
 			</Field>
 			<Field id="ask-show-folder" label={t('settings.requests.showFolder')}>
 				<select id="ask-show-folder" class="input" bind:value={settings.show_library_folder_id}>
-					<option value={0}>{t('settings.requests.firstShow')}</option>
+					<option value={0}>{grouped(folders, 'show') ? t('requests.add.autoFolder') : t('settings.requests.firstShow')}</option>
 					{#each showFolders as f (f.id)}
 						<option value={f.id}>{f.label || f.path} ({f.path})</option>
 					{/each}
@@ -198,7 +222,7 @@
 			</Field>
 			<Field id="ask-music-folder" label={t('settings.requests.musicFolder')} hint={t('settings.requests.musicFolderHint')}>
 				<select id="ask-music-folder" class="input" bind:value={settings.music_library_folder_id}>
-					<option value={0}>{t('settings.requests.firstMusic')}</option>
+					<option value={0}>{grouped(folders, 'music') ? t('requests.add.autoFolder') : t('settings.requests.firstMusic')}</option>
 					{#each musicFolders as f (f.id)}
 						<option value={f.id}>{f.label || f.path} ({f.path})</option>
 					{/each}
@@ -236,23 +260,43 @@
 			{/snippet}
 		</SettingsCard>
 		<SettingsCard id="approvals" title={t('settings.requests.approvals')}>
-			<h3 class="q-kind">{t('settings.requests.autoApprove')}</h3>
+			<h3>{t('settings.requests.autoApprove')}</h3>
 			{#if people.length}
 				{#each people as r (r.id)}
-					<label class="switch q-shown approve-row">
-						<input type="checkbox" checked={r.on} disabled={r.locked} onchange={(e) => setOn(r, e.currentTarget.checked)} data-testid="auto-approve-{r.id}" />
-						<span class="sw" aria-hidden="true"></span>
-						<span>{r.name}{#if r.owner} · {t('settings.requests.ownerTag')}{/if}</span>
-					</label>
+					<div class="approve-row" role="group" aria-label={r.name}>
+						<span class="who">{r.name}{#if r.owner}{` · ${t('settings.requests.ownerTag')}`}{/if}</span>
+						<span class="kinds">
+							<label class="switch q-shown">
+								<input type="checkbox" checked={r.movies} disabled={r.locked} onchange={(e) => setOn(r, 'movies', e.currentTarget.checked)} data-testid="auto-approve-{r.id}" />
+								<span class="sw" aria-hidden="true"></span>
+								<span>{t('requests.lists.movies')}</span>
+							</label>
+							<label class="switch q-shown">
+								<input type="checkbox" checked={r.shows} disabled={r.locked} onchange={(e) => setOn(r, 'shows', e.currentTarget.checked)} data-testid="auto-approve-shows-{r.id}" />
+								<span class="sw" aria-hidden="true"></span>
+								<span>{t('requests.lists.shows')}</span>
+							</label>
+						</span>
+					</div>
 				{/each}
 			{:else}
-				<label class="switch q-shown approve-row">
-					<input type="checkbox" bind:checked={settings.owner_auto_approve} data-testid="auto-approve-owner" />
-					<span class="sw" aria-hidden="true"></span>
-					<span>{t('settings.requests.ownerTag')}</span>
-				</label>
+				<div class="approve-row" role="group" aria-label={t('settings.requests.ownerTag')}>
+					<span class="who">{t('settings.requests.ownerTag')}</span>
+					<span class="kinds">
+						<label class="switch q-shown">
+							<input type="checkbox" bind:checked={settings.owner_auto_approve} data-testid="auto-approve-owner" />
+							<span class="sw" aria-hidden="true"></span>
+							<span>{t('requests.lists.movies')}</span>
+						</label>
+						<label class="switch q-shown">
+							<input type="checkbox" bind:checked={settings.owner_auto_approve_shows} data-testid="auto-approve-shows-owner" />
+							<span class="sw" aria-hidden="true"></span>
+							<span>{t('requests.lists.shows')}</span>
+						</label>
+					</span>
+				</div>
 			{/if}
-			<p class="hint">{t('settings.requests.autoApproveNote')}</p>
+			<p class="hint">{t('settings.requests.autoApproveKinds')}</p>
 		</SettingsCard>
 		<SettingsCard id="four-k" title={t('settings.requests.fourK')} description={t('settings.requests.fourKDesc')}>
 			<Field id="ask-4k-folder" label={t('settings.requests.movieFolder')}>
@@ -288,12 +332,52 @@
 				</select>
 			</Field>
 		</SettingsCard>
+		<SettingsCard id="anime" title={t('settings.requests.anime')} description={t('settings.requests.animeDesc')}>
+			{#each animeKinds as k (k.id)}
+				<div class="q-group">
+					<h3 class="q-kind">{k.title}</h3>
+					<Field id="{k.id}-folder" label={t('settings.requests.animeFolder')}>
+						<select id="{k.id}-folder" class="input" bind:value={settings[k.folder]}>
+							<option value={0}>{t('settings.requests.fourKSameFolder')}</option>
+							{#each k.folders as f (f.id)}<option value={f.id}>{f.label || f.path} ({f.path})</option>{/each}
+						</select>
+					</Field>
+					<Field id="{k.id}-rules" label={t('settings.requests.animeQuality')}>
+						<select id="{k.id}-rules" class="input" bind:value={settings[k.quality]}>
+							<option value={0}>{t('settings.requests.fourKSameFolder')}</option>
+							{#each k.rules as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
+						</select>
+					</Field>
+					<Field id="{k.id}-4k" label={t('settings.requests.animeFourK')}>
+						<select id="{k.id}-4k" class="input" bind:value={settings[k.fourK]}>
+							<option value="">{t('settings.requests.fourKSameFolder')}</option>
+							<option value="on">{t('settings.requests.animeFourKOn')}</option>
+							<option value="off">{t('settings.requests.animeFourKOff')}</option>
+						</select>
+					</Field>
+					{#if settings[k.fourK] !== 'off'}
+						<Field id="{k.id}-4k-folder" label={t('settings.requests.animeFourKFolder')}>
+							<select id="{k.id}-4k-folder" class="input" bind:value={settings[k.fourKFolder]}>
+								<option value={0}>{t('settings.requests.fourKSameFolder')}</option>
+								{#each k.folders as f (f.id)}<option value={f.id}>{f.label || f.path} ({f.path})</option>{/each}
+							</select>
+						</Field>
+						<Field id="{k.id}-4k-rules" label={t('settings.requests.animeFourKQuality')}>
+							<select id="{k.id}-4k-rules" class="input" bind:value={settings[k.fourKQuality]}>
+								<option value={0}>{t('settings.requests.fourKSameFolder')}</option>
+								{#each k.rules as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
+							</select>
+						</Field>
+					{/if}
+				</div>
+			{/each}
+		</SettingsCard>
 		{#if settings.qualities}
 			<SettingsCard id="ask-qualities" title={t('settings.requests.choices')} description={t('settings.requests.choicesDesc')}>
 				{#each lineKinds as k (k.kind)}
 					<div class="q-group">
-						<h3 class="q-kind">{k.title}</h3>
-						<QualityLines bind:lines={settings.qualities[k.kind]} kind={k.kind} rules={k.rules} hint={(l) => lineHint(l, k.plain, k.fourK)} />
+						<h3>{k.title}</h3>
+						<QualityLines bind:lines={settings.qualities[k.kind]} kind={k.kind} rules={k.rules} folders={k.folders} hint={(l) => lineHint(l, k.plain, k.fourK)} />
 					</div>
 				{/each}
 				<label class="checkline">
@@ -312,14 +396,25 @@
 				<span><b>{t('settings.requests.plexEveryone')}</b><br /><span class="hint">{t('settings.requests.plexEveryoneHint')}</span></span>
 			</label>
 			<label class="checkline">
+				<input id="plex-watchlist-add" type="checkbox" bind:checked={settings.plex_watchlist_add} data-testid="plex-watchlist-add" />
+				<span><b>{t('settings.requests.plexAdd')}</b><br /><span class="hint">{t('settings.requests.plexAddHint')}</span></span>
+			</label>
+			<label class="checkline">
 				<input id="plex-friends" type="checkbox" bind:checked={settings.plex_friends} disabled={!settings.plex_watchlists} data-testid="plex-friends" />
 				<span><b>{t('settings.requests.plexFriends')}</b><br /><span class="hint">{t('settings.requests.plexFriendsHint')}</span></span>
 			</label>
 			<PlexFriends on={!!settings.plex_watchlists && !!settings.plex_friends} />
 		</SettingsCard>
+		<WetrakrAppCard />
+		<SettingsCard id="media-favourites" title={t('settings.requests.favourites')} description={t('settings.requests.favouritesDesc')}>
+			<label class="checkline">
+				<input id="media-favourites-on" type="checkbox" bind:checked={settings.media_favourites} data-testid="media-favourites" />
+				<span><b>{t('settings.requests.favouritesOn')}</b><br /><span class="hint">{t('settings.requests.favouritesOnHint')}</span></span>
+			</label>
+		</SettingsCard>
 		<SettingsCard id="my-streaming" title={t('settings.requests.streaming')} description={t('settings.requests.streamingDesc')}>
 			<StreamingServices bind:region={settings.streaming_region} bind:services={settings.streaming_services} bind:skip={settings.skip_on_services} />
-			<h3 class="q-kind">{t('settings.requests.cleanup')}</h3>
+			<h3>{t('settings.requests.cleanup')}</h3>
 			<p class="hint">{t('settings.requests.cleanupDesc')}</p>
 			<StreamingCleanup ready={streamingSaved} {dirty} />
 		</SettingsCard>
@@ -343,12 +438,6 @@
 		gap: var(--s-2);
 		padding-block: var(--s-4);
 	}
-	.q-kind {
-		margin: 0;
-		font: var(--t-subhead);
-		font-weight: 600;
-		color: var(--text-muted);
-	}
 	.q-shown {
 		display: inline-flex;
 		align-items: center;
@@ -359,7 +448,21 @@
 	}
 	.approve-row {
 		display: flex;
-		white-space: normal;
+		flex-wrap: wrap;
+		align-items: center;
+		column-gap: var(--s-4);
+	}
+	/* The three limits on one line, the shared hint under them (side by side the hint squeezed the limits to a letter wide). */
+	.kinds {
+		display: flex;
+		flex-direction: column;
+		row-gap: var(--s-3);
+	}
+	.who {
+		flex: 1 1 160px;
+		min-width: 0;
+		overflow-wrap: anywhere;
+		font: var(--t-callout);
 	}
 	.kind-row {
 		display: grid;

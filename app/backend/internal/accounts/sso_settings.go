@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -64,6 +65,7 @@ type SSOView struct {
 	ClientID    string        `json:"client_id"`
 	SecretSet   bool          `json:"secret_set"`
 	RedirectURL string        `json:"redirect_url"`
+	RedirectEnv bool          `json:"redirect_from_env"` // HOLYARRS_OIDC_REDIRECT_URL sets it
 	Suggested   string        `json:"suggested_redirect_url"`
 	AllowJoin   bool          `json:"allow_join"`
 	GroupsClaim string        `json:"groups_claim"`
@@ -122,14 +124,14 @@ func (a *Auth) savedOIDCNow(ctx context.Context) savedOIDC {
 		On:          a.signInSetting(ctx, ssoKeyOn) == "true",
 		Issuer:      a.signInSetting(ctx, ssoKeyIssuer),
 		ClientID:    a.signInSetting(ctx, ssoKeyClient),
-		RedirectURL: a.signInSetting(ctx, ssoKeyRedirect),
+		RedirectURL: cmp.Or(a.ssoOpt.SavedRedirect, a.signInSetting(ctx, ssoKeyRedirect)),
 		AllowJoin:   a.signInSetting(ctx, ssoKeyJoin) == "true",
 		SecretID:    id,
 	}
 }
 
 func (a *Auth) oidcOptions(s savedOIDC, secret string) OIDCOptions {
-	return OIDCOptions{Issuer: s.Issuer, ClientID: s.ClientID, ClientSecret: secret, RedirectURL: s.RedirectURL,
+	return OIDCOptions{Issuer: s.Issuer, ClientID: s.ClientID, ClientSecret: strings.TrimSpace(secret), RedirectURL: s.RedirectURL,
 		AllowJoin: s.AllowJoin, GroupsClaim: s.GroupsClaim, GroupRoles: s.GroupRoles, AllowLocal: a.ssoOpt.SavedLimits.AllowLocal, AllowLoopbackHTTP: a.ssoOpt.SavedLimits.AllowLoopbackHTTP}
 }
 
@@ -187,6 +189,9 @@ func ssoOwner(w http.ResponseWriter, r *http.Request) (webserver.Caller, bool) {
 // suggestedRedirect is the callback address as this browser reaches
 // HolyArrs; the owner registers it at the provider.
 func (a *Auth) suggestedRedirect(r *http.Request) string {
+	if a.ssoOpt.SavedRedirect != "" {
+		return a.ssoOpt.SavedRedirect
+	}
 	scheme := "http"
 	if r.TLS != nil || a.behindHTTPS(r) {
 		scheme = "https"
@@ -197,7 +202,7 @@ func (a *Auth) suggestedRedirect(r *http.Request) string {
 func (a *Auth) ssoView(r *http.Request) SSOView {
 	ctx := r.Context()
 	now := a.ssoNow()
-	v := SSOView{Source: "settings", Suggested: a.suggestedRedirect(r), LocalOK: a.ssoOpt.SavedLimits.AllowLocal, Running: now.oidc != nil}
+	v := SSOView{Source: "settings", Suggested: a.suggestedRedirect(r), RedirectEnv: a.ssoOpt.SavedRedirect != "", LocalOK: a.ssoOpt.SavedLimits.AllowLocal, Running: now.oidc != nil}
 	if a.ssoOpt.OIDCFromEnv {
 		v.Source = "environment"
 		if now.oidc != nil {
@@ -322,7 +327,7 @@ func (a *Auth) putSSO(w http.ResponseWriter, r *http.Request) {
 	}
 	// A saved secret with no issuer yet counts too: it never goes to whatever issuer comes next.
 	changed := (cur.Issuer != "" || cur.SecretID != 0) && (next.Issuer != cur.Issuer || next.ClientID != cur.ClientID)
-	newSecret := body.ClientSecret
+	newSecret := strings.TrimSpace(body.ClientSecret)
 	if len(newSecret) > 4096 {
 		fail(w, http.StatusBadRequest, "the client secret is too long")
 		return
@@ -342,7 +347,14 @@ func (a *Auth) putSSO(w http.ResponseWriter, r *http.Request) {
 			opt.ClientSecret = "kept" // only the shape is checked here
 		}
 		if _, _, err := validateOIDCOptions(opt); err != nil {
-			fail(w, http.StatusBadRequest, "check the issuer, client id and callback address: the issuer and callback must be https:// addresses, and the callback must end in /api/v1/auth/oidc/callback")
+			switch {
+			case errors.Is(err, errOIDCConfigIssuer):
+				fail(w, http.StatusBadRequest, "the issuer must be an https:// address")
+			case errors.Is(err, errOIDCConfigRedirect):
+				fail(w, http.StatusBadRequest, "the callback address must be an https:// address; open HolyArrs over https://")
+			default:
+				fail(w, http.StatusBadRequest, "check the issuer, client id and callback address: the issuer and callback must be https:// addresses, and the callback must end in /api/v1/auth/oidc/callback")
+			}
 			return
 		}
 		if !strings.HasSuffix(next.RedirectURL, webserver.URLBaseFrom(ctx)+"/api/v1/auth/oidc/callback") {
@@ -471,6 +483,10 @@ func (a *Auth) testSSO(w http.ResponseWriter, r *http.Request) {
 	opt := a.oidcOptions(savedOIDC{Issuer: strings.TrimSpace(body.Issuer), ClientID: "holyarrs-settings-test", RedirectURL: a.suggestedRedirect(r)}, "")
 	o, err := newOIDCRuntime(opt)
 	if err != nil {
+		if errors.Is(err, errOIDCConfigRedirect) {
+			fail(w, http.StatusBadRequest, "the callback address must be an https:// address; open HolyArrs over https://")
+			return
+		}
 		fail(w, http.StatusBadRequest, "the issuer must be an https:// address")
 		return
 	}
@@ -478,6 +494,10 @@ func (a *Auth) testSSO(w http.ResponseWriter, r *http.Request) {
 	tctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	if err := o.ensureProvider(tctx); err != nil {
+		if o.refusedLocalAddress() {
+			fail(w, http.StatusBadGateway, "this issuer is on your local network; set HOLYARRS_OIDC_ALLOW_LOCAL_NETWORK=true to allow it")
+			return
+		}
 		fail(w, http.StatusBadGateway, "no OpenID Connect provider answered at this issuer")
 		return
 	}

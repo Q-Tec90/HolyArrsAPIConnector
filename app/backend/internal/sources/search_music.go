@@ -32,8 +32,8 @@ const (
 var extraFileExts = map[string]bool{"log": true, "cue": true, "m3u": true, "m3u8": true, "jpg": true, "jpeg": true, "png": true,
 	"gif": true, "bmp": true, "webp": true, "nfo": true, "txt": true, "pdf": true, "sfv": true, "md5": true, "accurip": true}
 
-// albumLooking are the Slot states an album search can pick for. Failed, rejected and stalled tracks are tried again.
-var albumLooking = []mediafiles.SlotState{mediafiles.SlotWanted, mediafiles.SlotBetterWanted, mediafiles.SlotFailed, mediafiles.SlotRejected, mediafiles.SlotStalled}
+// albumLooking are the Slot states an album search can pick for. Failed and rejected tracks are tried again; a stalled one only by hand.
+var albumLooking = []mediafiles.SlotState{mediafiles.SlotWanted, mediafiles.SlotBetterWanted, mediafiles.SlotFailed, mediafiles.SlotRejected}
 
 // albumSet is one album of one artist with the tracks it is judged against. target holds the Slots this search is working for, and notOut those among them that are not out yet.
 type albumSet struct {
@@ -51,11 +51,12 @@ type albumSet struct {
 
 // trackSlot is a track with its Slot in the Version being searched, the copy it holds, and whether it is kept up to date.
 type trackSlot struct {
-	it   mediafiles.Item
-	sl   *mediafiles.Slot
-	cur  *mediafiles.Current
-	kept bool
-	disc int
+	it      mediafiles.Item
+	sl      *mediafiles.Slot
+	cur     *mediafiles.Current
+	hasFile bool
+	kept    bool
+	disc    int
 }
 
 // musicRules are the music settings read once per search.
@@ -97,6 +98,10 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 	if v, ok := r.Job.Params["choose"].(bool); ok && !v {
 		show = true
 	}
+	if !show && mediafiles.VersionLookOnly(ctx, db, ver.ID) {
+		r.SetResult(map[string]any{"skipped": mediafiles.ErrLookOnly.Error(), "version_id": ver.ID})
+		return nil
+	}
 	set, err := s.loadAlbum(ctx, ti, ver, part)
 	if err != nil {
 		return err
@@ -109,7 +114,7 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 			continue
 		}
 		notOut := t.sl.State == mediafiles.SlotNotOutYet
-		if show || slices.Contains(albumLooking, t.sl.State) || notOut && (hand && !keptOnly || skipGate) {
+		if show || slices.Contains(albumLooking, t.sl.State) || hand && t.sl.State == mediafiles.SlotStalled || notOut && (hand && !keptOnly || skipGate) {
 			looking = append(looking, t)
 		}
 	}
@@ -129,13 +134,11 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 			if !set.target[t.sl.ID] || s.slotState(ctx, t.sl.ID) != mediafiles.SlotSearching {
 				continue
 			}
-			to := mediafiles.SlotWanted
-			switch {
-			case set.notOut[t.sl.ID]:
-				to = mediafiles.SlotNotOutYet
-			case t.cur != nil || t.sl.State == mediafiles.SlotBetterWanted:
-				to = mediafiles.SlotBetterWanted
+			from := t.sl.State
+			if set.notOut[t.sl.ID] {
+				from = mediafiles.SlotNotOutYet
 			}
+			to := s.restSlot(ctx, t.sl, from, t.hasFile)
 			_ = mediafiles.MoveSlot(ctx, s.Store, t.sl.ID, to, reason, by)
 			s.publish("slot", map[string]any{"id": t.sl.ID, "state": to, "reason": reason})
 		}
@@ -160,7 +163,16 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 		r.SetResult(result)
 		return nil
 	}
-	fs, failures, answered, skipped, note, err := s.askAll(ctx, r, albumQuery(ti, part), hand, false, ti, ver.ID, set.pr.Body.Tags)
+	// A search that only lists Releases for a person asks every Source;
+	// otherwise the kept-back Sources wait until the others give nothing.
+	aq := albumQuery(ti, part)
+	aq.pass = askFirst
+	if show {
+		aq.pass = askEvery
+	} else if !hand {
+		aq.slots = targets
+	}
+	fs, failures, answered, skipped, note, err := s.askAll(ctx, r, aq, hand, false, ti, ver.ID, set.pr.Body.Tags)
 	if err != nil {
 		return err
 	}
@@ -174,25 +186,43 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 		s.keptApartDone(ctx, r, by, ti.ID, targets[0], hand, note)
 		return nil
 	}
-	if reason, data, ok, failed := noAnswer(failures, answered, skipped); ok {
-		rest(reason)
-		s.addEvent(ctx, by, &jobID, ti.ID, targets[0], EventSearchFailed, reason, noted(data, note))
-		if !failed {
-			return nil
-		}
-		return errors.New(reason)
-	}
 	all := dedupe(fs)
-	rels, vs := s.judgeAlbum(ctx, set, all, hand, skipGate, s.musicRules(ctx))
+	rules := s.musicRules(ctx)
+	judged := func(l []found) []mediafiles.Verdict {
+		_, v := s.judgeAlbum(ctx, set, l, hand, skipGate, rules)
+		return v
+	}
+	s.realSeeders(ctx, all, judged)
+	rels, vs := s.judgeAlbum(ctx, set, all, hand, skipGate, rules)
 	now := time.Now().UTC()
 	var picks []showPick
 	if !show {
 		picks = s.pickShow(ctx, all, vs, now)
 	}
+	if !show && len(picks) == 0 {
+		aq.pass = askKept
+		more, f2, n2, s2, _, err := s.askAll(ctx, r, aq, hand, false, ti, ver.ID, set.pr.Body.Tags)
+		if err != nil {
+			return err
+		}
+		failures, skipped, answered = append(failures, f2...), append(skipped, s2...), answered+n2
+		if len(more) > 0 {
+			s.realSeeders(ctx, more, judged)
+			all = dedupe(append(all, more...))
+			rels, vs = s.judgeAlbum(ctx, set, all, hand, skipGate, rules)
+			picks = s.pickShow(ctx, all, vs, now)
+		}
+	}
+	if reason, data, ok, failed := noAnswer(failures, answered, skipped); ok && len(picks) == 0 {
+		rest(reason)
+		return s.endNoAnswer(ctx, r, by, ti.ID, targets[0], reason, noted(data, note), skipped, failed, hand || show)
+	}
 	foundBy := "auto_search"
 	if hand {
 		foundBy = "hand_search"
 	}
+	defer s.lockDiscography(ctx)()
+	s.shareWait(ctx, ver.ID, all, rels, picks)
 	ids, err := s.storeAll(ctx, by, &jobID, foundBy, targets[0], all, rels, vs, show)
 	if err != nil {
 		return err
@@ -221,7 +251,9 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 	if beforeSettle != nil {
 		beforeSettle(targets[0])
 	}
-	chosen, held, took := s.settlePicks(ctx, by, &jobID, ti.ID, set.labels(), all, vs, ids, picks, "Album search", note)
+	chosen, held, took, picks := s.settlePicks(ctx, by, &jobID, ti.ID, set.labels(), all, vs, ids, picks, "Album search", note, func(ctx context.Context, slotID, relID int64) {
+		s.sendAlbum(ctx, by, &jobID, slotID, relID)
+	})
 	for _, pk := range picks {
 		if !took[pk.slots[0]] {
 			continue
@@ -236,7 +268,8 @@ func (s *Searcher) HandleAlbum(ctx context.Context, r *jobs.Run) error {
 	result["chosen"], result["held"] = chosen, held
 	left := 0
 	for _, id := range targets {
-		if !took[id] {
+		// One that another album's search took meanwhile is not left over.
+		if !took[id] && s.slotState(ctx, id) == mediafiles.SlotSearching {
 			left++
 		}
 	}
@@ -317,8 +350,12 @@ func (s *Searcher) loadAlbum(ctx context.Context, ti mediafiles.Title, ver media
 	if err != nil {
 		return set, err
 	}
+	editions, err := mediafiles.AlbumEditionNames(ctx, db, ti.ID)
+	if err != nil {
+		return set, err
+	}
 	for _, p := range parts {
-		a := mediafiles.AlbumRef{PartID: p.ID, Name: p.Name}
+		a := mediafiles.AlbumRef{PartID: p.ID, Name: p.Name, Editions: editions[p.ID]}
 		if p.ReleaseDate != nil {
 			a.Year = p.ReleaseDate.Year()
 		}
@@ -336,6 +373,7 @@ func (s *Searcher) loadAlbum(ctx context.Context, ti mediafiles.Title, ver media
 	for i := range slots {
 		byItem[slots[i].ItemID] = &slots[i]
 	}
+	curBatch := newSlotCurrentBatch(ctx, db, ti, ver, slots, set.pr)
 	albumKept := part.KeepUpToDate && part.Included && part.DroppedAt == nil
 	for _, it := range its {
 		t := trackSlot{it: it, sl: byItem[it.ID], disc: 1}
@@ -344,7 +382,7 @@ func (s *Searcher) loadAlbum(ctx context.Context, ti mediafiles.Title, ver media
 		}
 		t.kept = it.KeepUpToDate && albumKept && ver.KeepUpToDate && ti.KeepUpToDate
 		if t.sl != nil {
-			t.cur = currentOf(ctx, db, *t.sl, set.pr)
+			t.cur, t.hasFile = curBatch.of(ctx, db, it, *t.sl)
 		}
 		set.tracks = append(set.tracks, t)
 	}
@@ -353,7 +391,7 @@ func (s *Searcher) loadAlbum(ctx context.Context, ti mediafiles.Title, ver media
 
 // ref describes the artist for matching release names.
 func (set albumSet) ref() mediafiles.TitleRef {
-	return mediafiles.TitleRef{ID: set.ti.ID, Name: set.ti.Name, Aliases: set.ti.Aliases, Kind: "artist"}
+	return mediafiles.TitleRef{ID: set.ti.ID, Name: set.ti.SearchName(), Aliases: set.ti.SearchAliases(), Kind: "artist"}
 }
 
 // judgeAlbum judges and ranks every candidate as an album. A Release date with only a month or year does not gate, since the day is unknown.
@@ -378,18 +416,35 @@ func (s *Searcher) judgeAlbum(ctx context.Context, set albumSet, all []found, ha
 	vs := make([]mediafiles.Verdict, len(all))
 	for i, f := range all {
 		p := parseItem(f.item, releasename.Hints{Size: f.item.Size, Music: true, MultiLanguages: f.src.MultiLanguages, NoLanguage: f.src.NoLanguageLanguages})
-		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders,
-			PublishedAt: f.item.Published, InfoHash: f.item.InfoHash, SourcePriority: f.src.Priority, Dangerous: bad.has(listingHash(f.item.InfoHash, f.item.Link), f.item.Title)}
-		ss := mediafiles.SlotSet{Match: mediafiles.MatchRelease(p, []mediafiles.TitleRef{tref}), MinSeeders: f.src.MinSeeders, HandSearch: hand, Listing: set.listing, SkipGate: skipGate, Out: true,
+		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders, ClaimedSeeders: f.item.ClaimedSeeders,
+			PublishedAt: f.item.Published, InfoHash: f.item.InfoHash, SourcePriority: f.src.Priority, Freeleech: f.item.Freeleech, Dangerous: bad.has(listingHash(f.item.InfoHash, f.item.Link), f.item.Title)}
+		ss := mediafiles.SlotSet{Match: mediafiles.MatchRelease(p, []mediafiles.TitleRef{tref}), MinSeeders: f.src.MinSeeders, FreeleechOnly: f.src.Limits.FreeleechOnly, HandSearch: hand, Listing: set.listing, SkipGate: skipGate, Out: true,
 			OutSince: outSince, Checks: checks}
 		if ss.Match.Title != nil {
+			if set.oneFileHoldsAlbum(rels[i], f.item.Files, rules) {
+				// A rip that is one long file for a whole album is a single image, whatever its name says; the never rule then turns it down.
+				rels[i].Parse.Flags = append(slices.Clone(rels[i].Parse.Flags), "single_image")
+			}
 			set.lines(&ss, rels[i], f.item.Files, rules, turnedFor)
 		}
 		vs[i] = mediafiles.Judge(rels[i], ss, set.pr.Body)
 	}
+	s.refuseOverLimits(ctx, rels, vs, time.Now())
+	s.refuseLive(ctx, all, vs)
 	s.holdStalled(ctx, rels, vs, hand, time.Now())
 	mediafiles.Rank(rels, vs, set.pr.Body)
 	return rels, vs
+}
+
+// oneFileHoldsAlbum reports whether a Release holds exactly one audio file for an album of several tracks. A Newznab count only ever runs high (it counts the nfo and par2 files too), so a count of one is trusted on usenet; a bigger one is not.
+func (set albumSet) oneFileHoldsAlbum(rel mediafiles.ReleaseFacts, files int, rules musicRules) bool {
+	if len(set.tracks) < 3 || rel.Parse.Kind.Value == releasename.KindDiscography || rel.Parse.Has("single_image") {
+		return false
+	}
+	if len(rel.Files) == 0 && files <= 0 {
+		return false
+	}
+	return trackFiles(rel.Files, files, rules.extraFiles) == 1 && (len(rel.Files) > 0 || files == 1 || rel.Protocol != "usenet")
 }
 
 // lines adds the album-level checks to a Release's slot set: which album it holds, which discs, whether the track count fits, and which tracks would gain. A failing check ends the list early. Only tracks that would all gain are set on the Release, so an album is never mixed from copies.
@@ -434,6 +489,10 @@ func (set albumSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, f
 	if len(m.Discs) > 0 && len(covered) < len(set.tracks) {
 		add("disc", "warn", fmt.Sprintf("holds disc %s only (%d of %d tracks)", joinInts(m.Discs), len(covered), len(set.tracks)))
 	}
+	// A Newznab "files" count is not the number of files a usenet release holds (one gave 5 for an album of 14 files), so with no file list the count is not checked.
+	if rel.Protocol == "usenet" && len(rel.Files) == 0 {
+		files = 0
+	}
 	if files > 0 || len(rel.Files) > 0 {
 		files = trackFiles(rel.Files, files, rules.extraFiles)
 	}
@@ -477,7 +536,7 @@ func (set albumSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, f
 		if !isTarget && !(t.kept && slices.Contains(lookingNow, t.sl.State)) {
 			continue
 		}
-		if l := turnedFor(t.sl.ID); slices.Contains(l, rel.Name) || rel.InfoHash != "" && slices.Contains(l, rel.InfoHash) {
+		if rel.TurnedDownIn(turnedFor(t.sl.ID)) {
 			turnedAll++
 			if isTarget {
 				targetTurned = true
@@ -601,7 +660,21 @@ func (s *Searcher) feedArtist(ctx context.Context, by domain.Actor, jobID *int64
 		}
 		groups[k] = append(groups[k], c)
 	}
+	defer s.lockDiscography(ctx)()
 	rules := s.musicRules(ctx)
+	// What this check chose. A Release several albums take is one download, so
+	// each Version asks for it once, after every album is settled: one chosen
+	// after the send can miss it.
+	type choice struct{ rel, ver, slot int64 }
+	var chose []choice
+	took := func(relID, verID int64) bool {
+		return slices.ContainsFunc(chose, func(x choice) bool { return x.rel == relID && x.ver == verID })
+	}
+	defer func() {
+		for _, x := range chose {
+			s.sendAlbum(ctx, by, jobID, x.slot, x.rel)
+		}
+	}()
 	for _, k := range order {
 		group := groups[k]
 		var part mediafiles.Part
@@ -631,7 +704,8 @@ func (s *Searcher) feedArtist(ctx context.Context, by domain.Actor, jobID *int64
 				for _, f := range cands {
 					dup = dup || f.relID == *c.sl.HeldReleaseID
 				}
-				if f, ok := s.storedFound(ctx, *c.sl.HeldReleaseID); ok && !dup && c.from.takes(f.src.Tags, c.pr.Body.Tags) {
+				// One just chosen for another album is no longer held, and this one may wait on it too.
+				if f, ok := s.storedFound(ctx, *c.sl.HeldReleaseID, took(*c.sl.HeldReleaseID, k.ver)); ok && !dup && c.from.takes(f.src.Tags, c.pr.Body.Tags) {
 					cands = append(cands, f)
 				}
 			}
@@ -643,6 +717,7 @@ func (s *Searcher) feedArtist(ctx context.Context, by domain.Actor, jobID *int64
 			if id := storedID[keyOf(cands[i])]; id > 0 && cands[i].relID == 0 {
 				cands[i].relID = id
 			}
+			cands[i].taken = took(cands[i].relID, k.ver)
 		}
 		rels, vs := s.judgeAlbum(ctx, set, cands, false, false, rules)
 		picks := s.pickShow(ctx, cands, vs, time.Now().UTC())
@@ -678,7 +753,12 @@ func (s *Searcher) feedArtist(ctx context.Context, by domain.Actor, jobID *int64
 		if beforeSettle != nil {
 			beforeSettle(first)
 		}
-		c1, h1, _ := s.settlePicks(ctx, by, jobID, set.ti.ID, set.labels(), cands, vs, ids, keep, "Feed check", group[0].note)
+		later := func(_ context.Context, slotID, relID int64) {
+			if !took(relID, k.ver) {
+				chose = append(chose, choice{relID, k.ver, slotID})
+			}
+		}
+		c1, h1, _, _ := s.settlePicks(ctx, by, jobID, set.ti.ID, set.labels(), cands, vs, ids, keep, "Feed check", group[0].note, later)
 		chosen, held = chosen+c1, held+h1
 	}
 	return chosen, held, stored, nil

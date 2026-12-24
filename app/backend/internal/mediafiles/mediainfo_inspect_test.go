@@ -34,6 +34,25 @@ func TestInspectReaderAtMatroskaTracks(t *testing.T) {
 	assertInfo(t, got, want)
 }
 
+func TestInspectReaderAtMatroskaDefaultLanguage(t *testing.T) {
+	data := matroskaFixture("matroska",
+		mkvEntry(1, 1, "V_AV1"),
+		mkvEntry(2, 2, "A_AAC"),
+	)
+
+	got, err := InspectReaderAt(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInfo(t, got, Info{
+		Container:     "matroska",
+		VideoCodec:    "av1",
+		Status:        "complete",
+		AudioUntagged: "en",
+		AudioTracks:   1,
+	})
+}
+
 func TestInspectReaderAtWebMUsesBCP47AndVP9(t *testing.T) {
 	data := matroskaFixture("webm",
 		mkvTrack(1, "V_VP9", "", "", nil),
@@ -258,8 +277,9 @@ func TestInspectReaderAtRejectsTrackAndStringBudgets(t *testing.T) {
 		tracks[i] = mkvTrack(2, "A_AAC", "eng", "", nil)
 	}
 	tooManyTracks := matroskaFixture("matroska", tracks...)
-	if _, err := InspectReaderAt(bytes.NewReader(tooManyTracks), int64(len(tooManyTracks))); err == nil || !strings.Contains(err.Error(), "track budget") {
-		t.Fatalf("track budget error = %v", err)
+	// Tracks past the cap are skipped; the rest is still read.
+	if got, err := InspectReaderAt(bytes.NewReader(tooManyTracks), int64(len(tooManyTracks))); err != nil || len(got.Tracks) != maxTracks || got.Status != "partial" {
+		t.Fatalf("over the track cap: %d tracks, status %q, error %v", len(got.Tracks), got.Status, err)
 	}
 
 	// A string over the cap is cut, not refused.
@@ -285,8 +305,8 @@ func TestInspectReaderAtInvalidExtendedLanguageDoesNotFallBack(t *testing.T) {
 }
 
 func TestInspectReaderAtEnforcesElementBudget(t *testing.T) {
-	payload := make([]byte, 0, (maxElements+1)*8)
-	for range maxElements + 1 {
+	payload := make([]byte, 0, (maxHeaderElements+1)*8)
+	for range maxHeaderElements + 1 {
 		payload = append(payload, mp4Box("free", nil)...)
 	}
 	data := append(mp4Box("ftyp", []byte("isom\x00\x00\x00\x00isom")), payload...)
@@ -298,7 +318,7 @@ func TestInspectReaderAtEnforcesElementBudget(t *testing.T) {
 func assertInfo(t *testing.T, got, want Info) {
 	t.Helper()
 	if got.Container != want.Container || got.VideoCodec != want.VideoCodec || got.Status != want.Status ||
-		got.AudioTracks != want.AudioTracks || got.AudioUnknown != want.AudioUnknown ||
+		got.AudioTracks != want.AudioTracks || got.AudioUnknown != want.AudioUnknown || got.AudioUntagged != want.AudioUntagged ||
 		strings.Join(got.AudioLanguages, ",") != strings.Join(want.AudioLanguages, ",") {
 		t.Fatalf("Info = %#v, want %#v", got, want)
 	}
@@ -400,6 +420,8 @@ func ebmlSize(size int) []byte {
 		return []byte{0x80 | byte(size)}
 	case size < 0x3fff:
 		return []byte{0x40 | byte(size>>8), byte(size)}
+	case size < 0x1fffff:
+		return []byte{0x20 | byte(size>>16), byte(size >> 8), byte(size)}
 	default:
 		panic("test EBML payload too large")
 	}

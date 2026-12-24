@@ -174,6 +174,15 @@ func (ps ByHandPlaces) Holds(p string) bool {
 	if _, err := os.Lstat(p); err != nil {
 		return true
 	}
+	// A followed link's target lives elsewhere by design (a streaming
+	// drive's mount): the link itself must sit inside, so its folder is the
+	// one checked.
+	if _, ok := LinkedFile(p); ok {
+		p = filepath.Dir(p)
+		if ps.within(p) == "" {
+			return false
+		}
+	}
 	bad := fs.ModeIrregular
 	if real, err := filepath.EvalSymlinks(p); err != nil {
 		bad |= fs.ModeSymlink
@@ -199,9 +208,9 @@ func (e *PlaceError) Error() string { return e.msg }
 func (ps ByHandPlaces) Refusal() error {
 	all := ps.all()
 	if len(all) == 0 {
-		return &PlaceError{"Import by hand reads only from the Library folders, the Downloaders' folders and the extra import folders, and none is set up yet. Add one in Settings > Library folders."}
+		return &PlaceError{"Import by hand reads only from the Library folders, the Downloaders' folders and the extra import folders, and none is set up yet. Add one in Settings › Libraries."}
 	}
-	return &PlaceError{"Import by hand reads only from the Library folders, the Downloaders' folders and the extra import folders in Settings > Library folders: " + strings.Join(all, ", ")}
+	return &PlaceError{"Import by hand reads only from the Library folders, the Downloaders' folders and the extra import folders in Settings › Libraries: " + strings.Join(all, ", ")}
 }
 
 func samePath(a, b string) bool {

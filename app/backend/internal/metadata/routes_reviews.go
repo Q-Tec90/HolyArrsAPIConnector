@@ -36,6 +36,9 @@ type ReviewHandlers struct {
 	Provider  Provider
 	Secrets   *secrets.Vault
 	TraktBase string
+	// Trakt is the owner's Trakt sign-in; its token is used when no VIP
+	// token was saved by hand. May be nil.
+	Trakt *TraktAuth
 	// TraktOn says the Trakt feature is switched on.
 	TraktOn func() bool
 	// PartOn says the part for a title kind (movie, show) is on.
@@ -43,7 +46,7 @@ type ReviewHandlers struct {
 	// KidLimited answers 429 and returns true when a Kid is over the limit.
 	KidLimited func(w http.ResponseWriter, r *http.Request) bool
 	// KidMax is the signed-in person's age-rating limit; "" for none.
-	KidMax func(r *http.Request) string
+	KidMax func(r *http.Request) View
 	// LibraryRating is the Library title's rating; false when not there.
 	LibraryRating func(ctx context.Context, kind, tmdbID string) (string, bool)
 	// Details returns the title's details, cached by the caller.
@@ -102,6 +105,13 @@ func (h *ReviewHandlers) traktKeys(ctx context.Context) (string, string) {
 	token, err := h.Secrets.Setting(ctx, TraktKeyGroup, traktTokenName)
 	if err != nil {
 		return "", ""
+	}
+	if token == "" && h.Trakt != nil {
+		// No saved token: use the Trakt sign-in (a VIP account opens the tab).
+		// A token Trakt already refused (not VIP) keeps the tab hidden.
+		if _, access, err := h.Trakt.Access(ctx, h.Trakt.Owner(ctx)); err == nil && !h.Trakt.IsNotVIP(access) {
+			token = access
+		}
 	}
 	return id, token
 }
@@ -193,20 +203,24 @@ func (h *ReviewHandlers) metadataReviews(w http.ResponseWriter, r *http.Request)
 		h.Fail(w, err)
 		return
 	}
-	max := h.KidMax(r)
-	if max != "" {
+	v := h.KidMax(r)
+	if v.Hides(kind) {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	if v.Max != "" {
 		rating, inLibrary := h.LibraryRating(r.Context(), kind, id)
 		if !inLibrary {
 			rating = det.Rating
 		}
-		if !RatingAllows(max, kind, rating) {
+		if !v.Allows(kind, rating) {
 			webserver.Fail(w, http.StatusForbidden, AboveLimit)
 			return
 		}
 	}
 	key := "reviews|" + src + "|" + kind + "|" + id + "|" + order + "|" + strconv.Itoa(page)
 	rp, at, cached := h.Cache.GetReviews(key)
-	if max != "" && src == "tmdb" {
+	if v.Max != "" && src == "tmdb" {
 		// A Kid sees TMDB's score only, which the details already hold.
 		rp, at, cached = &ReviewPage{Page: page, Pages: 1}, time.Now(), true
 	}
@@ -218,7 +232,13 @@ func (h *ReviewHandlers) metadataReviews(w http.ResponseWriter, r *http.Request)
 			h.Cache.PutReviews(key, rp)
 		case cached && errors.Is(err, ErrRateLimited):
 		case src == "trakt" && errors.Is(err, ErrTraktLocked):
-			webserver.Fail(w, http.StatusBadGateway, "Trakt refused the key; check the client id and VIP token in Settings")
+			if t, ok := chosen.(*Trakt); ok && h.Trakt != nil {
+				// Only a sign-in token is remembered; a hand-saved one is the owner's to fix.
+				if saved, _ := h.Secrets.Setting(r.Context(), TraktKeyGroup, traktTokenName); saved == "" {
+					h.Trakt.NotVIP(t.Token)
+				}
+			}
+			webserver.Fail(w, http.StatusBadGateway, "Trakt refused the key; the Trakt tab needs a Trakt VIP account signed in under Settings › Lists & Tracking")
 			return
 		default:
 			h.Fail(w, err)
@@ -230,7 +250,7 @@ func (h *ReviewHandlers) metadataReviews(w http.ResponseWriter, r *http.Request)
 		out.Score, out.Votes = det.Score, det.Votes
 	}
 	hidden := false
-	if max != "" {
+	if v.Max != "" {
 		out.Reviews, hidden = []Review{}, true
 	}
 	h.Caching(w, r)

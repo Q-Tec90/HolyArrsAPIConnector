@@ -1,4 +1,4 @@
-import { barTone, facts, historyStatus, historyTotals, inHistory, matches, moving, totals } from './sections.ts';
+import { barTone, facts, historyStatus, historyTotals, inHistory, matches, moving, showsReview, totals } from './sections.ts';
 import { describe, expect, it } from 'vitest';
 import type { DownloadRow } from '../core/types.ts';
 
@@ -14,6 +14,26 @@ describe('sections', () => {
 	});
 	it('colours bars by state', () => {
 		expect(['downloading', 'waiting', 'paused', 'stalled', 'needs_a_decision'].map((p) => barTone(row({ phase: p })))).toEqual(['go', 'queued', 'held', 'held', 'bad']);
+		// A finished row, seeding or not, never shares the colour of one still on its way.
+		expect([row({ phase: 'done', progress: 1 }), row({ phase: 'done', progress: 1, seeding: true }), row({ phase: 'seeding', progress: 1 }), row({ phase: 'importing', progress: 1 })].map((r) => barTone(r))).toEqual(['done', 'done', 'done', 'go']);
+	});
+});
+
+describe('review rows', () => {
+	it('shows a finished download with an open decision as Review', () => {
+		expect(['done', 'failed', 'importing'].map((p) => showsReview(row({ phase: p }), true))).toEqual([true, true, true]);
+	});
+	it('keeps a download that waits for its files as waiting', () => {
+		const text = 'Waiting for the files to arrive; HolyArrs will check again automatically.';
+		expect(showsReview(row({ phase: 'waiting_to_import', text }), true)).toBe(false);
+	});
+	it('still shows Review on a waiting pack whose decision is not about files', () => {
+		expect(showsReview(row({ phase: 'waiting_to_import', text: 'The Downloader is done; HolyArrs will import it next.' }), true)).toBe(true);
+	});
+	it('leaves rows without a decision, still moving, or already Review alone', () => {
+		expect(showsReview(row({ phase: 'done' }), false)).toBe(false);
+		expect(showsReview(row({ phase: 'downloading', active: true }), true)).toBe(false);
+		expect(showsReview(row({ phase: 'needs_a_decision' }), true)).toBe(false);
 	});
 });
 
@@ -72,6 +92,17 @@ describe('history', () => {
 		expect(historyStatus(row({ phase: 'done' }), undefined)).toEqual({ text: 'Done', bad: false });
 		expect(historyStatus(row({ phase: 'vanished' }), undefined)).toEqual({ text: 'Failed: removed outside HolyArrs', bad: true });
 	});
+	it('keeps Failed on a replaced failure under Done, without the problem look', () => {
+		const failed = row({ phase: 'failed', replaced: true, progress: 0.34, size: 99, finished_at: new Date(2026, 9, 27).toISOString() });
+		expect(inHistory(failed)).toBe(true);
+		expect(historyStatus(failed, undefined)).toEqual({ text: 'Failed', bad: false, quiet: true });
+		expect(historyStatus(row({ phase: 'vanished', replaced: true }), undefined)).toEqual({ text: 'Failed: removed outside HolyArrs', bad: false, quiet: true });
+		expect(historyStatus(failed, { ID: 1, State: 'failed', CreatedAt: '', Result: [{ error: 'disk full' }] } as never).text).toBe('Failed: disk full');
+		// The Usenet reason it had under Problems stays with it (#1591: missing articles).
+		expect(historyStatus(row({ phase: 'failed', replaced: true, protocol: 'usenet', text: 'Download failed: 37 articles were missing' }), undefined).text).toBe('Failed: Missing articles');
+		// Nothing came in, so it does not count as finished today.
+		expect(historyTotals([failed], new Date(2026, 9, 27, 12))).toEqual({ today: 0, month: 0 });
+	});
 	it('says an imported download is still in its Downloader while its clear waits', () => {
 		const waiting = row({ phase: 'done', clear_waiting: { next_try: '2026-11-11T03:05:00Z', tries: 2, reason: 'busy' } });
 		expect(historyStatus(waiting, undefined)).toEqual({ text: 'Imported', bad: false, still: 'Still in SABnzbd' });
@@ -82,6 +113,16 @@ describe('history', () => {
 describe('facts', () => {
 	it('lists only the fields that have a value', () => {
 		const f = facts(row({ size: 1048576, started_at: '2026-10-27T10:00:00Z' }), { ID: 1, State: 'done', CreatedAt: '', Plan: [{ source_file: '/dl/a.mkv', target_path: '/lib/Some (2020)/a.mkv' }] });
-		expect(f.map((x) => x.label)).toEqual(['Name', 'Status', 'Size', 'Downloader', 'Path', 'Source', 'Added']);
+		expect(f.map((x) => x.label)).toEqual(['Name', 'Status', 'Size', 'Downloader', 'Path', 'Indexer', 'Added']);
+	});
+});
+
+describe('facts Path', () => {
+	const im = (...t: string[]) => ({ ID: 1, State: 'done', CreatedAt: '', Plan: t.map((x, i) => ({ source_file: `s${i}`, target_path: x })) });
+	const path = (i: ReturnType<typeof im>) => facts(row({}), i).find((f) => f.label === 'Path')?.value;
+	it('an album shows its folder, a movie keeps its file', () => {
+		expect(path(im('/music/A/B (2000)/1-01 - Intro.flac', '/music/A/B (2000)/1-02 - Two.flac'))).toBe('/music/A/B (2000)');
+		expect(path(im('/movies/Se7en (1995)/Se7en (1995).mkv'))).toBe('/movies/Se7en (1995)/Se7en (1995).mkv');
+		expect(path(im('/music/a.flac', '/movies/b.mkv'))).toBeUndefined();
 	});
 });

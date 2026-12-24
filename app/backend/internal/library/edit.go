@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
@@ -30,13 +33,23 @@ type TitleChange struct {
 	LibraryFolderID *int64  `json:"library_folder_id"`
 	EpisodeOrder    *string `json:"episode_order"`
 	NewSeasons      *string `json:"new_seasons"`
+	SeasonChoice    *string `json:"season_choice"`
 	// EpisodeGroupID picks one of the show's TMDB episode orders; "" goes
 	// back to TMDB's own numbering.
 	EpisodeGroupID *string `json:"episode_group_id"`
 	// PackWindow takes a season pack a few episodes at a time (0 = off).
 	PackWindow *int `json:"pack_window"`
+	// SeasonFolders is the show's own season folder choice: on, off, or
+	// "" to follow the naming setting. Nothing moves until Rename files.
+	SeasonFolders *string `json:"season_folders"`
 	// Tags route the title's grabs and searches (tagset); nil keeps them.
 	Tags *[]string `json:"tags"`
+	// CustomName is the user's own title for a movie or show; ""
+	// goes back to the metadata source's name.
+	CustomName *string `json:"custom_name"`
+	// SearchWords are extra words automatic search also looks for (movies
+	// and shows); [] clears them.
+	SearchWords *[]string `json:"search_words"`
 }
 
 // SlotChange is one Slot whose state or Good enough flag an edit changes.
@@ -74,6 +87,20 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 	if c.GateDelayDays != nil && (*c.GateDelayDays < 0 || *c.GateDelayDays > 365) {
 		return res, ErrBadDelay
 	}
+	if c.CustomName != nil {
+		n, ok := CleanCustomName(*c.CustomName)
+		if !ok {
+			return res, ErrBadCustomName
+		}
+		c.CustomName = &n
+	}
+	if c.SearchWords != nil {
+		w, ok := mediafiles.CleanSearchWordsList(*c.SearchWords)
+		if !ok {
+			return res, ErrBadSearchWords
+		}
+		c.SearchWords = &w
+	}
 	var cur mediafiles.Title
 	if err := database.Get(ctx, s.Store.Read(), "titles", titleID, &cur); err != nil {
 		return res, err
@@ -82,7 +109,11 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 	switch {
 	case show && (c.ReleaseGate != nil || c.GateDelayDays != nil):
 		return res, ErrMovieOnly
-	case !show && (c.EpisodeOrder != nil || c.NewSeasons != nil || c.EpisodeGroupID != nil || c.PackWindow != nil):
+	case c.CustomName != nil && !show && cur.Kind != "movie":
+		return res, ErrBadCustomName
+	case c.SearchWords != nil && !show && cur.Kind != "movie":
+		return res, ErrBadSearchWords
+	case !show && (c.EpisodeOrder != nil || c.NewSeasons != nil || c.SeasonChoice != nil || c.EpisodeGroupID != nil || c.PackWindow != nil || c.SeasonFolders != nil):
 		return res, ErrShowOnly
 	case c.PackWindow != nil && (*c.PackWindow < 0 || *c.PackWindow > MaxPackWindow):
 		return res, ErrBadPackWindow
@@ -90,6 +121,10 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 		return res, ErrBadOrder
 	case c.NewSeasons != nil && *c.NewSeasons != "all" && *c.NewSeasons != "none":
 		return res, ErrBadNewSeasons
+	case c.SeasonChoice != nil && !ValidSeasonChoice(*c.SeasonChoice):
+		return res, ErrBadSeasonChoice
+	case c.SeasonFolders != nil && !mediafiles.ValidSeasonFolders(*c.SeasonFolders):
+		return res, ErrBadSeasonFolders
 	}
 	if c.EpisodeGroupID != nil && *c.EpisodeGroupID != "" {
 		if err := s.checkGroup(ctx, cur, *c.EpisodeGroupID); err != nil {
@@ -158,14 +193,48 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 		if c.NewSeasons != nil {
 			t.NewPartsPolicy = *c.NewSeasons
 		}
+		if c.SeasonChoice != nil {
+			t.SeasonChoice = c.SeasonChoice
+			if *c.SeasonChoice == SeasonsFuture {
+				f := now
+				t.FutureFrom = &f
+				t.NewPartsPolicy = "all"
+				ts, who := database.FormatTime(now), ActorText(by)
+				ahead := "(air_date IS NULL OR air_date > ?)"
+				if _, err := tx.Exec(`UPDATE items SET keep_up_to_date = CASE WHEN `+ahead+` THEN 1 ELSE 0 END, updated_at = ?, updated_by = ?
+					WHERE title_id = ? AND kind = 'episode' AND part_id IN (SELECT id FROM parts WHERE title_id = ? AND kind = 'season' AND number > 0)`,
+					ts, ts, who, titleID, titleID); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE parts SET keep_up_to_date = CASE WHEN
+					EXISTS (SELECT 1 FROM items WHERE part_id = parts.id AND kind = 'episode' AND `+ahead+`)
+					OR NOT EXISTS (SELECT 1 FROM items WHERE part_id = parts.id AND kind = 'episode')
+					THEN 1 ELSE 0 END, updated_at = ?, updated_by = ?
+					WHERE title_id = ? AND kind = 'season' AND number > 0`,
+					ts, ts, who, titleID); err != nil {
+					return err
+				}
+			} else {
+				t.FutureFrom = nil
+			}
+		}
 		if c.PackWindow != nil {
 			t.PackWindow = *c.PackWindow
+		}
+		if c.SeasonFolders != nil {
+			t.SeasonFolders = *c.SeasonFolders
 		}
 		if c.EpisodeGroupID != nil {
 			t.EpisodeGroupID = nil
 			if g := *c.EpisodeGroupID; g != "" {
 				t.EpisodeGroupID = &g
 			}
+		}
+		if c.CustomName != nil {
+			setCustomName(&t, *c.CustomName)
+		}
+		if c.SearchWords != nil {
+			t.SetSearchWords(*c.SearchWords)
 		}
 		if c.Tags != nil {
 			t.Tags = mediafiles.CleanTags(*c.Tags)
@@ -258,8 +327,37 @@ func (s *Service) Edit(ctx context.Context, titleID int64, c TitleChange, dryRun
 	return res, nil
 }
 
+// maxCustomName caps a user's own title, in characters.
+const maxCustomName = 200
+
+// CleanCustomName trims a user's own title; ok is false when it is too long
+// or holds control characters.
+func CleanCustomName(n string) (string, bool) {
+	n = strings.TrimSpace(n)
+	if utf8.RuneCountInString(n) > maxCustomName || !utf8.ValidString(n) || strings.IndexFunc(n, unicode.IsControl) >= 0 {
+		return "", false
+	}
+	return n, true
+}
+
+// setCustomName gives t the user's own title, or with "" the source's name
+// back. Sorting follows the shown name.
+func setCustomName(t *mediafiles.Title, n string) {
+	if t.CustomName == nil || t.ProviderName == "" {
+		t.ProviderName = t.Name
+	}
+	t.CustomName = nil
+	name := t.ProviderName
+	if n != "" && n != t.ProviderName {
+		t.CustomName, name = &n, n
+	}
+	t.Name, t.SortName = name, SortName(name)
+}
+
 // goodEnoughTx works out the Good enough flag of each of the Version's Slots
-// with a File, and swaps in_library and better_wanted to match.
+// with a File, and swaps in_library and better_wanted to match. keep says
+// the title is kept up to date; each Slot then follows mediafiles.SlotKept
+// with its episode's and season's switches, as search does.
 func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bool, by domain.Actor) ([]SlotChange, error) {
 	var pr mediafiles.PickRules
 	if err := database.Get(ctx, tx, "pick_rules", v.PickRulesID, &pr); err != nil {
@@ -269,6 +367,14 @@ func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bo
 	if err != nil {
 		return nil, err
 	}
+	var t mediafiles.Title
+	if err := database.Get(ctx, tx, "titles", v.TitleID, &t); err != nil {
+		return nil, err
+	}
+	return goodEnoughSlotsTx(ctx, tx, v, t, pr, slots, keep, by)
+}
+
+func goodEnoughSlotsTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, t mediafiles.Title, pr mediafiles.PickRules, slots []mediafiles.Slot, keep bool, by domain.Actor) ([]SlotChange, error) {
 	var out []SlotChange
 	for _, sl := range slots {
 		var f mediafiles.File
@@ -279,15 +385,25 @@ func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bo
 		if f.ReleaseName != nil && *f.ReleaseName != "" {
 			name = *f.ReleaseName
 		}
-		ge := mediafiles.OwnedReachesGoodEnough(name, f.MediaInfo, pr.Body) && fileMeetsVersionChoices(v, f)
+		ge := mediafiles.OwnedFileReachesGoodEnough(f, name, v, t, pr.Body) && fileMeetsVersionChoices(v, f)
 		if ge && pr.Body.ReplaceUnderMin {
 			ge = !underMinTx(ctx, tx, v, sl, name, f, pr.Body)
 		}
+		var live, itemKept, album bool
+		if err := tx.QueryRowContext(ctx, `SELECT p.dropped_at IS NULL, COALESCE(p.kind = 'album', 0), i.keep_up_to_date = 1 AND (p.id IS NULL OR p.keep_up_to_date = 1 AND (p.kind != 'album' OR p.included = 1))
+			FROM items i LEFT JOIN parts p ON p.id = i.part_id WHERE i.id = ?`, sl.ItemID).Scan(&live, &album, &itemKept); err != nil {
+			return nil, err
+		}
+		kept := keep && live && mediafiles.SlotKept(sl, itemKept, v.KeepUpToDate)
+		if album {
+			// Album search has no per-copy choice, so a track follows its album.
+			kept = keep && live && itemKept && v.KeepUpToDate
+		}
 		to := sl.State
 		switch {
-		case sl.State == mediafiles.SlotInLibrary && !ge && keep && v.KeepUpToDate:
+		case sl.State == mediafiles.SlotInLibrary && !ge && kept:
 			to = mediafiles.SlotBetterWanted
-		case sl.State == mediafiles.SlotBetterWanted && (ge || !keep):
+		case sl.State == mediafiles.SlotBetterWanted && (ge || !kept):
 			to = mediafiles.SlotInLibrary
 		}
 		if to == sl.State && ge == sl.GoodEnough {
@@ -304,6 +420,26 @@ func goodEnoughTx(ctx context.Context, tx *sql.Tx, v mediafiles.Version, keep bo
 		out = append(out, SlotChange{SlotID: sl.ID, From: string(sl.State), To: string(to), GoodEnoughFrom: sl.GoodEnough, GoodEnoughTo: ge})
 	}
 	return out, nil
+}
+
+// RecheckGoodEnoughTx runs goodEnoughTx on every Version of a title. It is
+// for a switched season, episode or copy choice, which changes which Slots
+// are kept without changing the title.
+func RecheckGoodEnoughTx(ctx context.Context, tx *sql.Tx, titleID int64, by domain.Actor) error {
+	var t mediafiles.Title
+	if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
+		return err
+	}
+	vs, err := database.Select[mediafiles.Version](ctx, tx, "versions", "title_id = ?", titleID)
+	if err != nil {
+		return err
+	}
+	for _, v := range vs {
+		if _, err := goodEnoughTx(ctx, tx, v, t.KeepUpToDate, by); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func fileMeetsVersionChoices(v mediafiles.Version, f mediafiles.File) bool {

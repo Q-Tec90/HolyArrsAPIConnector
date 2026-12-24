@@ -70,10 +70,10 @@ func roleOfUser(ctx context.Context, q conn, id int64) (string, error) {
 }
 
 // realNameRows lists every member name and every "<kind>:<name>" of a
-// Jellyfin or Emby account linked to a member.
+// Jellyfin, Emby or Silo account linked to a member.
 func realNameRows(ctx context.Context, q conn) (*sql.Rows, error) {
 	return q.QueryContext(ctx, `SELECT name FROM users UNION
-			SELECT provider || ':' || external_name FROM user_links WHERE provider IN ('jellyfin', 'emby') AND external_name != ''`)
+			SELECT provider || ':' || external_name FROM user_links WHERE provider IN ('jellyfin', 'emby', 'silo') AND external_name != ''`)
 }
 
 // stateOfUser is the state (active or turned off) of a person.
@@ -88,6 +88,14 @@ func passwordHashOf(ctx context.Context, q conn, id int64) (string, error) {
 	var hash string
 	err := q.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id = ? AND removed_at = ''", id).Scan(&hash)
 	return hash, err
+}
+
+// OwnerID is the owner's id (the lowest-numbered owner row); 0 when there
+// is none yet.
+func OwnerID(ctx context.Context, q database.Querier) int64 {
+	var id int64
+	_ = q.QueryRowContext(ctx, "SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").Scan(&id)
+	return id
 }
 
 // firstOwnerID is the id of the lowest-numbered owner row.
@@ -113,8 +121,8 @@ func setPasswordHash(ctx context.Context, q conn, hash, now string, id int64) er
 // listUserViews lists everyone with how they sign in, owner first.
 func listUserViews(ctx context.Context, q conn) ([]UserView, error) {
 	rows, err := q.QueryContext(ctx, `SELECT u.id, u.name, u.role, u.state, u.perms, u.totp_secret_id IS NOT NULL,
-		u.password_hash != '', u.created_at, (SELECT max(last_seen_at) FROM sessions WHERE user_id = u.id), u.max_rating, u.rating_country,
-		CASE WHEN u.state = 'disabled' AND u.off_reason IN ('jellyfin', 'emby') THEN u.off_reason ELSE '' END,
+		u.password_hash != '', u.created_at, (SELECT max(last_seen_at) FROM sessions WHERE user_id = u.id), u.max_rating, u.rating_country, u.hidden_parts, u.personal_view,
+		CASE WHEN u.state = 'disabled' AND u.off_reason IN ('jellyfin', 'emby', 'silo') THEN u.off_reason ELSE '' END,
 		(SELECT etag FROM user_avatars WHERE user_id = u.id)
 		FROM users u WHERE u.removed_at = '' ORDER BY CASE u.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.name`)
 	if err != nil {
@@ -126,7 +134,7 @@ func listUserViews(ctx context.Context, q conn) ([]UserView, error) {
 		var u UserView
 		var perms string
 		var seen, tag sql.NullString
-		if err := rows.Scan(&u.ID, &u.Name, &u.Role, &u.State, &perms, &u.TwoFactor, &u.Password, &u.CreatedAt, &seen, &u.MaxRating, &u.RatingCountry, &u.OffReason, &tag); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.Role, &u.State, &perms, &u.TwoFactor, &u.Password, &u.CreatedAt, &seen, &u.MaxRating, &u.RatingCountry, hiddenParts{&u.HiddenParts}, &u.PersonalView, &u.OffReason, &tag); err != nil {
 			return nil, err
 		}
 		u.Perms = webserver.Caller{Role: u.Role, Perms: parsePerms(perms)}.Effective()
@@ -151,7 +159,7 @@ func userForEdit(ctx context.Context, q conn, id int64) (role, state, perms, max
 
 // updateUserRow sets a person's role, permissions, state and Kid limit.
 func updateUserRow(ctx context.Context, q conn, role, perms, state, maxRating, country, now, by string, id int64) error {
-	_, err := q.ExecContext(ctx, `UPDATE users SET role = ?, perms = ?, state = ?, off_reason = CASE WHEN ? = 'active' AND off_reason IN ('jellyfin', 'emby') THEN 'kept:' || off_reason ELSE off_reason END,
+	_, err := q.ExecContext(ctx, `UPDATE users SET role = ?, perms = ?, state = ?, off_reason = CASE WHEN ? = 'active' AND off_reason IN ('jellyfin', 'emby', 'silo') THEN 'kept:' || off_reason ELSE off_reason END,
 		max_rating = ?, rating_country = ?, updated_at = ?, updated_by = ? WHERE id = ? AND removed_at = ''`,
 		role, perms, state, state, maxRating, country, now, by, id)
 	return err
@@ -234,4 +242,51 @@ func personNames(ctx context.Context, q conn) ([]PersonName, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// adultMemberPerms reads the stored permissions of every member who is not
+// a Kid, turned on or off (the owner and admins are not members here).
+func adultMemberPerms(ctx context.Context, q conn) (map[int64]string, error) {
+	rows, err := q.QueryContext(ctx, "SELECT id, perms FROM users WHERE role = 'member' AND max_rating = '' AND removed_at = ''")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var perms string
+		if err := rows.Scan(&id, &perms); err != nil {
+			return nil, err
+		}
+		out[id] = perms
+	}
+	return out, rows.Err()
+}
+
+// setMemberPerms replaces a member's permissions; the owner, admins and Kids
+// are never changed by it.
+func setMemberPerms(ctx context.Context, q conn, id int64, perms, now, by string) error {
+	_, err := q.ExecContext(ctx, "UPDATE users SET perms = ?, updated_at = ?, updated_by = ? WHERE id = ? AND role = 'member' AND max_rating = '' AND removed_at = ''", perms, now, by, id)
+	return err
+}
+
+// setUserHidden saves the Library parts person id never sees.
+func setUserHidden(ctx context.Context, q conn, hidden string, id int64) error {
+	_, err := q.ExecContext(ctx, "UPDATE users SET hidden_parts = ? WHERE id = ?", hidden, id)
+	return err
+}
+
+// setUserPersonalView saves whether person id sees only their own titles.
+func setUserPersonalView(ctx context.Context, q conn, on bool, id int64) error {
+	_, err := q.ExecContext(ctx, "UPDATE users SET personal_view = ? WHERE id = ?", on, id)
+	return err
+}
+
+// PersonalView reports whether person id sees only their own titles on the
+// Calendar and Coming this week. Owners and admins keep the full view.
+func PersonalView(ctx context.Context, db *sql.DB, id int64) (bool, error) {
+	var on bool
+	err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND role = 'member' AND personal_view = 1)", id).Scan(&on)
+	return on, err
 }

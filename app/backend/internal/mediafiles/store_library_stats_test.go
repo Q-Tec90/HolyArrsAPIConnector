@@ -3,6 +3,8 @@ package mediafiles
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -45,6 +47,21 @@ func statsFile(t *testing.T, s *database.Store, kind, name string, quality Quali
 			f := File{VersionID: version.ID, SlotIDs: []int64{}, RelativePath: name + strconv.Itoa(i), Size: 100, AddedAt: time.Now().UTC(), Quality: quality,
 				Languages: []string{}, MediaInfo: info, Origin: "imported", PlacedBy: "move", Role: "main", State: "present"}
 			if _, err := database.Insert(tx, "files", &f, database.System); err != nil {
+				return err
+			}
+			if kind == "artist" {
+				continue
+			}
+			itemKind := map[string]string{"show": "episode"}[kind]
+			if itemKind == "" {
+				itemKind = kind
+			}
+			item := &Item{TitleID: title.ID, Kind: itemKind, KeepUpToDate: true, Numbers: Numbers{}, SourceIDs: map[string]string{}}
+			if _, err := database.Insert(tx, "items", item, database.System); err != nil {
+				return err
+			}
+			slot := &Slot{ItemID: item.ID, VersionID: version.ID, State: SlotInLibrary, FileID: &f.ID}
+			if _, err := database.Insert(tx, "slots", slot, database.System); err != nil {
 				return err
 			}
 		}
@@ -201,6 +218,13 @@ func TestLibraryStatsBigLibrary(t *testing.T) {
 		{files, []any{1, info, "{}", "movie"}},
 		{files, []any{6, info, "{}", "show"}},
 		{files, []any{6, "{}", `{"source":"flac"}`, "artist"}},
+		// Every video file fills a Slot of its own, as an imported file does.
+		{`INSERT INTO items(created_at, created_by, updated_at, updated_by, title_id, kind, name)
+			SELECT f.created_at, f.created_by, f.updated_at, f.updated_by, v.title_id, 'episode', 'f' || f.id
+			FROM files f JOIN versions v ON v.id = f.version_id JOIN titles t ON t.id = v.title_id WHERE t.kind != 'artist' AND v.folder_name LIKE 'T%'`, nil},
+		{`INSERT INTO slots(created_at, created_by, updated_at, updated_by, item_id, version_id, state, file_id)
+			SELECT f.created_at, f.created_by, f.updated_at, f.updated_by, i.id, f.version_id, 'in_library', f.id
+			FROM files f JOIN items i ON i.name = 'f' || f.id`, nil},
 	} {
 		if err := s.Write(context.Background(), func(tx *sql.Tx) error {
 			_, err := tx.Exec(step.q, step.args...)
@@ -230,5 +254,112 @@ func TestLibraryStatsBigLibrary(t *testing.T) {
 	}
 	if mu := kindOf(t, st, "music"); mu.Titles != 500 || mu.Files != 3000 || bucket(t, mu, "container", "flac").Titles != 500 {
 		t.Fatalf("music %+v", mu)
+	}
+	// Worst case for a list: a bucket with no files reads every show file.
+	for _, b := range []string{"hevc", "h264"} {
+		start := time.Now()
+		page, err := libraryStatFiles(context.Background(), s, "show", statFacts[slices.IndexFunc(statFacts, func(f statFact) bool { return f.key == "video_codec" })], b, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("list %s: %d files in %v", b, len(page.Files), time.Since(start))
+		if took := time.Since(start); took > time.Second {
+			t.Fatalf("list %s took %v", b, took)
+		}
+	}
+}
+
+func TestLibraryStatFilesMatchBuckets(t *testing.T) {
+	s, _ := openTest(t, database.Options{})
+	ctx := context.Background()
+	infos := make([]map[string]any, 54)
+	for i := range infos[:51] {
+		infos[i] = map[string]any{"inspection_status": "error"}
+	}
+	infos[51] = map[string]any{}
+	infos[52] = map[string]any{"inspection_status": "unsupported"}
+	infos[53] = map[string]any{"inspection_status": "complete", "container": "matroska"}
+	statsFile(t, s, "movie", "Movie", Quality{}, infos...)
+	statsFile(t, s, "artist", "Artist", Quality{Source: "flac"}, map[string]any{})
+
+	st, err := LibraryStatsOf(ctx, s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact := statFacts[3] // container
+	first, err := libraryStatFiles(ctx, s, "movie", fact, "unknown", 0)
+	if err != nil || len(first.Files) != 50 || first.Next == 0 {
+		t.Fatalf("first page has %d files, next %d, error %v", len(first.Files), first.Next, err)
+	}
+	last, err := libraryStatFiles(ctx, s, "movie", fact, "unknown", first.Next)
+	want := bucket(t, kindOf(t, st, "movies"), fact.key, "unknown").Files
+	if err != nil || len(last.Files)+len(first.Files) != want || last.Next != 0 {
+		t.Fatalf("last page has %d files, next %d, error %v", len(last.Files), last.Next, err)
+	}
+	if len(last.Files) != 1 || last.Files[0].ID <= first.Next {
+		t.Fatalf("last page should contain only the remaining file: %+v", last)
+	}
+	unchecked, err := libraryStatFiles(ctx, s, "movie", fact, "unchecked", 0)
+	if err != nil || len(unchecked.Files) != 1 || unchecked.Files[0].TitleID == 0 || filepath.Base(unchecked.Files[0].Path) != "Movie51" || !filepath.IsAbs(unchecked.Files[0].Path) {
+		t.Fatalf("unchecked movie files: %+v, %v", unchecked, err)
+	}
+	music, err := libraryStatFiles(ctx, s, "artist", fact, "unchecked", 0)
+	if err != nil || len(music.Files) != 0 {
+		t.Fatalf("music with an extension-based container: %+v, %v", music, err)
+	}
+	// Every bucket lists as many files as it counts.
+	for _, k := range statKinds {
+		for _, f := range statFacts {
+			for _, b := range kindOf(t, st, k.name).Facts[f.key] {
+				n, after := 0, int64(0)
+				for {
+					page, err := libraryStatFiles(ctx, s, k.title, f, b.Value, after)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n += len(page.Files)
+					if after = page.Next; after == 0 {
+						break
+					}
+				}
+				if n != b.Files {
+					t.Errorf("%s %s %s lists %d files, counts %d", k.name, f.key, b.Value, n, b.Files)
+				}
+			}
+		}
+	}
+}
+
+// A trailer is a main file no Slot holds. It is not one of the title's files.
+func TestLibraryStatsLeavesOutTrailers(t *testing.T) {
+	s, _ := openTest(t, database.Options{})
+	id := statsFile(t, s, "movie", "Dune", Quality{}, map[string]any{})
+	err := s.Write(context.Background(), func(tx *sql.Tx) error {
+		var vid int64
+		if err := tx.QueryRow("SELECT id FROM versions WHERE title_id = ?", id).Scan(&vid); err != nil {
+			return err
+		}
+		f := File{VersionID: vid, SlotIDs: []int64{}, RelativePath: "Trailers/Dune-trailer.mkv", Size: 10, AddedAt: time.Now().UTC(),
+			Languages: []string{}, MediaInfo: map[string]any{}, Origin: "found", PlacedBy: "move", Role: "main", State: "present"}
+		_, err := database.Insert(tx, "files", &f, database.System)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := LibraryStatsOf(context.Background(), s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := kindOf(t, st, "movies"); m.Files != 1 || m.Bytes != 100 {
+		t.Fatalf("movies %+v", m)
+	}
+	n, err := TitleSize(context.Background(), s.Read(), id)
+	if err != nil || n != 100 {
+		t.Fatalf("size %d %v", n, err)
+	}
+	copies, err := TitleCopies(context.Background(), s.Read(), TitleSelection{})
+	if err != nil || copies[id].FileID == 0 {
+		t.Fatalf("copies %+v %v", copies, err)
 	}
 }

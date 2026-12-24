@@ -5,6 +5,7 @@
 	import PageHeader from '#lib/ui/PageHeader.svelte';
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import SaveBar from '#lib/ui/SaveBar.svelte';
+	import Button from '#lib/ui/Button.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import { albumChoices, extraKinds, mainKinds, newAlbumChoices, pressingRules, pressingStatuses, toggle } from '#lib/music/index.ts';
 	import type { MusicSettings } from '#lib/music/index.ts';
@@ -30,6 +31,8 @@
 	let error = $state('');
 	let saved = $state('');
 	let loadError = $state('');
+	let monitorNew = $state(false);
+	let applying = $state(false);
 	const dirty = $derived(loaded && !!saved && JSON.stringify(settings) !== saved);
 	// Save waits until each group of kinds has at least one ticked.
 	const emptyKinds = $derived(
@@ -70,11 +73,25 @@
 			busy = false;
 		}
 	}
+
+	// Gives the saved defaults to the artists already in the Library; albums picked by hand keep their monitoring and Pressing.
+	async function apply() {
+		applying = true;
+		error = '';
+		try {
+			const r = await api.post<{ artists: number }>('/settings/music/apply', { monitor: monitorNew });
+			toasts.push(r.artists === 1 ? t('settings.music.appliedOne') : t('settings.music.applied', { n: r.artists }), 'ok');
+		} catch (err) {
+			error = message(err);
+		} finally {
+			applying = false;
+		}
+	}
 </script>
 
-<svelte:head><title>{t('settings.music.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.music.label')} · HolyArrs</title></svelte:head>
 
-<PageHeader title={t('settings.music.title')} />
+<PageHeader title={t('core.settings.music.label')} />
 
 {#if !loaded}
 	<SkSettings rows={3} />
@@ -82,7 +99,7 @@
 	<LoadError hasData={false} message={loadError} onretry={load} />
 {:else}
 	<form class="sc-form" id="music-form" onsubmit={save} aria-label={t('settings.music.title')}>
-		<SettingsCard id="new-artist" title={t('settings.music.artist')} description={t('settings.music.artistDesc')}>
+		<SettingsCard id="new-artist" title={t('settings.music.artist')} description={t('settings.music.artistDesc')} advancedName={t('settings.music.artistAdvanced')}>
 			<Field id="m-albums" label={t('settings.music.albums')}>
 				<select id="m-albums" class="input" bind:value={settings.album_choice}>
 					{#each albumChoices as [v, l] (v)}<option value={v}>{l}</option>{/each}
@@ -127,14 +144,21 @@
 				</Field>
 			{/snippet}
 		</SettingsCard>
-		<SettingsCard id="musicbrainz" title="MusicBrainz" description={t('settings.music.mbDesc')}>
+		<SettingsCard id="existing-artists" title={t('settings.music.existing')} description={t('settings.music.existingDesc')}>
+			<div class="apply">
+				<label class="box"><input type="checkbox" bind:checked={monitorNew} /> {t('settings.music.existingMonitor')}</label>
+				<Button type="button" onclick={apply} disabled={dirty || !!emptyKinds || applying} aria-busy={applying}>{t('settings.music.existingApply')}</Button>
+				{#if dirty}<span class="hint">{t('settings.music.existingSave')}</span>{/if}
+			</div>
+		</SettingsCard>
+		<SettingsCard id="musicbrainz" title="MusicBrainz" description={t('settings.music.mbDesc')} advancedName={t('settings.music.mbAdvanced')}>
 			{#snippet advanced()}
 				<div class="field">
 					<label for="m-url">{t('settings.music.mbAddress')} <span class="muted">{t('settings.music.optional')}</span></label>
 					<input id="m-url" class="input mono" bind:value={settings.musicbrainz_url} placeholder="https://musicbrainz.org" autocomplete="off" spellcheck="false" />
 					<span class="hint">{t('settings.music.mbHint')}</span>
 				</div>
-				<Field id="m-hours" label={t('settings.music.cache')}>
+				<Field id="m-hours" label={t('settings.music.cache')} unit={t('health.unit.hours')}>
 					<input id="m-hours" class="input narrow" type="number" min="1" max="720" bind:value={settings.cache_hours} />
 				</Field>
 			{/snippet}
@@ -146,6 +170,12 @@
 {/if}
 
 <style>
+	.apply {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 12px;
+	}
 	.narrow {
 		max-width: 160px;
 	}
@@ -168,5 +198,9 @@
 		gap: var(--s-2);
 		min-height: var(--tap);
 		font-size: var(--text-sm);
+	}
+	/* A label that wraps must not squeeze its box below a tappable size. */
+	.box input {
+		flex: none;
 	}
 </style>

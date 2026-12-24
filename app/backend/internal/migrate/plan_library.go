@@ -22,16 +22,12 @@ func (b *builder) folderList(s *Snapshot) {
 			b.not(GroupFolders, from, f.Path, "not a full path to a library folder")
 			continue
 		}
-		np, _ := MapPath(b.rules, op)
-		b.p.Paths = append(b.p.Paths, op)
-		label := path.Base(np)
-		b.folders = append(b.folders, FolderPlan{OldPath: op, Path: np, Kind: kind, Label: label})
-		detail := "at " + np
-		if np != op {
-			detail = op + " becomes " + np
+		np, _ := mapPathFor(b.rules, b.addr, op)
+		b.addFolder(op, np, kind, from, "")
+		if all, _ := MapPath(b.rules, op); all != np {
+			// A rule for this app alone: only its titles go here.
+			b.folders[len(b.folders)-1].app = b.addr
 		}
-		b.add(GroupFolders, Item{Key: "folder:" + np, Name: label, From: from, Detail: detail,
-			Folder: &FolderPlan{OldPath: op, Path: np, Kind: kind, Label: clip(label, 100), Left: b.leave[op]}})
 		keys := make([]string, 0, len(f.Extra))
 		for k := range f.Extra {
 			keys = append(keys, k)
@@ -41,6 +37,29 @@ func (b *builder) folderList(s *Snapshot) {
 			b.not(GroupFolders, from+"."+k, k, "a library folder here has a path, a kind and default Pick rules only")
 		}
 	}
+}
+
+// addFolder plans a Library folder: old path op becomes np. note, when
+// set, says why it comes (a folder found from its titles).
+func (b *builder) addFolder(op, np, kind, from, note string) {
+	b.p.Paths = append(b.p.Paths, op)
+	label := path.Base(np)
+	b.folders = append(b.folders, FolderPlan{OldPath: op, Path: np, Kind: kind, Label: label})
+	detail := "at " + np
+	if np != op {
+		detail = op + " becomes " + np
+	}
+	if note != "" {
+		detail += "; " + note
+	}
+	b.add(GroupFolders, Item{Key: "folder:" + np, Name: label, From: from, Detail: detail,
+		Folder: &FolderPlan{OldPath: op, Path: np, Kind: kind, Label: clip(label, 100), Left: b.leave[op]}})
+}
+
+// fourKCutoff says a profile's cutoff aims for 2160p (the 4K kind).
+func fourKCutoff(p Profile) bool {
+	cut := strings.ToLower(p.Cutoff)
+	return strings.Contains(cut, "2160") || strings.Contains(cut, "4k") || strings.Contains(cut, "uhd")
 }
 
 // matchPreset finds the closest Pick rules preset for one of their
@@ -62,8 +81,7 @@ func matchPreset(k Kind, p Profile) (string, string) {
 		}
 		return "Any music", "it allows a mix of audio kinds" + scores
 	}
-	cut := strings.ToLower(p.Cutoff)
-	if strings.Contains(cut, "2160") || strings.Contains(cut, "4k") || strings.Contains(cut, "uhd") {
+	if fourKCutoff(p) {
 		return "4K", "it aims for 2160p (" + clip(p.Cutoff, 60) + ")" + scores
 	}
 	why := "it aims for " + clip(p.Cutoff, 60) + " or lower; Standard picks the best copy up to 1080p"
@@ -84,6 +102,9 @@ func (b *builder) profiles(s *Snapshot) {
 	ownRules := false
 	for i, p := range s.QualityProfiles {
 		preset, why := matchPreset(s.Kind, p)
+		// The 4K kind comes from the cutoff alone, even when the profile
+		// becomes its own Pick rules instead of a ready-made match.
+		b.fourK[b.presetKey(s.Kind, p.ID)] = s.Kind != Lidarr && fourKCutoff(p)
 		key := fmt.Sprintf("pick_rules:%d:%s:%d", b.snapID, s.Kind, p.ID)
 		if rp, ok := b.importedRules(s, p, preset); ok {
 			ownRules = true
@@ -111,7 +132,7 @@ func (b *builder) profiles(s *Snapshot) {
 	}
 	for i, q := range s.QualitySizes {
 		switch {
-		case !slices.Contains(mediafiles.Ladder, library.QualityStep(q.Quality)):
+		case !slices.Contains(mediafiles.Ladder, library.SizeStep(q.Quality)):
 			b.not(GroupRules, b.from("quality_sizes", i), q.Quality+" size", "no quality step here for it")
 		case ownRules:
 			b.p.Mapped = append(b.p.Mapped, b.from("quality_sizes", i))
@@ -153,7 +174,7 @@ func (b *builder) profiles(s *Snapshot) {
 			scope = strings.TrimSuffix(scope, ")") + " except tags: " + clip(w, 40) + ")"
 		}
 		what = clip(what, 90) + " " + scope
-		why := "Pick rules test a fixed list of traits, not free words; add a must-have or never trait under Pick rules if one fits"
+		why := "Pick rules test a fixed list of traits, not free words; add a must-have or never trait under Quality Rules if one fits"
 		if !boolean(rw.Settings["enabled"]) {
 			why = "it was turned off there"
 		}
@@ -230,15 +251,15 @@ func (b *builder) waitRules(s *Snapshot) {
 		what := "wait before grabbing " + tagScope(strings.Join(d.Tags, ", "))
 		switch {
 		case len(d.Tags) > 0:
-			b.not(GroupRules, from, what, "applied only to titles tagged "+clip(strings.Join(d.Tags, ", "), 100)+"; HolyArrs has no tags, so its waits ("+values+") were not imported; set them on a copy of the Pick rules if those titles need them")
+			b.not(GroupRules, from, what, "applied only to titles tagged "+clip(strings.Join(d.Tags, ", "), 100)+"; the import does not bring tags over, so its waits ("+values+") were not imported; set them on a copy of the Pick rules if those titles need them")
 			continue
 		case i != def || mediaWord(s.Kind) == "":
-			b.not(GroupRules, from, what, "HolyArrs has waits in Pick rules (prefer, Usenet and torrent minutes) but this one was not carried over: "+values+"; set them under Pick rules")
+			b.not(GroupRules, from, what, "HolyArrs has waits in Quality Rules (prefer, Usenet and torrent minutes) but this one was not carried over: "+values+"; set them under Quality Rules")
 			continue
 		}
 		waits := d.UsenetDelay > 0 || d.TorrentDelay > 0
 		if d.BypassIfAboveScore && waits {
-			b.not(GroupRules, from+".bypass_score", "skip the wait at a format score", "format scores are not imported; turn on \"Skip the wait once good enough\" in Pick rules instead")
+			b.not(GroupRules, from+".bypass_score", "skip the wait at a format score", "format scores are not imported; turn on \"Skip the wait once good enough\" in Quality Rules instead")
 		}
 		if d.EnableUsenet && d.EnableTorrent && strings.EqualFold(d.PreferredProtocol, "usenet") && !waits {
 			// The old app's untouched default (its skip switches do nothing
@@ -289,7 +310,7 @@ func (b *builder) waitRules(s *Snapshot) {
 				b.p.Mapped = append(b.p.Mapped, from)
 				continue
 			}
-			b.not(GroupRules, from, what, "no quality profile came over to carry it: "+values+"; set them under Pick rules")
+			b.not(GroupRules, from, what, "no quality profile came over to carry it: "+values+"; set them under Quality Rules")
 			continue
 		}
 		for _, pr := range presets {
@@ -397,9 +418,9 @@ func (b *builder) addTagged(k Kind, group string, it Item, tags []string) {
 	before := len(b.items[group].Items)
 	b.add(group, it)
 	if note != "" && len(b.items[group].Items) > before {
-		check := "HolyArrs has no tags; check it before you resume it"
+		check := "the import does not bring tags over; check it before you resume it"
 		if group == GroupAlerts {
-			check = "HolyArrs has no tags; check it before you turn it on"
+			check = "the import does not bring tags over; check it before you turn it on"
 		}
 		b.not(group, it.From+".tags", clip(it.Name, 80)+" (tags: "+clip(strings.Join(tags, ", "), 100)+")", check)
 	}
@@ -504,7 +525,7 @@ func musicPolicy(s *Snapshot, t Title) (*MusicPolicyPlan, []musicIssue) {
 			issues = append(issues, musicIssue{fmt.Sprintf("music_albums[%d].mbid", i), a.MBID, "the album id is invalid, so its monitoring choice is left unchanged"})
 			continue
 		}
-		ap := MusicAlbumPlan{MBID: strings.ToLower(a.MBID), KeepUpToDate: a.Monitored}
+		ap := MusicAlbumPlan{MBID: strings.ToLower(a.MBID), KeepUpToDate: a.Monitored, Name: a.Name}
 		if isMBID(a.WatchedEdition) {
 			ap.PressingMBID = strings.ToLower(a.WatchedEdition)
 		} else if a.WatchedEdition != "" {
@@ -540,18 +561,6 @@ func idFor(k Kind, t Title) (kind, id string) {
 	return "", ""
 }
 
-func isDigits(s string) bool {
-	if s == "" || s == "0" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func isMBID(s string) bool {
 	if len(s) != 36 {
 		return false
@@ -570,43 +579,9 @@ func isMBID(s string) bool {
 	return true
 }
 
-// place finds the Library folder (here) and the one folder in it that hold
-// a title's old path.
-func (b *builder) place(t Title) (lib, folder, why string) {
-	op := oldPath(t.Path)
-	if op == "" {
-		return "", "", "its folder is not a full path"
-	}
-	best := -1
-	for i, f := range b.folders {
-		if under(op, f.OldPath) && op != f.OldPath && (best < 0 || len(f.OldPath) > len(b.folders[best].OldPath)) {
-			best = i
-		}
-	}
-	if best < 0 {
-		return "", "", "its folder " + op + " is in none of the library folders read"
-	}
-	f := b.folders[best]
-	rest := strings.TrimPrefix(strings.TrimPrefix(op, f.OldPath), "/")
-	if f.OldPath == "/" {
-		rest = strings.TrimPrefix(op, "/")
-	}
-	if rest == "" || strings.Contains(rest, "/") || strings.HasPrefix(rest, ".") {
-		return "", "", "its folder is not directly in its library folder"
-	}
-	return f.Path, rest, ""
-}
-
-// releaseGates are Radarr's release stages (words or the backup's numbers)
-// as Release gate choices.
-var releaseGates = map[string]string{"tba": "announced", "0": "announced", "announced": "announced", "1": "announced",
-	"incinemas": "in_cinemas", "2": "in_cinemas", "released": "released", "3": "released"}
-
-// gateWords say a Release gate choice in the plan's details.
-var gateWords = map[string]string{"announced": "announced", "in_cinemas": "in cinemas", "released": "released", "": "this server's default"}
-
 func (b *builder) titleList(s *Snapshot) {
 	b.cover("titles")
+	b.outsideParents(s)
 	extras := map[string]int{}
 	tags := 0
 	usedMetadata := map[int64]bool{}
@@ -654,15 +629,30 @@ func (b *builder) titleList(s *Snapshot) {
 			b.not(GroupTitles, from+"."+issue.field, issue.what, issue.why)
 		}
 		tp := &TitlePlan{Kind: kind, ID: id, IDs: ids, Year: t.Year, KeepUpToDate: t.Monitored,
-			Preset: b.presets[b.presetKey(s.Kind, t.ProfileID)], Music: music}
+			Preset: b.presets[b.presetKey(s.Kind, t.ProfileID)], Music: music, app: b.addr}
+		if op := oldPath(t.Path); op != "" {
+			tp.oldRoot = path.Dir(op)
+		}
 		if tp.Preset == "" && kind != "artist" {
 			tp.Preset = "Standard"
 		}
 		tp.Qualities, tp.OldEpisodes = fileFacts(t.Files)
+		if kind == "movie" && len(t.Files) == 1 {
+			tp.File = t.Files[0].Name
+			if t.Files[0].Path != "" {
+				tp.File = t.Files[0].Path
+			}
+		}
+		tp.Releases = fileReleases(t.Files)
 		tp.hasFiles = len(t.Files) > 0 || num(t.Extra["track_files"]) > 0
 		tp.History, tp.App = t.History, string(s.Kind)
 		for _, se := range t.Seasons {
-			if !se.Monitored && se.Number >= 0 && se.Number < 10000 {
+			if se.Number < 0 || se.Number >= 10000 {
+				continue
+			}
+			if se.Monitored {
+				tp.seasonsOn = append(tp.seasonsOn, se.Number)
+			} else {
 				tp.SeasonsOff = append(tp.SeasonsOff, se.Number)
 			}
 		}
@@ -684,6 +674,9 @@ func (b *builder) titleList(s *Snapshot) {
 				}
 			}
 		}
+		if kind == "show" {
+			gateNote += b.showSettings(tp, t.Extra, from, name)
+		}
 		tp.Library, tp.Folder, tp.Unresolved = b.place(t)
 		b.titles[kind+":"+id] = name
 		for _, v := range t.IDs {
@@ -691,21 +684,36 @@ func (b *builder) titleList(s *Snapshot) {
 				b.titles[kind+":ids:"+clip(v, 60)] = name
 			}
 		}
-		if tp.Unresolved != "" {
-			b.not(GroupTitles, from, name, "not placed: "+tp.Unresolved+"; add a path rule and plan again")
+		key := "title:" + kind + ":" + id
+		if (kind == "movie" || kind == "show") && b.keys[key] && b.mergeFourK(key, tp, from, t, gateNote, &gated) {
+			for k := range t.Extra {
+				if k != "minimum_availability" {
+					extras[k]++
+				}
+			}
+			tags += len(t.Tags)
 			continue
 		}
-		detail := "uses the folder " + path.Join(tp.Library, tp.Folder) + " where it is"
-		if !t.Monitored {
-			detail += "; Keep up to date off"
+		if tp.Unresolved != "" {
+			b.not(GroupTitles, from, name, "not placed: "+tp.Unresolved+"; add a path rule and plan again")
+			if _, seen := b.unplaced[key]; (kind == "movie" || kind == "show") && !seen {
+				b.unplaced[key] = unplacedCopy{tp: tp, from: from, snap: b.snapID, fourK: b.fourK[b.presetKey(s.Kind, t.ProfileID)], addr: b.addr,
+					note: b.p.NotMoved[len(b.p.NotMoved)-1]}
+			}
+			continue
 		}
-		detail += gateNote
+		detail := titleDetail(tp, t.Monitored, gateNote)
 		if t.Year > 0 {
 			name = fmt.Sprintf("%s (%d)", name, t.Year)
 		}
-		key := "title:" + kind + ":" + id
 		before := len(b.items[GroupTitles].Items)
 		b.add(GroupTitles, Item{Key: key, Name: name, From: from, Detail: detail, Title: tp})
+		if len(b.items[GroupTitles].Items) > before {
+			b.titleSrc[key] = titleCopy{snap: b.snapID, fourK: b.fourK[b.presetKey(s.Kind, t.ProfileID)], idx: len(b.items[GroupTitles].Items) - 1, addr: b.addr}
+			if kind == "movie" {
+				b.carryUnplacedFourK(key, len(b.items[GroupTitles].Items)-1, b.fourK[b.presetKey(s.Kind, t.ProfileID)])
+			}
+		}
 		if tp.GateDelayDays != nil && len(b.items[GroupTitles].Items) > before {
 			gated++
 		}
@@ -744,7 +752,8 @@ func (b *builder) titleList(s *Snapshot) {
 			}
 		}
 		for k := range t.Extra {
-			if s.Kind == Lidarr && (k == "new_albums" || k == "metadata_profile_id") || s.Kind == Radarr && k == "minimum_availability" {
+			if s.Kind == Lidarr && (k == "new_albums" || k == "metadata_profile_id") || s.Kind == Radarr && k == "minimum_availability" ||
+				s.Kind == Sonarr && (k == "show_type" || k == "new_seasons" || k == "season_folder") {
 				continue
 			}
 			extras[k]++
@@ -760,7 +769,7 @@ func (b *builder) titleList(s *Snapshot) {
 		b.not(GroupTitles, b.from("titles", -1)+"."+k, fmt.Sprintf("%s (on %d titles)", k, extras[k]), "no HolyArrs setting matches it; titles take HolyArrs's own defaults")
 	}
 	if tags > 0 {
-		b.not(GroupTitles, b.from("titles", -1)+".tags", fmt.Sprintf("tags on titles (%d)", tags), "HolyArrs has no tags")
+		b.not(GroupTitles, b.from("titles", -1)+".tags", fmt.Sprintf("tags on titles (%d)", tags), "the import does not bring tags over")
 	}
 	if delay != nil {
 		from := b.from("settings", -1) + ".availability_delay"
@@ -768,7 +777,7 @@ func (b *builder) titleList(s *Snapshot) {
 			b.p.Mapped = append(b.p.Mapped, from)
 			b.p.Notes = append(b.p.Notes, fmt.Sprintf("%s: the availability delay (%d days) is set on each imported movie; this server's default for new movies stays as it is", s.Kind, *delay))
 		} else {
-			b.not(GroupTitles, from, "availability delay", "no imported movie takes it; set the delay under Settings > Movies and TV defaults if you want it")
+			b.not(GroupTitles, from, "availability delay", "no imported movie takes it; set the delay under Settings › Libraries › Defaults for new titles if you want it")
 		}
 	}
 	if s.Kind == Lidarr {

@@ -3,6 +3,7 @@ package migrate
 import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"math"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -152,12 +153,17 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 			Reason: clip(str(m["message"]), 300), Episodes: blockedEpisodes(m["episodes"])})
 	}
 	if rows := in.sets["media"]; len(rows) > 0 {
-		v := first(rows[0], "autounmonitorpreviouslydownloadedmovies", "autounmonitorpreviouslydownloadedepisodes")
-		if v != nil {
+		setSetting := func(key string, val any) {
 			if s.Settings == nil {
 				s.Settings = map[string]any{}
 			}
-			s.Settings["unkeep_deleted"] = boolean(v)
+			s.Settings[key] = val
+		}
+		if v := first(rows[0], "autounmonitorpreviouslydownloadedmovies", "autounmonitorpreviouslydownloadedepisodes", "autounmonitorpreviouslydownloadedtracks"); v != nil {
+			setSetting("unkeep_deleted", boolean(v))
+		}
+		if v := str(rows[0]["downloadpropersandrepacks"]); v != "" {
+			setSetting("download_propers_and_repacks", v)
 		}
 	}
 	for _, m := range in.sets["appprofiles"] {
@@ -168,11 +174,23 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 		return s
 	}
 	files := filesByTitle(in.sets["filequalities"])
+	movieFiles := movieFileNames(in.sets["filequalities"])
 	past := pastByTitle(in.sets["past"])
 	off := episodesOffByTitle(in.sets["episodesoff"])
 	in.eachTitle(func(m map[string]any) {
 		t := r.title(m, profileName, labels)
 		t.Files = files[num(m["id"])]
+		// A movie's file comes over even when its quality is unknown, so
+		// the move knows which file in the folder the old app kept, and
+		// where: one in a subfolder is never taken for another of its name.
+		if rel := movieFiles[num(m["id"])]; r.kind == Radarr && rel != "" {
+			if len(t.Files) == 0 {
+				t.Files = []TitleFile{{Name: path.Base(rel)}}
+			}
+			if len(t.Files) == 1 && t.Files[0].Name == path.Base(rel) && strings.Contains(rel, "/") {
+				t.Files[0].Path = rel
+			}
+		}
 		t.History = past[num(m["id"])]
 		t.EpisodesOff = off[num(m["id"])]
 		if t.Folder == "" {
@@ -198,7 +216,7 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 			if !ok || !isMBID(mbid) {
 				continue
 			}
-			a := MusicAlbum{MBID: strings.ToLower(mbid), Monitored: boolean(m["monitored"])}
+			a := MusicAlbum{MBID: strings.ToLower(mbid), Monitored: boolean(m["monitored"]), Name: clip(strings.TrimSpace(str(m["title"])), 200)}
 			rawReleases := list(m["releases"])
 			if len(rawReleases) == 0 {
 				for _, rel := range releases[num(m["id"])] {
@@ -275,7 +293,9 @@ func (r arrReader) title(m map[string]any, profileName map[int64]string, labels 
 	case Sonarr:
 		t.Kind, t.Name, t.Year = "show", str(m["title"]), int(num(m["year"]))
 		t.Extra["show_type"] = str(m["seriestype"])
-		t.Extra["season_folder"] = boolean(m["seasonfolder"])
+		if v, ok := m["seasonfolder"]; ok && v != nil {
+			t.Extra["season_folder"] = boolean(v)
+		}
 		if v := str(m["monitornewitems"]); v != "" {
 			t.Extra["new_seasons"] = v
 		}
@@ -419,7 +439,7 @@ func backupSpec(kind string, body map[string]any) map[string]any {
 		switch lk := strings.ToLower(k); lk {
 		case "name", "negate", "required":
 			m[lk] = v
-		case "order", "implementationname", "infolink":
+		case "", "order", "implementationname", "infolink":
 		default:
 			fields[strings.ToLower(k[:1])+k[1:]] = v
 		}

@@ -36,8 +36,9 @@ type MovePlan struct {
 	FromDir   string     `json:"from_folder"`
 	ToDir     string     `json:"to_folder"`
 	Steps     []MoveStep `json:"steps"`
-	// Blocked says why the move cannot be applied: HolyArrs moves only Files
-	// it imported or adopted, never ones it merely found.
+	// Blocked says why the move cannot be applied. Files found by a rescan
+	// move with the rest: they sit inside the Version folder and pass the
+	// same checks.
 	Blocked string `json:"blocked,omitempty"`
 	// ToFolderName is the Version's folder in the new Library folder: ""
 	// when that folder is flat, a movie folder when a flat movie moves
@@ -124,10 +125,6 @@ func PlanMove(ctx context.Context, db database.Querier, lister database.Lister, 
 				p.Blocked = "a File path leaves its Version folder: " + f.RelativePath
 				continue
 			}
-			if f.Origin != "imported" && f.Origin != "adopted" {
-				found++
-				continue
-			}
 			if folder == "" && v.FolderName != "" && strings.ContainsAny(filepath.ToSlash(rel), "/") {
 				// Into a flat folder only the files at the top of the movie
 				// folder go; one in a subfolder would lose its place.
@@ -193,7 +190,7 @@ func (s *Service) handleMove(ctx context.Context, r *jobs.Run) error {
 	if h := CheckFolder(lf.Path, nil); !h.Usable() {
 		return jobError{code: "folder_unusable", msg: (&FolderError{Health: h}).Error()}
 	}
-	moved := 0
+	moved, others, left := 0, 0, []string{}
 	for _, p := range plans {
 		for _, st := range p.Steps {
 			if !importer.InsideReal(p.fromRoot, st.From) || !importer.InsideReal(p.toRoot, st.To) {
@@ -228,12 +225,20 @@ func (s *Service) handleMove(ctx context.Context, r *jobs.Run) error {
 			return err
 		}
 		if p.FromDir != p.fromRoot {
+			if p.ToFolderName != "" {
+				// The rest of the folder (artwork, notes, files no rescan
+				// knows) follows, so nothing is left behind.
+				o, l := moveRest(p)
+				others += o
+				left = append(left, l...)
+			}
 			// A show's season folders and an artist's album folders are
 			// left empty too; the old folder goes only when nothing is in it.
+			removeIDFiles(p.FromDir) // written again in the new folder
 			removeEmptyTree(p.FromDir)
 		}
 	}
-	r.SetResult(map[string]any{"dry_run": false, "plans": plans, "files": moved})
+	r.SetResult(map[string]any{"dry_run": false, "plans": plans, "files": moved, "other_files": others, "left": left})
 	s.Emit(ctx, &domain.Event{Actor: JobActor(r), Kind: domain.EventTitleMoved, TitleID: &titleID, JobID: &r.Job.ID,
 		Summary: fmt.Sprintf("Moved %d files to Library folder %s", moved, lf.Label), Data: map[string]any{"plans": plans},
 		GroupKey: GroupKey(titleID)})
@@ -243,13 +248,53 @@ func (s *Service) handleMove(ctx context.Context, r *jobs.Run) error {
 // Move queues a move of a Title to another Library folder: a dry run, or
 // the real move when apply is true.
 func (s *Service) Move(ctx context.Context, titleID, folderID int64, apply bool, by domain.Actor) (int64, error) {
-	if _, err := PlanMove(ctx, s.Store.Read(), s.Store.Read(), titleID, folderID); err != nil {
+	plans, err := PlanMove(ctx, s.Store.Read(), s.Store.Read(), titleID, folderID)
+	if err != nil {
 		return 0, err
+	}
+	if apply {
+		// Say it now, in the answer, instead of failing a job nobody watches.
+		for _, p := range plans {
+			if p.Blocked != "" {
+				return 0, fmt.Errorf("%w: %s", ErrMoveBlocked, p.Blocked)
+			}
+		}
 	}
 	id, _, err := s.Queue.Enqueue(ctx, KindMoveTitle, &domain.Subject{Type: "title", ID: titleID},
 		map[string]any{"library_folder_id": folderID, "apply": apply}, moveKey(titleID, apply), by)
 	return id, err
 }
+
+// moveRest moves what is still in a Version folder after its Files moved,
+// as a whole-folder move would. It never replaces a file; one it cannot
+// move stays where it is and is listed.
+func moveRest(p MovePlan) (int, []string) {
+	n, left := 0, []string{}
+	_ = filepath.WalkDir(p.FromDir, func(from string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(p.FromDir, from)
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil
+		}
+		to := filepath.Join(p.ToDir, rel)
+		if !importer.InsideReal(p.fromRoot, from) || !importer.InsideReal(p.toRoot, to) {
+			left = append(left, from)
+			return nil
+		}
+		if err := moveFile(from, to); err != nil {
+			left = append(left, from)
+			return nil
+		}
+		n++
+		return nil
+	})
+	return n, left
+}
+
+// ErrMoveBlocked starts the answer when a move cannot be done.
+var ErrMoveBlocked = errors.New("can't move the files")
 
 // jobError is a Job failure with a code.
 // A final one is never tried again.
@@ -262,10 +307,11 @@ func (e jobError) Error() string { return e.msg }
 func (e jobError) Code() string  { return e.code }
 func (e jobError) Final() bool   { return e.final }
 
-// Hooks tests replace: the same-disk link, the cross-disk copy and the
-// free-space check.
+// Hooks tests replace: the same-disk link, the no-replace rename, the
+// cross-disk copy and the free-space check.
 var (
 	linkFile   = os.Link
+	renameFile = importer.RenameNoReplace
 	copyFile   = importer.CopyNoReplace
 	checkSpace = importer.CheckSpace
 	// caseCrash lets tests stop a case-only rename between its two steps.
@@ -382,11 +428,11 @@ func proofSourceUnchanged(name string, p preparedFileProof) bool {
 	return err == nil && os.SameFile(p.info, st) && p.info.Size() == st.Size() && p.info.ModTime().Equal(st.ModTime())
 }
 
-// moveFile hardlinks from to to and removes from, or on another disk copies
-// it through a temp file and then removes from. Neither ever replaces a file
-// at to. A move cut off after the copy finishes cleanly on the next try: a
-// target that is the same file, or has the same bytes in full, counts as
-// ours.
+// moveFile hardlinks from to to and removes from, renames without replacing
+// when hardlinking is unavailable, or on another disk copies it through a
+// temp file and then removes from. None ever replaces a file at to. A move cut
+// off after the copy finishes cleanly on the next try: a target that is the
+// same file, or has the same bytes in full, counts as ours.
 func moveFile(from, to string) error {
 	return moveFileWithProof(from, to, "")
 }
@@ -455,16 +501,22 @@ func moveFileDistinctWithProof(from, to, proof string) error {
 	if errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("%s appeared while moving; HolyArrs never replaces it", to)
 	}
-	if err != nil {
-		if err := checkSpace(filepath.Dir(to), src.Size()); err != nil {
-			return err
-		}
-		if err := copyFile(from, to); err != nil {
-			return err
-		}
-		// The copy keeps the old time, as a rename does; the proof needs it.
-		_ = os.Chtimes(to, src.ModTime(), src.ModTime())
+	if err == nil {
+		return os.Remove(from)
 	}
+	if rerr := renameFile(from, to); rerr == nil {
+		return nil
+	} else if errors.Is(rerr, fs.ErrExist) {
+		return fmt.Errorf("%s appeared while moving; HolyArrs never replaces it", to)
+	}
+	if err := checkSpace(filepath.Dir(to), src.Size()); err != nil {
+		return err
+	}
+	if err := copyFile(from, to); err != nil {
+		return err
+	}
+	// The copy keeps the old time, as a rename does; the proof needs it.
+	_ = os.Chtimes(to, src.ModTime(), src.ModTime())
 	return os.Remove(from)
 }
 

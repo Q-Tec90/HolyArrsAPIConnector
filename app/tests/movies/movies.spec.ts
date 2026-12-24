@@ -1,6 +1,6 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { owner, signIn, libraryStatus, libraryView, addFromSearch, openFromSearch, openLibraryTab, ensureInLibrary } from '../helpers/helpers.ts';
+import { owner, signIn, libraryStatus, libraryView, addFromSearch, openFromSearch, openLibraryTab, ensureInLibrary, openOwnTab } from '../helpers/helpers.ts';
 
 // Add-movie screen, Library screen and Movie page against the fake TMDB in
 // fakes/. Runs after the other projects, so the owner and the Movies
@@ -40,6 +40,7 @@ test('add a movie by name with folder, Pick rules and Release gate in under a mi
 	// The movie page shows the choices and why it waits (its Library tab).
 	await expect(page.getByRole('heading', { level: 1 })).toContainText('The Lantern Keepers');
 	await openLibraryTab(page);
+	await openOwnTab(page, 'Settings');
 	await expect(page.getByTestId('gate-reason')).toContainText('closed until 2031-02-01');
 	await expect(page.getByText('Not out yet').first()).toBeVisible();
 });
@@ -96,7 +97,8 @@ test('Movie page: dates, why, file, refresh and edit', async () => {
 	await page.goto('/library');
 	await page.locator('[data-testid="library-card"], [data-testid="library-row"]', { hasText: 'Paper Harbour' }).click();
 	await expect(page.getByRole('heading', { level: 1 })).toContainText('Paper Harbour');
-	await expect(page.getByRole('heading', { name: 'About' })).toBeVisible();
+	// From the Library a title opens on its Library tab (#1737).
+	await expect(page.getByRole('tab', { name: 'Library', exact: true })).toHaveAttribute('aria-selected', 'true');
 	// The Library tab holds the file; a movie's Versions are its File cards (84547ff28).
 	const lib = await openLibraryTab(page);
 	// Out and kept up to date: HolyArrs is looking, so no gate line (it shows only while HolyArrs waits).
@@ -118,7 +120,7 @@ test('Movie page: dates, why, file, refresh and edit', async () => {
 	const put = await page.request.put(`/api/v1/titles/${id}`, { headers: { 'X-CSRF-Token': me.csrf }, data: { release_gate: 'announced' } });
 	expect(put.ok()).toBe(true);
 	await page.reload();
-	await openLibraryTab(page);
+	await openOwnTab(page, 'Settings');
 	await expect(page.getByTestId('gate-reason')).toContainText('Keep up to date is off');
 	await expect(page.getByTestId('gate-reason')).toContainText('announced');
 });
@@ -179,10 +181,17 @@ test('add a movie with a second 4K Version; the Movie page shows both and can ad
 	await expect(versions).toHaveCount(3);
 	await page.getByRole('button', { name: 'Version actions for Small' }).click();
 	await page.getByRole('menuitem', { name: 'Remove Small' }).click();
+	// #1630: the question uses the menu's word and says the files stay.
+	await expect(page.getByText('Remove the Small Version of this movie? Files on disk are not touched.')).toBeVisible();
+	await expect(page.getByTestId('ask-yes')).toHaveText('Remove');
 	await page.getByTestId('ask-yes').click();
 	await expect(versions).toHaveCount(2);
 	await expect(page.getByRole('button', { name: 'Remove Main' })).toHaveCount(0);
-	await expect(page.getByRole('button', { name: /^Version actions for Main/ })).toHaveCount(0);
+	// The main copy has its download settings, never Remove.
+	await page.getByRole('button', { name: /^Version actions for Main/ }).click();
+	await expect(page.getByRole('menuitem', { name: 'Download settings' })).toBeVisible();
+	await expect(page.getByRole('menuitem', { name: /^Remove/ })).toHaveCount(0);
+	await page.keyboard.press('Escape');
 });
 
 test('Back restores the query and results after opening a movie from Search', async () => {
@@ -359,4 +368,146 @@ test('the top-bar search opens Search with Library results; a movie not in the L
 	await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
 	const r = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze();
 	expect(r.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => v.id), 'title details').toEqual([]);
+});
+
+const tinyPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+
+function discoverItems(kind: 'movie' | 'show' = 'movie') {
+	return [
+		{ tmdb_id: '900011', kind, name: 'Iron Lullaby', year: 2024, poster: 'https://image.tmdb.org/t/p/w500/il.jpg', backdrop: 'https://image.tmdb.org/t/p/original/ilb.jpg' },
+		...Array.from({ length: 8 }, (_, i) => ({
+			tmdb_id: String(901000 + i),
+			kind,
+			name: `Filler ${i}`,
+			year: 2024,
+			poster: `https://image.tmdb.org/t/p/w500/f${i}.jpg`,
+			backdrop: `https://image.tmdb.org/t/p/original/fb${i}.jpg`
+		}))
+	];
+}
+
+test('New & Popular keeps the selected tab across Back and Forward from a movie', async ({ browser }) => {
+	const ctx = await browser.newContext();
+	const p = await ctx.newPage();
+	await p.route('https://image.tmdb.org/**', (r) => r.fulfill({ body: tinyPng, contentType: 'image/png' }));
+	await p.route('**/api/v1/artwork/tmdb/**', (r) => r.fulfill({ body: tinyPng, contentType: 'image/png' }));
+	await p.route('**/api/v1/explore/new?**', (r) => {
+		const tab = new URL(r.request().url()).searchParams.get('type') ?? 'all';
+		return r.fulfill({ json: { type: tab, page: 0, more: false, building: false, hero: [], rail: [], rows: [{ id: `np_${tab}`, type: 'np_movies', title: `New ${tab}`, items: discoverItems() }] } });
+	});
+	await signIn(p, owner());
+
+	const tabRadio = (name: string) => p.getByTestId('new-type').getByRole('radio', { name });
+	const iron = () => p.getByRole('main').getByRole('link', { name: /Iron Lullaby/ }).first();
+	const onIron = () => expect(p.getByRole('heading', { level: 1, name: 'Iron Lullaby' })).toBeVisible();
+
+	await p.goto('/popular');
+	await tabRadio('Movies').click();
+	await expect(p).toHaveURL(/\/popular\?.*type=movies/);
+	await expect(iron()).toBeVisible();
+	await iron().click();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).toHaveURL(/\/popular\?.*type=movies/);
+	await expect(tabRadio('Movies')).toBeChecked();
+	await expect(iron()).toBeVisible();
+	await p.goForward();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).toHaveURL(/\/popular\?.*type=movies/);
+	await expect(tabRadio('Movies')).toBeChecked();
+	await expect(iron()).toBeVisible();
+
+	await p.goto('/popular?type=movies');
+	await expect(tabRadio('Movies')).toBeChecked();
+	await tabRadio('All').click();
+	await expect(p).not.toHaveURL(/type=/);
+	await expect(iron()).toBeVisible();
+	await iron().click();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).not.toHaveURL(/type=/);
+	await expect(tabRadio('All')).toBeChecked();
+	await p.goForward();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).not.toHaveURL(/type=/);
+	await expect(tabRadio('All')).toBeChecked();
+
+	await ctx.close();
+});
+
+test('Explore keeps the selected tab and genre across Back and Forward from a movie', async ({ browser }) => {
+	const ctx = await browser.newContext();
+	const p = await ctx.newPage();
+	await p.route('https://image.tmdb.org/**', (r) => r.fulfill({ body: tinyPng, contentType: 'image/png' }));
+	await p.route('**/api/v1/artwork/tmdb/**', (r) => r.fulfill({ body: tinyPng, contentType: 'image/png' }));
+	await p.route('**/api/v1/explore/head?**', (r) => {
+		const tab = new URL(r.request().url()).searchParams.get('type') ?? 'all';
+		const hero = [{ tmdb_id: '900099', kind: 'movie', name: 'Hero Movie', year: 2024, poster: 'https://image.tmdb.org/t/p/w500/h.jpg', backdrop: 'https://image.tmdb.org/t/p/original/hb.jpg' }];
+		return r.fulfill({ json: { type: tab, building: false, seeds: 0, tail_cap: 0, tail_rows: 0, hero, head: [{ id: `row_${tab}`, type: 'genre', title: `Featured ${tab}`, items: discoverItems() }] } });
+	});
+	await p.route('**/api/v1/explore/genre?**', (r) => {
+		const u = new URL(r.request().url());
+		const tab = u.searchParams.get('type') ?? 'movies';
+		const hero = [{ tmdb_id: '900098', kind: 'movie', name: 'Action Hero', year: 2024, poster: 'https://image.tmdb.org/t/p/w500/ah.jpg', backdrop: 'https://image.tmdb.org/t/p/original/ahb.jpg' }];
+		return r.fulfill({ json: { type: tab, genre: { id: 28, name: 'Action', kind: 'movie' }, hero, rows: [{ id: 'action_picks', type: 'genre', title: 'Action picks', items: discoverItems() }] } });
+	});
+	await signIn(p, owner());
+	await p.evaluate(() => localStorage.removeItem('holyarrs.explore.type'));
+
+	const tabRadio = (name: string) => p.getByTestId('explore-type').getByRole('radio', { name });
+	const genreBtn = () => p.getByTestId('genre-picker').getByRole('button').first();
+	const iron = () => p.getByRole('main').getByRole('link', { name: /Iron Lullaby/ }).first();
+	const onIron = () => expect(p.getByRole('heading', { level: 1, name: 'Iron Lullaby' })).toBeVisible();
+
+	await p.goto('/explore');
+	await tabRadio('Movies').click();
+	await expect(p).toHaveURL(/\/explore\?.*type=movies/);
+	await expect(genreBtn()).toBeVisible();
+	await genreBtn().click();
+	await p.getByTestId('music-genre-tiles').getByRole('link', { name: 'Action', exact: true }).click();
+	await expect(p).toHaveURL(/\/explore\?.*type=movies.*genre=28/);
+	await expect(genreBtn()).toHaveText('Action');
+	await expect(iron()).toBeVisible();
+	await iron().click();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).toHaveURL(/\/explore\?.*type=movies.*genre=28/);
+	await expect(tabRadio('Movies')).toBeChecked();
+	await expect(genreBtn()).toHaveText('Action');
+	await expect(iron()).toBeVisible();
+	await p.goForward();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).toHaveURL(/\/explore\?.*type=movies.*genre=28/);
+	await expect(tabRadio('Movies')).toBeChecked();
+	await expect(genreBtn()).toHaveText('Action');
+	await expect(iron()).toBeVisible();
+
+	await p.goto('/explore?type=movies');
+	await expect(tabRadio('Movies')).toBeChecked();
+	await tabRadio('All').click();
+	await expect(p).not.toHaveURL(/type=/);
+	await expect(iron()).toBeVisible();
+	await iron().click();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).not.toHaveURL(/type=/);
+	await expect(tabRadio('All')).toBeChecked();
+	await p.goForward();
+	await expect(p).toHaveURL(/\/title\/movie\/900011/);
+	await onIron();
+	await p.goBack();
+	await expect(p).not.toHaveURL(/type=/);
+	await expect(tabRadio('All')).toBeChecked();
+
+	await ctx.close();
 });

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
@@ -65,15 +66,26 @@ func (s *Service) refreshShow(ctx context.Context, titleID int64, switchTo strin
 	}
 	now := s.Clock()
 	sh, err := s.lookupKnown(metadata.NoCache(ctx), p, source, t.Name, t.SourceIDs)
+	if err == nil && source == "tvdb" && sh.Source != "" && sh.Source != "tvdb" {
+		// TVDB has no working key and TMDB answered for it (TVDBOrTMDB):
+		// a show kept on TVDB stays as it was instead of taking TMDB's
+		// seasons.
+		return out, metadata.ErrNoTVDBKey
+	}
 	if errors.Is(err, metadata.ErrShowNotFound) {
 		if switchTo != "" && switchTo != t.MetadataSource {
 			return out, fmt.Errorf("%s does not know this show: %w", sourceName(switchTo), err)
 		}
 		out.Dropped = true
 		first := t.DroppedAt == nil
+		// "Not found" fetched nothing, so the fetch time stays as it was,
+		// as for movies and music: a never-fetched show is asked again.
 		err := s.Store.Write(ctx, func(tx *sql.Tx) error {
-			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), refreshed_at = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-				database.FormatTime(now), database.FormatTime(now), database.FormatTime(now), library.ActorText(by), titleID)
+			if err := library.StillMatchedTx(ctx, tx, &t); err != nil {
+				return err
+			}
+			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), updated_at = ?, updated_by = ? WHERE id = ?",
+				database.FormatTime(now), database.FormatTime(now), library.ActorText(by), titleID)
 			return err
 		})
 		if err == nil && first {
@@ -91,20 +103,36 @@ func (s *Service) refreshShow(ctx context.Context, titleID int64, switchTo strin
 		}
 	}
 	s.addAirTimes(metadata.NoCache(ctx), &sh)
+	refused := copiedTMDB(sh.IDs)
 	s.fixCopiedTMDB(ctx, &sh)
+	// The wide picture got from TMDB before is kept for the same show, so a
+	// refresh does not ask TMDB again.
+	if sh.Source != "tmdb" && sh.Backdrop == "" && sh.IDs["tmdb"] != "" && sh.IDs["tmdb"] == t.SourceIDs["tmdb"] {
+		sh.Backdrop = t.Backdrop
+	}
+	s.fillFromTMDB(ctx, &sh, refused)
 	s.applyEpisodeGroup(metadata.NoCache(ctx), t, &sh)
 	out.AltStale = sh.AltStale
 	was := t.MetadataSource
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
-		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
+		if err := library.StillMatchedTx(ctx, tx, &t); err != nil {
 			return err
 		}
+		original := t.Original()
 		applyShow(&t, sh)
 		t.MetadataSource = source
+		if was != source && source != "tmdb" {
+			t.EpisodeGroupID = nil // a chosen episode order is TMDB's own
+		}
 		t.DroppedAt = nil
 		t.RefreshedAt = &now
 		if err := database.Update(tx, "titles", &t, by); err != nil {
 			return err
+		}
+		if t.Original() != original {
+			if err := mediafiles.RepickMainAudioTx(ctx, tx, t, now, by); err != nil {
+				return err
+			}
 		}
 		var err error
 		out.ShowSync, err = syncShowTx(ctx, tx, t, sh, defs, "", now, by)
@@ -191,10 +219,29 @@ func (s *Service) Regroup(ctx context.Context, titleID int64, prev *string, by d
 	if err == nil && out.AltStale {
 		err = library.ErrEpisodeGroupUnread
 	}
+	if errors.Is(err, library.ErrMatchChanged) {
+		return out, err // it is another show now: the old order is not its own
+	}
 	if err != nil {
 		if rerr := library.SetEpisodeGroup(ctx, s.Store, titleID, prev, by); rerr != nil {
 			return out, errors.Join(err, rerr)
 		}
+		return out, err
 	}
-	return out, err
+	// Files that matched no episode by the old numbers may match by the
+	// new ones: the show's folder is rescanned as a Job, which waits while
+	// hands-off mode is on. A failed queue only leaves them for the next
+	// rescan.
+	// A rescan already running may have read the old numbers, so it does
+	// not stand in for this one: a second one is queued behind it.
+	if s.Queue != nil {
+		key := library.KindRescanTitle + ":" + strconv.FormatInt(titleID, 10)
+		var running int
+		_ = s.Store.Read().QueryRowContext(ctx, "SELECT count(*) FROM jobs WHERE dedupe_key = ? AND state = 'running'", key).Scan(&running)
+		if running > 0 {
+			key += ":again"
+		}
+		_, _, _ = s.Queue.Enqueue(ctx, library.KindRescanTitle, &domain.Subject{Type: "title", ID: titleID}, nil, key, by)
+	}
+	return out, nil
 }

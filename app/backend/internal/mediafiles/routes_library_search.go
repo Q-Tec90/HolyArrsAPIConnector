@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -73,11 +74,9 @@ func (h *Handlers) librarySearch(w http.ResponseWriter, r *http.Request) {
 		return t.State != "removed" && h.TitleAllowed(r, t)
 	}
 	ctx := r.Context()
-	if h.TitleBatch != nil {
-		ctx = h.TitleBatch(ctx)
-	}
 	if kind != "people" {
-		ts, err := SearchTitles(ctx, h.Store, term)
+		want := map[string]string{"movie": "movie", "show": "show", "music": "artist"}[kind]
+		ts, err := SearchTitlesOfKind(ctx, h.Store, term, want)
 		if errors.Is(err, ErrTitleSearchQuery) {
 			webserver.Fail(w, http.StatusBadRequest, err.Error())
 			return
@@ -86,15 +85,24 @@ func (h *Handlers) librarySearch(w http.ResponseWriter, r *http.Request) {
 			webserver.Internal(w, "api", err)
 			return
 		}
-		want := map[string]string{"movie": "movie", "show": "show", "music": "artist"}[kind]
-		views := []any{}
+		picked := make([]Title, 0, min(len(ts), librarySearchMax))
 		for _, t := range ts {
-			if len(views) == librarySearchMax {
+			if len(picked) == librarySearchMax {
 				break
 			}
-			if (want != "" && t.Kind != want) || !visible(t) {
+			if !visible(t) {
 				continue
 			}
+			picked = append(picked, t)
+		}
+		if len(picked) > 0 && h.TitleBatch != nil {
+			if ctx, err = h.TitleBatch(ctx, picked); err != nil {
+				webserver.Internal(w, "api", err)
+				return
+			}
+		}
+		views := make([]any, 0, len(picked))
+		for _, t := range picked {
 			v, err := h.TitleView(ctx, t)
 			if err != nil {
 				webserver.Internal(w, "api", err)
@@ -137,33 +145,71 @@ func (h *Handlers) libraryAlbums(r *http.Request, words []string, visible func(T
 	artists := map[int64]*Title{}
 	out := []LibraryAlbum{}
 	var names []AlbumName
-	for _, p := range ps {
-		if len(out) == librarySearchMax {
-			break
+	var pending []Part
+	var needIDs []int64
+	queued := map[int64]bool{}
+
+	flush := func() error {
+		if len(needIDs) > 0 {
+			ts, err := titlesByID(r.Context(), h.Store.Read(), needIDs)
+			if err != nil {
+				return err
+			}
+			for _, id := range needIDs {
+				artists[id] = nil
+			}
+			for i := range ts {
+				if visible(ts[i]) {
+					t := ts[i]
+					artists[t.ID] = &t
+				}
+			}
+			needIDs = needIDs[:0]
 		}
+		for _, p := range pending {
+			if len(out) == librarySearchMax {
+				break
+			}
+			t := artists[p.TitleID]
+			if t == nil {
+				continue
+			}
+			al := LibraryAlbum{ID: p.ID, TitleID: p.TitleID, Name: p.Name, Artist: t.Name}
+			if p.ReleaseDate != nil {
+				al.Year = p.ReleaseDate.Year()
+			}
+			if rg := strings.ToLower(p.SourceIDs["musicbrainz"]); rg != "" {
+				al.Image = musicArtPrefix + "album/" + rg
+				names = append(names, AlbumName{MBID: rg, Name: p.Name, Artist: t.Name})
+			}
+			out = append(out, al)
+		}
+		pending = pending[:0]
+		return nil
+	}
+
+	for _, p := range ps {
 		if !FoldMatch(p.Name, words) {
 			continue
 		}
-		t, seen := artists[p.TitleID]
-		if !seen {
-			var x Title
-			if err := database.Get(r.Context(), h.Store.Read(), "titles", p.TitleID, &x); err == nil && visible(x) {
-				t = &x
+		pending = append(pending, p)
+		if _, seen := artists[p.TitleID]; !seen && !queued[p.TitleID] {
+			queued[p.TitleID] = true
+			needIDs = append(needIDs, p.TitleID)
+		}
+		if len(needIDs) >= librarySearchMax || len(pending) >= librarySearchMax {
+			if err := flush(); err != nil {
+				return nil, err
 			}
-			artists[p.TitleID] = t
+			if len(out) == librarySearchMax {
+				break
+			}
 		}
-		if t == nil {
-			continue
+	}
+	if len(out) < librarySearchMax && len(pending) > 0 {
+		if err := flush(); err != nil {
+			return nil, err
 		}
-		al := LibraryAlbum{ID: p.ID, TitleID: p.TitleID, Name: p.Name, Artist: t.Name}
-		if p.ReleaseDate != nil {
-			al.Year = p.ReleaseDate.Year()
-		}
-		if rg := strings.ToLower(p.SourceIDs["musicbrainz"]); rg != "" {
-			al.Image = musicArtPrefix + "album/" + rg
-			names = append(names, AlbumName{MBID: rg, Name: p.Name, Artist: t.Name})
-		}
-		out = append(out, al)
 	}
 	// The covers come from the same chain and prefetch as Explore's rows.
 	if h.AlbumNames != nil {
@@ -220,6 +266,77 @@ func Fold(s string) string {
 func FoldWords(s string) []string {
 	return strings.FieldsFunc(Fold(s), func(c rune) bool { return !unicode.IsLetter(c) && !unicode.IsNumber(c) })
 }
+
+// SplitYear takes a year off the end of search words: "Strike 2017" asks
+// for Strike made in 2017. ok is false when the words end in no year, or
+// hold nothing else ("2012" is a name, not a year to filter by).
+func SplitYear(term string) (name string, year int, ok bool) {
+	words := strings.Fields(term)
+	if len(words) < 2 {
+		return term, 0, false
+	}
+	last := words[len(words)-1]
+	n, err := strconv.Atoi(strings.Trim(last, "()[]"))
+	if err != nil || n < minSearchYear || n > maxSearchYear {
+		return term, 0, false
+	}
+	name = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(term), last))
+	name = strings.TrimSpace(strings.TrimRight(name, "([-"))
+	if name == "" {
+		return term, 0, false
+	}
+	return name, n, true
+}
+
+// IDTerm reads search words that are one id: "tmdb:1399", "tvdb:121361",
+// "tvmaze:82" or "imdb:tt0944947", and the "tmdbid:", "tvdbid:" and
+// "imdbid:" spellings the older apps also take. kind comes back without
+// "id" and lowercased; ok is false for anything else.
+func IDTerm(term string) (kind, id string, ok bool) {
+	k, v, found := strings.Cut(strings.TrimSpace(term), ":")
+	k, v = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(k)), "id"), strings.TrimSpace(v)
+	if !found || v == "" || strings.ContainsAny(v, " /?#") {
+		return "", "", false
+	}
+	switch k {
+	case "tmdb", "tvdb", "tvmaze":
+		if _, err := strconv.ParseUint(v, 10, 64); err != nil {
+			return "", "", false
+		}
+	case "imdb":
+		v = strings.ToLower(v)
+		if !strings.HasPrefix(v, "tt") {
+			return "", "", false
+		}
+	default:
+		return "", "", false
+	}
+	return k, v, true
+}
+
+// YearFirst moves the rows of year to the front, keeping each group's
+// order: "Strike 2017" lists Strike of 2017 before every other row.
+func YearFirst[T any](rows []T, year int, of func(T) int) []T {
+	out := make([]T, 0, len(rows))
+	for _, r := range rows {
+		if of(r) == year {
+			out = append(out, r)
+		}
+	}
+	for _, r := range rows {
+		if of(r) != year {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// The years a search treats as a year: earlier and later figures ("2001" in
+// a title, "10" in another) stay words.
+const (
+	minSearchYear = 1870
+	maxSearchYear = 2099
+)
 
 // FoldPrefilter narrows a scan in SQL without changing what foldMatch
 // keeps: a row whose column is plain ASCII must hold every ASCII query word

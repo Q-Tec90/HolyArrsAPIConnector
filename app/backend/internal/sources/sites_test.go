@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/sources/cards"
 )
 
 // siteServer serves one saved fixture and records each request.
@@ -127,7 +129,7 @@ func TestSubsPleaseSearch(t *testing.T) {
 	if len(seen) != 2 || !strings.Contains(seen[0], "f=search") || !strings.Contains(seen[0], "s=Sousou+no+Frieren") || !strings.Contains(seen[1], "f=latest") {
 		t.Fatalf("calls %v", seen)
 	}
-	if got, _ := parseSubsPlease([]byte("[]")); len(got) != 0 {
+	if got, _ := parseCard(cards.Builtin()["subsplease"], "https://example.org", []byte("[]")); len(got) != 0 {
 		t.Fatal("empty answer")
 	}
 }
@@ -304,7 +306,7 @@ func TestSiteSourceAdd(t *testing.T) {
 		Sites []Site `json:"sites"`
 	}
 	_ = json.Unmarshal(do(t, "GET", srv.URL+"/api/v1/sources/sites", "", 200), &sites)
-	if len(sites.Sites) != 4 {
+	if len(sites.Sites) != 21 {
 		t.Fatalf("sites %+v", sites)
 	}
 	var x SourceView
@@ -320,6 +322,10 @@ func TestSiteSourceAdd(t *testing.T) {
 	_ = json.Unmarshal(do(t, "POST", srv.URL+"/api/v1/sources", `{"name":"TCSV","format":"site","site":"torrentscsv"}`, 201), &x)
 	if x.UseFor.Feed || !x.UseFor.AutoSearch || !x.UseFor.HandSearch {
 		t.Fatalf("torrentscsv use_for %+v", x.UseFor)
+	}
+	_ = json.Unmarshal(do(t, "POST", srv.URL+"/api/v1/sources", `{"name":"YTS","format":"site","site":"yts"}`, 201), &x)
+	if x.Site != "yts" || x.URL != "https://movies-api.accel.li" || len(x.Kinds) != 1 || x.Kinds[0] != "movie" || x.Limits.GapMS != 2500 || !x.UseFor.Feed || !x.UseFor.AutoSearch || !x.UseFor.HandSearch {
+		t.Fatalf("yts defaults %+v", x)
 	}
 	do(t, "POST", srv.URL+"/api/v1/sources", `{"name":"Nope","format":"site","site":"other"}`, 400)
 	do(t, "POST", srv.URL+"/api/v1/sources", `{"name":"Nope","format":"site","site":"knaben","protocol":"usenet"}`, 400)
@@ -370,5 +376,40 @@ func TestFileHeaderIPTorrentsCookie(t *testing.T) {
 	knaben := domain.Source{URL: "https://knaben.org", Format: "site", Extra: map[string]string{"site": "knaben"}, SecretRef: &ref}
 	if h, _ := FileHeader(context.Background(), knaben, oneSecret("uid=1; pass=x")); h != nil {
 		t.Fatalf("knaben: %v", h)
+	}
+}
+
+// A feed read asks Knaben only for the kinds the feed wants, so its
+// 100 newest items are not mostly games and music.
+func TestKnabenFeedCategories(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		q    Query
+		want []int
+	}{
+		{Query{feed: true, Categories: []int{2000}}, []int{3000000}},
+		{Query{feed: true, Categories: []int{2000, 2040, 5000, 5040}}, []int{3000000, 2000000}},
+		{Query{feed: true, Categories: []int{2000, 5000, 3000, 3040}}, []int{3000000, 2000000, 1000000}},
+		{Query{feed: true, Categories: []int{3000}}, []int{1000000}},
+		{Query{feed: true}, []int{3000000, 2000000, 1000000}},
+		{Query{feed: true, Categories: []int{7000}}, []int{3000000, 2000000, 1000000}},
+		{Query{TV: true, Title: "x"}, []int{2000000}},
+		{Query{Music: true, Artist: "x"}, []int{1000000}},
+		{Query{Title: "x"}, []int{3000000}},
+	}
+	knaben := cards.Builtin()["knaben"]
+	for _, c := range cases {
+		b, _, err := cardRequest(knaben, "https://api.knaben.org", c.q, "")
+		var body struct {
+			Categories []int `json:"categories"`
+		}
+		if err == nil {
+			err = json.Unmarshal(b.Body, &body)
+		}
+		slices.Sort(body.Categories)
+		slices.Sort(c.want)
+		if err != nil || !slices.Equal(body.Categories, c.want) {
+			t.Errorf("%+v: got %v want %v (%v)", c.q, body.Categories, c.want, err)
+		}
 	}
 }

@@ -1,4 +1,5 @@
 import { t } from '#lib/core/i18n/i18n.svelte.ts';
+import type { IconName } from '#lib/ui/Icon.svelte';
 export type SearchScope = 'all' | 'show' | 'movie' | 'music' | 'people';
 
 /** The slice of a Library title the "In your Library" row reads. */
@@ -27,7 +28,7 @@ export function scopeAddress(current: Pick<URL, 'href'>, scope: SearchScope, ter
 	return url;
 }
 
-/** The address Search reads its words and scope from: the shallow one the kit keeps, else the browser's own while it is on the same page (after Back the kit can mount on bare /search while the address bar still has ?q=). */
+/** The address a discover page reads its query parameters from: the shallow one the kit keeps, else the browser's own while it is on the same page (after Back the kit can mount on the bare path while the address bar still has shallow parameters). */
 export function searchAddress<U extends { pathname: string }>(url: U, shallow: U | null | undefined, browser: string | undefined): U | URL {
 	if (shallow) return shallow;
 	if (!browser) return url;
@@ -68,10 +69,26 @@ export function topMatches<T>(groups: T[][], max = 6): T[] {
 	return out;
 }
 
-/** Puts hits whose name is exactly the typed words first ("drake" gives Drake before Vera Drake), keeping the interleaved order otherwise. Exact hits deeper in a group are pulled up, one per group. */
-export function rankTop<T extends { name: string }>(groups: T[][], term: string, max = 6): T[] {
+/** Search words that are one title id ("tmdb:1399", "tvdb:121361", "tvmaze:82", "imdb:tt0944947", also "tmdbid:" and the like), as the server reads them. */
+export function isIDTerm(term: string): boolean {
+	return /^\s*(tmdb|tvdb|tvmaze)(id)?\s*:\s*\d+\s*$|^\s*imdb(id)?\s*:\s*tt\d+\s*$/i.test(term);
+}
+
+/** Splits a trailing year off search words, as the server does: "Strike 2017" and "Strike (2017)" are Strike of 2017. A year alone stays words. */
+export function splitYear(term: string): { name: string; year: number } | null {
+	const m = /^(.*\S)[\s([-]+\(?(\d{4})\)?\]?$/.exec(term.trim());
+	const year = m ? Number(m[2]) : 0;
+	return m && year >= 1870 && year <= 2099 ? { name: m[1].replace(/[\s([-]+$/, ''), year } : null;
+}
+
+/** Puts hits whose name is exactly the typed words first ("drake" gives Drake before Vera Drake), keeping the interleaved order otherwise. Words that end in a year also count a hit of that name and year ("Strike 2017" gives Strike of 2017). Exact hits deeper in a group are pulled up, one per group. */
+export function rankTop<T extends { name: string; year?: number }>(groups: T[][], term: string, max = 6): T[] {
 	const want = term.trim().toLocaleLowerCase();
-	const exact = (c: T) => !!want && c.name.trim().toLocaleLowerCase() === want;
+	const split = splitYear(want);
+	const exact = (c: T) => {
+		const n = c.name.trim().toLocaleLowerCase();
+		return !!want && (n === want || (!!split && n === split.name && c.year === split.year));
+	};
 	// One exact hit per group, so a dozen same-named bands cannot crowd out the rest.
 	const first = groups.map((g) => g.find(exact)).filter((c): c is T => !!c);
 	const rest = topMatches(groups.map((g) => g.filter((c) => !first.includes(c))), max);
@@ -92,3 +109,18 @@ export function libraryNote(hit: LibraryHit, fallback = ''): string {
 	}
 	return fallback;
 }
+
+/** The Search tabs with their words and icons; the page leaves out the parts that are off. */
+export function scopeTabs(): { value: SearchScope; label: string; icon: IconName }[] {
+	return [
+		{ value: 'all', label: t('discover.search.all'), icon: 'grid' },
+		{ value: 'people', label: t('discover.search.people'), icon: 'people' },
+		{ value: 'movie', label: t('discover.search.movies'), icon: 'film' },
+		{ value: 'show', label: t('discover.search.tvShows'), icon: 'tv' },
+		{ value: 'music', label: t('discover.search.music'), icon: 'music' }
+	];
+}
+
+// The Browse sections' headings come from the server in English; known ones show in the app's language.
+const sectionKeys: Record<string, string> = { genres: 'discover.searchSections.genres', moods: 'discover.searchSections.moods', stories: 'discover.searchSections.stories', worlds: 'discover.searchSections.worlds', eras: 'discover.searchSections.eras', world: 'discover.searchSections.world', collections: 'discover.searchSections.collections' };
+export const searchSectionTitle = (s: { id: string; title: string }) => (sectionKeys[s.id] ? t(sectionKeys[s.id]) : s.title);

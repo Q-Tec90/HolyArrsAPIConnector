@@ -7,6 +7,7 @@
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import PageHeader from '#lib/ui/PageHeader.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import FormActions from '#lib/ui/FormActions.svelte';
 	import EmptyState from '#lib/ui/EmptyState.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -23,13 +24,16 @@
 	type Kind = 'discord' | 'email' | 'webhook' | 'telegram' | 'ntfy' | 'gotify' | 'pushover';
 	const allMoments: Moment[] = [...askMoments, ...libraryMoments];
 	// A new Alert starts with every moment but cover art changes, which a refresh can bring many of.
-	const startMoments: Moment[] = allMoments.filter((m) => m !== 'artwork');
+	const startMoments: Moment[] = allMoments.filter((m) => m !== 'artwork' && m !== 'daily_summary');
 	const momentGroups = $derived<{ id: string; label: string; hint: string; moments: readonly Moment[] }[]>([
 		{ id: 'requests', label: t('settings.alerts.groupRequests'), hint: t('settings.alerts.groupRequestsHint'), moments: askMoments },
 		{ id: 'library', label: t('settings.alerts.groupLibrary'), hint: t('settings.alerts.groupLibraryHint'), moments: libraryMoments }
 	]);
 	const kindWord = $derived<Record<Kind, string>>({ discord: 'Discord', email: t('settings.alerts.email'), webhook: 'Webhook', telegram: 'Telegram', ntfy: 'ntfy', gotify: 'Gotify', pushover: 'Pushover' });
-	let alerts = $state<AlertView[]>([]);
+	// The same page serves Notifications › Email: only email places, and a new one starts as email.
+	let { emailOnly = false }: { emailOnly?: boolean } = $props();
+	let all = $state<AlertView[]>([]);
+	const alerts = $derived(emailOnly ? all.filter((a) => a.kind === 'email') : all);
 	let loaded = $state(false);
 	let hasData = $state(false);
 	let error = $state('');
@@ -54,6 +58,7 @@
 		webhook_auth: 'sign' as 'sign' | 'bearer' | 'none',
 		bot_token: '',
 		chat_id: '',
+		thread_id: '',
 		server_url: '',
 		topic: '',
 		user_key: '',
@@ -98,7 +103,7 @@
 
 	async function load() {
 		try {
-			alerts = (await api.get<{ alerts: AlertView[] }>('/alerts')).alerts;
+			all = (await api.get<{ alerts: AlertView[] }>('/alerts')).alerts;
 			hasData = true;
 			error = '';
 		} catch (e) {
@@ -114,8 +119,9 @@
 
 	function startAdd() {
 		isNew = true;
-		editing = { id: 0, name: '', kind: 'discord', enabled: true, moments: [...startMoments] };
-		form = { name: '', kind: 'discord', enabled: true, moments: [...startMoments], url: '', smtp_host: '', smtp_port: 587, smtp_security: 'starttls', smtp_from: '', smtp_user: '', smtp_pass: '', staff_to: '', secret: '', webhook_auth: 'sign', bot_token: '', chat_id: '', server_url: '', topic: '', user_key: '', app_token: '', clear_app_token: false, allow_local_network: false };
+		const kind: Kind = emailOnly ? 'email' : 'discord';
+		editing = { id: 0, name: '', kind, enabled: true, moments: [...startMoments] };
+		form = { name: '', kind, enabled: true, moments: [...startMoments], url: '', smtp_host: '', smtp_port: 587, smtp_security: 'starttls', smtp_from: '', smtp_user: '', smtp_pass: '', staff_to: '', secret: '', webhook_auth: 'sign', bot_token: '', chat_id: '', thread_id: '', server_url: '', topic: '', user_key: '', app_token: '', clear_app_token: false, allow_local_network: false };
 		formError = '';
 	}
 
@@ -181,16 +187,16 @@
 	}
 </script>
 
-<svelte:head><title>{t('settings.alerts.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{emailOnly ? t('core.settings.email.label') : t('core.settings.alerts.label')} · HolyArrs</title></svelte:head>
 
-<PageHeader title={t('settings.alerts.title')}>
+<PageHeader title={emailOnly ? t('core.settings.email.label') : t('core.settings.alerts.label')}>
 	{#snippet actions()}
 		{#if !editing && alerts.length}<Button icon="plus" variant="primary" type="button" onclick={startAdd}>{t('settings.alerts.add')}</Button>{/if}
 	{/snippet}
 </PageHeader>
 
 <p class="small muted lead">
-	{t('settings.alerts.lead')}
+	{emailOnly ? t('settings.alerts.emailLead') : t('settings.alerts.lead')}
 </p>
 
 {#if editing}
@@ -232,6 +238,9 @@
 				</Field>
 				<Field id="al-tg-chat" label={t('settings.alerts.chatId')} hint={t('settings.alerts.chatIdHint')}>
 					<input id="al-tg-chat" class="input mono" bind:value={form.chat_id} autocomplete="off" spellcheck="false" placeholder={t('settings.alerts.chatIdExample')} />
+				</Field>
+				<Field id="al-tg-thread" label={t('settings.alerts.threadId')} hint={t('settings.alerts.threadIdHint')}>
+					<input id="al-tg-thread" class="input mono" bind:value={form.thread_id} inputmode="numeric" autocomplete="off" spellcheck="false" />
 				</Field>
 			{:else if form.kind === 'ntfy'}
 				<Field id="al-ntfy-server" label={t('settings.alerts.serverAddress')} hint={t('settings.alerts.ntfyServerHint')}>
@@ -277,8 +286,8 @@
 					</Field>
 					<Field id="al-sec" label={t('settings.alerts.security')}>
 						<select id="al-sec" class="input" bind:value={form.smtp_security}>
-							<option value="starttls">STARTTLS (port 587)</option>
-							<option value="tls">TLS (port 465)</option>
+							<option value="starttls">{t('settings.alerts.secPort', { name: 'STARTTLS', port: 587 })}</option>
+							<option value="tls">{t('settings.alerts.secPort', { name: 'TLS', port: 465 })}</option>
 							<option value="none">{t('settings.alerts.secNone')}</option>
 						</select>
 					</Field>
@@ -319,10 +328,7 @@
 				<span><b>{t('settings.alerts.send')}</b></span>
 			</label>
 			{#if formError}<p class="form-error" role="alert">{formError}</p>{/if}
-			<div class="row" style="margin-top: var(--s-5)">
-				<Button variant="primary" type="submit" disabled={busy || !form.name.trim()} aria-busy={busy}>{t('settings.alerts.save')}</Button>
-				<Button variant="plain" type="button" onclick={() => (editing = null)}>{t('settings.alerts.cancel')}</Button>
-			</div>
+			<FormActions save={t('settings.alerts.save')} disabled={!form.name.trim()} {busy} oncancel={() => (editing = null)} cancelLabel={t('settings.alerts.cancel')} />
 		</SettingsCard>
 	</form>
 {/if}
@@ -366,7 +372,8 @@
 {/if}
 
 <!-- when both loads fail, the one error above retries both -->
-{#if !(loaded && !hasData && packError)}
+{#if !emailOnly && !(loaded && !hasData && packError)}
+<h2 class="every" id="every-place">{t('settings.alerts.everyPlace')}</h2>
 <div class="packs" data-testid="pack-alerts">
 <SettingsCard id="pack-alerts" title={t('settings.alerts.packs')} description={t('settings.alerts.packsNote')}>
 	{#if pack === null}
@@ -393,6 +400,7 @@
 {/if}
 
 <style>
+	.every { margin: 32px 0 12px; font: var(--t-headline); }
 	/* One gap between the intro, the list and the Season packs card. */
 	.packs {
 		margin-top: var(--s-4);

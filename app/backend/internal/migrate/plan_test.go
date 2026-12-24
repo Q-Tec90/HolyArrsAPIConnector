@@ -21,7 +21,7 @@ func fullSnapshots() []Input {
 			{SourceID: 1, Kind: "movie", Name: "The Matrix", Year: 1999, IDs: map[string]string{"tmdb": "603", "imdb": "tt0133093"}, Path: "/movies/The Matrix (1999)",
 				Folder: "/movies", Monitored: true, ProfileID: 1, Tags: []string{"kids"}, Extra: map[string]any{"minimum_availability": "released", "minimumAvailability": "released"}},
 			{SourceID: 2, Kind: "movie", Name: "No id", Path: "/movies/No id"},
-			{SourceID: 3, Kind: "movie", Name: "Elsewhere", IDs: map[string]string{"tmdb": "604"}, Path: "/other/Elsewhere"},
+			{SourceID: 3, Kind: "movie", Name: "Elsewhere", IDs: map[string]string{"tmdb": "604"}, Path: "/Elsewhere"},
 		},
 		Tags:            []Tag{{ID: 1, Label: "kids"}},
 		Folders:         []Folder{{Path: "/movies", Extra: map[string]any{"name": "Films"}}},
@@ -71,7 +71,7 @@ func fullSnapshots() []Input {
 		Profiles: []SubtitleProfile{{ID: 1, Name: "Main", Languages: []SubtitleLanguage{{Language: "en"}, {Language: "es", HI: true}}}, {ID: 2, Name: "Anime"}},
 		Providers: []Provider{{Name: "podnapisi", Kind: "podnapisi"}, {Name: "opensubtitlescom", Kind: "opensubtitlescom", NeedsReentry: []string{"password"}}, {Name: "addic7ed", Kind: "addic7ed"},
 			{Name: "yifysubtitles", Kind: "yifysubtitles"}, {Name: "tvsubtitles", Kind: "tvsubtitles"}, {Name: "bsplayer", Kind: "bsplayer"}, {Name: "subf2m", Kind: "subf2m"},
-			{Name: "napiprojekt", Kind: "napiprojekt"}, {Name: "napisy24", Kind: "napisy24"}},
+			{Name: "napiprojekt", Kind: "napiprojekt"}, {Name: "napisy24", Kind: "napisy24"}, {Name: "titlovi", Kind: "titlovi"}, {Name: "soustitreseu", Kind: "soustitreseu"}, {Name: "supersubtitles", Kind: "supersubtitles"}},
 		Defaults: map[string]any{"movie_default_profile": int64(1), "use_embedded_subs": true}}}
 	qbit := &Snapshot{Kind: QBittorrent, Downloader: &Downloader{Host: "10.0.0.5", Port: 8080, Username: "admin", NeedsPassword: true, SavePath: "/downloads",
 		Categories: []Category{{Name: "radarr", Path: "/downloads/radarr"}}}}
@@ -320,7 +320,7 @@ func TestPlanMapsEachGroup(t *testing.T) {
 	}
 	// Naming: the words with a match; a pattern with an unknown word stays.
 	nm := item(t, p, GroupNaming, "naming:radarr").Naming
-	if nm["file_pattern"] != "{title} ({year}) {quality}" || nm["colon"] != "dash" || nm["rename_on_import"] != "" {
+	if nm["file_pattern"] != "{title} ({year}) {quality_full}" || nm["colon"] != "dash" || nm["rename_on_import"] != "" {
 		t.Fatalf("naming %+v", nm)
 	}
 	// Their rename setting is not copied: the owner's names choice (keep by default) is.
@@ -342,7 +342,10 @@ func TestPlanMapsEachGroup(t *testing.T) {
 	if n, ok := notMoved(p, "bazarr subtitles.providers[2]"); !ok || !strings.Contains(n.Why, "Gestdown") {
 		t.Fatalf("addic7ed %+v", n)
 	}
-	for _, k := range []string{"yifysubtitles", "tvsubtitles", "bsplayer", "napiprojekt"} {
+	if n, ok := notMoved(p, "bazarr subtitles.providers[1]"); !ok || !strings.Contains(n.Why, "needs your own account") {
+		t.Fatalf("opensubtitlescom %+v", n)
+	}
+	for _, k := range []string{"yifysubtitles", "tvsubtitles", "bsplayer", "napiprojekt", "titlovi", "soustitreseu", "supersubtitles"} {
 		if it := item(t, p, GroupSubtitles, "subtitle_site:"+k); it.Subtitles.SiteKind != k {
 			t.Fatalf("%s %+v", k, it)
 		}
@@ -360,7 +363,7 @@ func TestPlanMapsEachGroup(t *testing.T) {
 		t.Fatalf("owner %+v", o)
 	}
 	ana := item(t, p, GroupPeople, "person:seerr:2").Person
-	if ana.Role != "member" || !slices.Equal(ana.Perms, []string{"ask"}) || ana.MoviesPerWeek != nil || ana.ShowsPerWeek != nil {
+	if ana.Role != "member" || !slices.Equal(ana.Perms, []string{"ask", "ask_four_k", "auto_approve"}) || ana.MoviesPerWeek != nil || ana.ShowsPerWeek != nil {
 		t.Fatalf("ana %+v", ana)
 	}
 	for _, from := range []string{"seerr users[1].movie_quota", "seerr users[1].show_quota"} {
@@ -368,7 +371,7 @@ func TestPlanMapsEachGroup(t *testing.T) {
 			t.Fatalf("quota window loss not reported: %s", from)
 		}
 	}
-	if n, ok := notMoved(p, "seerr users[1].permissions"); !ok || !strings.Contains(n.What, "REQUEST_4K") {
+	if n, ok := notMoved(p, "seerr users[1].permissions"); !ok || strings.Contains(n.What, "REQUEST_4K") || !strings.Contains(n.What, "CREATE_ISSUES") {
 		t.Fatalf("perms %+v", n)
 	}
 	// Requests: names from the read titles, attributed to the people.
@@ -491,14 +494,14 @@ func TestPlanImportListLines(t *testing.T) {
 	// A Radarr TMDB or Trakt list without its list number or names cannot
 	// come over as an Outside list; it says what is missing.
 	for from, want := range map[string]NotMoved{
-		"sonarr import_lists[0]": {GroupLists, "", "", "its Trakt user or list name did not come over; add it again under Settings > Outside lists"},
-		"radarr import_lists[0]": {GroupLists, "", "", "its TMDB list number did not come over; add it again under Settings > Outside lists"},
-		"radarr import_lists[1]": {GroupLists, "", "", "its Trakt user or list name did not come over; add it again under Settings > Outside lists"},
+		"sonarr import_lists[0]": {GroupLists, "", "", "its Trakt user or list name did not come over; add it again under Settings › Lists & Tracking"},
+		"radarr import_lists[0]": {GroupLists, "", "", "its TMDB list number did not come over; add it again under Settings › Lists & Tracking"},
+		"radarr import_lists[1]": {GroupLists, "", "", "its Trakt user or list name did not come over; add it again under Settings › Lists & Tracking"},
 		"radarr import_lists[2]": {GroupOther, "", "", "HolyArrs is one app; it does not copy from another instance; its sign-in does not come over"},
 		"radarr import_lists[3]": {GroupOther, "", "", "HolyArrs reads TMDB lists and public Trakt lists only; this list stays in Radarr"},
-		"radarr import_lists[4]": {GroupOther, "", "", "HolyArrs reads MDBList lists; add it again under Settings > Outside lists"},
-		"radarr import_lists[5]": {GroupOther, "", "", "HolyArrs reads MDBList lists; add it again under Settings > Outside lists"},
-		"radarr import_lists[6]": {GroupOther, "", "", "HolyArrs reads MDBList lists; add it again under Settings > Outside lists"},
+		"radarr import_lists[4]": {GroupOther, "", "", "HolyArrs reads MDBList lists; add it again under Settings › Lists & Tracking"},
+		"radarr import_lists[5]": {GroupOther, "", "", "HolyArrs reads MDBList lists; add it again under Settings › Lists & Tracking"},
+		"radarr import_lists[6]": {GroupOther, "", "", "HolyArrs reads MDBList lists; add it again under Settings › Lists & Tracking"},
 		"lidarr import_lists[0]": {GroupOther, "", "", "HolyArrs Outside lists add movies only for now; this music list stays in Lidarr; its sign-in does not come over"},
 	} {
 		if n, ok := notMoved(p, from); !ok || n.Group != want.Group || n.Why != want.Why {
@@ -574,9 +577,9 @@ func TestPlanTagScope(t *testing.T) {
 		if !strings.Contains(it.Detail, "only for titles tagged ") || !strings.Contains(it.Detail, " there; here it serves every movie title") {
 			t.Errorf("%s detail %q", c.key, it.Detail)
 		}
-		want := "HolyArrs has no tags; check it before you resume it"
+		want := "the import does not bring tags over; check it before you resume it"
 		if c.group == GroupAlerts {
-			want = "HolyArrs has no tags; check it before you turn it on"
+			want = "the import does not bring tags over; check it before you turn it on"
 		}
 		if n, ok := notMoved(p, c.from+".tags"); !ok || n.Group != c.group || n.Why != want {
 			t.Errorf("%s tag line %+v", c.key, n)
@@ -598,11 +601,11 @@ func TestPlanTagScope(t *testing.T) {
 		}
 	}
 	if n, _ := notMoved(p, "radarr delay_profiles[0]"); n.What != "wait before grabbing (tags: kids)" ||
-		n.Why != "applied only to titles tagged kids; HolyArrs has no tags, so its waits (prefer torrent, Usenet 30 min, torrent 0 min) were not imported; set them on a copy of the Pick rules if those titles need them" {
+		n.Why != "applied only to titles tagged kids; the import does not bring tags over, so its waits (prefer torrent, Usenet 30 min, torrent 0 min) were not imported; set them on a copy of the Pick rules if those titles need them" {
 		t.Errorf("tagged delay %+v", n)
 	}
 	// With no quality profile read, the default rule has no Pick rules to go to.
-	if n, _ := notMoved(p, "radarr delay_profiles[1]"); n.What != "wait before grabbing (every title)" || n.Why != "no quality profile came over to carry it: prefer usenet, Usenet 0 min, torrent 60 min, torrent off; set them under Pick rules" {
+	if n, _ := notMoved(p, "radarr delay_profiles[1]"); n.What != "wait before grabbing (every title)" || n.Why != "no quality profile came over to carry it: prefer usenet, Usenet 0 min, torrent 60 min, torrent off; set them under Quality Rules" {
 		t.Errorf("torrent-off delay %+v", n)
 	}
 	if n, _ := notMoved(p, "radarr delay_profiles[1].enable_torrent"); n.Why != "Pick rules cannot turn a protocol off, so pause the torrent Sources instead; Usenet is preferred" {
@@ -736,7 +739,7 @@ func TestPlanDefaultWait(t *testing.T) {
 	if it.Detail != "from the default wait rule of radarr: prefer usenet, Usenet 0 min, torrent 120 min" {
 		t.Errorf("detail %q", it.Detail)
 	}
-	if n, ok := notMoved(p, "radarr delay_profiles[0]"); !ok || !strings.HasPrefix(n.Why, "applied only to titles tagged anime; HolyArrs has no tags, so its waits (prefer torrent, Usenet 30 min, torrent 0 min) were not imported") {
+	if n, ok := notMoved(p, "radarr delay_profiles[0]"); !ok || !strings.HasPrefix(n.Why, "applied only to titles tagged anime; the import does not bring tags over, so its waits (prefer torrent, Usenet 30 min, torrent 0 min) were not imported") {
 		t.Errorf("tagged rule %+v", n)
 	}
 
@@ -937,7 +940,7 @@ func TestPlanSonarrOutsideLists(t *testing.T) {
 		"sonarr import_lists[2].monitor": {GroupLists, "", "", "HolyArrs cannot keep only the first episode; the list keeps the first season"},
 		"sonarr import_lists[4]":         {GroupLists, "", "", "HolyArrs reads Trakt lists and watchlists; a watched or collection list stays in Sonarr"},
 		"sonarr import_lists[5]":         {GroupOther, "", "", "HolyArrs reads TMDB lists and public Trakt lists only; this list stays in Sonarr"},
-		"sonarr import_lists[6]":         {GroupOther, "", "", "HolyArrs reads TMDB lists and public Trakt lists; add it again under Settings > Outside lists"},
+		"sonarr import_lists[6]":         {GroupOther, "", "", "HolyArrs reads TMDB lists and public Trakt lists; add it again under Settings › Lists & Tracking"},
 	} {
 		if n, ok := notMoved(p, from); !ok || n.Group != want.Group || n.Why != want.Why {
 			t.Errorf("%s: %+v", from, n)
@@ -1014,4 +1017,176 @@ func TestPlanEveryDownloaderKind(t *testing.T) {
 	if n, ok := notMoved(p, "sonarr download_clients[5]"); !ok || n.Why != "HolyArrs talks to qBittorrent, Transmission, Deluge, rTorrent, aria2, SABnzbd and NZBGet only" {
 		t.Fatalf("vuze: %+v", n)
 	}
+}
+
+// HolyArrs has tags (titles, Downloaders, Sources); what the import leaves
+// behind is the old app's tags, and the reason says so.
+func TestPlanTagsLeftBehindReason(t *testing.T) {
+	s := &Snapshot{Kind: Radarr, Tags: []Tag{{ID: 1, Label: "kids"}}, Folders: []Folder{{Path: "/movies"}},
+		Titles: []Title{{Kind: "movie", Name: "The Matrix", Year: 1999, IDs: map[string]string{"tmdb": "603"}, Path: "/movies/The Matrix (1999)", Folder: "/movies", Tags: []string{"kids"}}}}
+	p := BuildPlan([]Input{{ID: 1, Snap: s}}, Choices{})
+	for _, from := range []string{"radarr tags[0]", "radarr titles.tags"} {
+		if n, ok := notMoved(p, from); !ok || n.Why != "the import does not bring tags over" {
+			t.Errorf("%s: %+v %v", from, n, ok)
+		}
+	}
+}
+
+// A title outside every old root folder is placed in its parent folder: a
+// Library folder here of the same kind, or else one more folder the import
+// brings. Overlaps, other kinds and drive roots still ask (#1355).
+func TestPlanPlacesTitleOutsideRootFolders(t *testing.T) {
+	show := func(id, p string) Title {
+		return Title{Kind: "show", Name: "S" + id, IDs: map[string]string{"tvdb": id}, Path: p}
+	}
+	plan := func(kind Kind, folders []string, titles []Title, ch Choices) *Plan {
+		var fs []Folder
+		for _, f := range folders {
+			fs = append(fs, Folder{Path: f})
+		}
+		return BuildPlan([]Input{{ID: 1, Snap: &Snapshot{Kind: kind, Folders: fs, Titles: titles}}}, ch)
+	}
+	placed := func(t *testing.T, p *Plan, key, lib, folder string) {
+		t.Helper()
+		if tp := item(t, p, GroupTitles, key).Title; tp.Library != lib || tp.Folder != folder {
+			t.Fatalf("%s placed at %q %q, want %q %q", key, tp.Library, tp.Folder, lib, folder)
+		}
+	}
+	asks := func(t *testing.T, p *Plan, from, why string) {
+		t.Helper()
+		if n, ok := notMoved(p, from); !ok || !strings.Contains(n.Why, why) {
+			t.Fatalf("%s: want a not-placed line with %q, got %+v", from, why, n)
+		}
+	}
+	folders := func(p *Plan) []string {
+		var out []string
+		for _, g := range p.Groups {
+			for _, it := range g.Items {
+				if it.Folder != nil {
+					out = append(out, it.Folder.OldPath+"="+it.Folder.Path)
+				}
+			}
+		}
+		return out
+	}
+	rule := []PathRule{{From: "/anime", To: "/data/anime"}}
+
+	t.Run("existing Library folder here, through a path rule", func(t *testing.T) {
+		p := plan(Sonarr, []string{"/tv"}, []Title{show("1", "/anime/Lost")}, Choices{PathRules: rule, Libraries: []FolderPlan{{Path: "/data/anime", Kind: "show"}}})
+		placed(t, p, "title:show:tvdb:1", "/data/anime", "Lost")
+		// Its folder line stays, so the plan is the same before and after
+		// the folder exists; the import then says "already a Library folder".
+		if got := folders(p); !slices.Equal(got, []string{"/tv=/tv", "/anime=/data/anime"}) {
+			t.Fatalf("folders %v", got)
+		}
+	})
+	t.Run("no Library folder yet: the parent comes as one, once", func(t *testing.T) {
+		p := plan(Sonarr, []string{"/tv"}, []Title{show("1", "/anime/Lost"), show("2", "/anime/Frieren")}, Choices{PathRules: rule})
+		placed(t, p, "title:show:tvdb:1", "/data/anime", "Lost")
+		placed(t, p, "title:show:tvdb:2", "/data/anime", "Frieren")
+		if got := folders(p); !slices.Equal(got, []string{"/tv=/tv", "/anime=/data/anime"}) {
+			t.Fatalf("folders %v", got)
+		}
+		if f := item(t, p, GroupFolders, "folder:/data/anime"); !strings.Contains(f.Detail, "outside sonarr's root folders") || f.Folder.Kind != "show" {
+			t.Fatalf("folder line %+v", f)
+		}
+	})
+	t.Run("Don't bring them applies to the new folder", func(t *testing.T) {
+		p := plan(Sonarr, nil, []Title{show("1", "/anime/Lost")}, Choices{LeaveFolders: []string{"/anime"}})
+		if f := item(t, p, GroupFolders, "folder:/anime").Folder; !f.Left {
+			t.Fatalf("left out folder %+v", f)
+		}
+	})
+	t.Run("movies and artists too", func(t *testing.T) {
+		p := plan(Radarr, []string{"/movies"}, []Title{{Kind: "movie", Name: "M", IDs: map[string]string{"tmdb": "603"}, Path: "/films4k/M (1999)"}}, Choices{})
+		placed(t, p, "title:movie:tmdb:603", "/films4k", "M (1999)")
+		p = plan(Lidarr, []string{"/music"}, []Title{{Kind: "artist", Name: "B", IDs: map[string]string{"musicbrainz": "87c5dedd-371d-4a53-9f7f-80522fb7f3cb"}, Path: "/vinyl/B"}}, Choices{})
+		placed(t, p, "title:artist:mbid:87c5dedd-371d-4a53-9f7f-80522fb7f3cb", "/vinyl", "B")
+	})
+	t.Run("Windows paths, any case", func(t *testing.T) {
+		p := plan(Sonarr, nil, []Title{show("1", `D:\Anime\Lost`)}, Choices{Libraries: []FolderPlan{{Path: `d:\anime`, Kind: "show"}}})
+		placed(t, p, "title:show:tvdb:1", "d:/anime", "Lost")
+	})
+	t.Run("still asks", func(t *testing.T) {
+		libs := []FolderPlan{{Path: "/data/anime", Kind: "show"}, {Path: "/films", Kind: "movie"}}
+		p := plan(Sonarr, []string{"/media/tv"}, []Title{
+			show("1", "/anime/old/Deep"), // parent inside a Library folder here
+			show("2", "/films/Show"),     // parent is a movie folder here
+			show("3", "/Show"),           // parent is the file system root
+			show("4", `C:\Show`),         // parent is a drive root
+			show("5", "/media/Show"),     // parent holds the old root folder
+			show("6", "/x/.hidden"),      // hidden folder
+		}, Choices{PathRules: rule, Libraries: libs})
+		asks(t, p, "sonarr titles[0]", "overlaps the Library folder /data/anime")
+		asks(t, p, "sonarr titles[1]", "is a movie Library folder here")
+		asks(t, p, "sonarr titles[2]", "in none of the library folders read")
+		asks(t, p, "sonarr titles[3]", "in none of the library folders read")
+		asks(t, p, "sonarr titles[4]", "overlaps the show library folder /media/tv")
+		asks(t, p, "sonarr titles[5]", "in none of the library folders read")
+		if got := folders(p); !slices.Equal(got, []string{"/media/tv=/media/tv"}) {
+			t.Fatalf("no folder may be added, got %v", got)
+		}
+	})
+	t.Run("an import picked up again after a restart plans the same", func(t *testing.T) {
+		// The folder the first run added is a Library folder here by then.
+		ts := []Title{show("1", "/anime/Lost")}
+		first := plan(Sonarr, nil, ts, Choices{PathRules: rule})
+		again := plan(Sonarr, nil, ts, Choices{PathRules: rule, Libraries: []FolderPlan{{Path: "/data/anime", Kind: "show"}}})
+		if PlanHash(first) != PlanHash(again) {
+			t.Fatalf("plan changed: %v vs %v", folders(first), folders(again))
+		}
+	})
+	t.Run("two apps: a show never goes to a movie folder", func(t *testing.T) {
+		movie := Title{Kind: "movie", Name: "F", IDs: map[string]string{"tmdb": "603"}, Path: "/media/F (2000)"}
+		in := []Input{
+			{ID: 1, Snap: &Snapshot{Kind: Radarr, Folders: []Folder{{Path: "/movies"}}, Titles: []Title{movie}}},
+			{ID: 2, Snap: &Snapshot{Kind: Sonarr, Folders: []Folder{{Path: "/tv"}}, Titles: []Title{show("1", "/media/Show"), show("2", "/movies/Show2")}}},
+		}
+		p := BuildPlan(in, Choices{})
+		placed(t, p, "title:movie:tmdb:603", "/media", "F (2000)")
+		asks(t, p, "sonarr titles[0]", "overlaps the movie library folder /media")
+		asks(t, p, "sonarr titles[1]", "overlaps the movie library folder /movies")
+		// A later app's root folder of another kind inside the parent.
+		in = []Input{
+			{ID: 1, Snap: &Snapshot{Kind: Sonarr, Titles: []Title{show("1", "/media/Show")}}},
+			{ID: 2, Snap: &Snapshot{Kind: Radarr, Folders: []Folder{{Path: "/media/movies"}}}},
+		}
+		asks(t, BuildPlan(in, Choices{}), "sonarr titles[0]", "overlaps the movie library folder /media/movies")
+	})
+	t.Run("nested outside folders: the outer one wins in any order", func(t *testing.T) {
+		for _, ts := range [][]Title{
+			{show("1", "/anime/old/Deep"), show("2", "/anime/Lost")},
+			{show("2", "/anime/Lost"), show("1", "/anime/old/Deep")},
+		} {
+			p := plan(Sonarr, nil, ts, Choices{})
+			placed(t, p, "title:show:tvdb:2", "/anime", "Lost")
+			if got := folders(p); !slices.Equal(got, []string{"/anime=/anime"}) {
+				t.Fatalf("folders %v", got)
+			}
+		}
+	})
+	t.Run("a later app's root folder brings the parent, once and quietly", func(t *testing.T) {
+		in := []Input{
+			{ID: 1, Snap: &Snapshot{Kind: Sonarr, Titles: []Title{show("1", "/tv2/Lost")}}},
+			{ID: 2, Snap: &Snapshot{Kind: Sonarr, Address: "http://b", Folders: []Folder{{Path: "/tv2"}}}},
+		}
+		p := BuildPlan(in, Choices{})
+		placed(t, p, "title:show:tvdb:1", "/tv2", "Lost")
+		for _, n := range p.NotMoved {
+			if n.Group == GroupFolders {
+				t.Fatalf("no folder line expected: %+v", n)
+			}
+		}
+	})
+	t.Run("an odd read adds at most 50 folders", func(t *testing.T) {
+		var ts []Title
+		for i := range 60 {
+			ts = append(ts, show(fmt.Sprint(i+1), fmt.Sprintf("/p%d/S", i)))
+		}
+		p := plan(Sonarr, nil, ts, Choices{})
+		if n := len(folders(p)); n != maxOutsideFolders {
+			t.Fatalf("%d folders", n)
+		}
+		asks(t, p, "sonarr titles[59]", "add a path rule")
+	})
 }

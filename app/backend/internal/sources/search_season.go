@@ -18,7 +18,7 @@ import (
 // showQuery is the search for one episode (daily: its air day; otherwise
 // the season and episode release names use) or, with ep nil, one season.
 func showQuery(ti mediafiles.Title, season int, ep *epSlot) Query {
-	q := Query{Title: ti.Name, TV: true, Season: season, Aliases: ti.Aliases}
+	q := Query{Title: ti.SearchName(), TV: true, Season: season, Aliases: ti.SearchAliases()}
 	q.TVDB, _ = strconv.Atoi(ti.SourceIDs["tvdb"])
 	q.TVMaze, _ = strconv.Atoi(ti.SourceIDs["tvmaze"])
 	q.IMDb = ti.SourceIDs["imdb"]
@@ -50,7 +50,7 @@ func absoluteQuery(ti mediafiles.Title, ep *epSlot) (Query, bool) {
 		return Query{}, false
 	}
 	name := ""
-	for _, a := range append([]string{ti.Name}, ti.Aliases...) {
+	for _, a := range append([]string{ti.SearchName()}, ti.SearchAliases()...) {
 		letters := 0
 		for _, r := range a {
 			if r > unicode.MaxASCII {
@@ -68,7 +68,19 @@ func absoluteQuery(ti mediafiles.Title, ep *epSlot) (Query, bool) {
 	if name == "" {
 		name = ti.Name
 	}
-	return Query{TV: true, Title: fmt.Sprintf("%s %02d", name, ep.ref.Absolute)}, true
+	return Query{TV: true, Title: fmt.Sprintf("%s %02d", name, ep.ref.Absolute), running: ep.ref.Absolute}, true
+}
+
+// seasonNameQuery is the extra search for a season that has a name of its
+// own: the show's name and the season's ("Some Show Rising"), as releases of
+// such seasons are named instead of "S02". ok is false for a season with only
+// a number.
+func seasonNameQuery(set showSet, season int) (q Query, ok bool) {
+	name := set.seasonNames[season]
+	if name == "" {
+		return Query{}, false
+	}
+	return Query{TV: true, Title: set.ti.Name + " " + name}, true
 }
 
 // handlesTV says whether a Source is set up for shows; no kinds means every kind.
@@ -149,10 +161,16 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 	if v, ok := r.Job.Params["choose"].(bool); ok && !v {
 		show = true
 	}
+	if !show && mediafiles.VersionLookOnly(ctx, db, ver.ID) {
+		r.SetResult(map[string]any{"skipped": mediafiles.ErrLookOnly.Error(), "version_id": ver.ID})
+		return nil
+	}
 	season := 0
 	if part.Number != nil {
 		season = *part.Number
 	}
+	words := searchWords(r)
+	withWords(&ti, words)
 	set, err := s.loadShow(ctx, ti, ver)
 	if err != nil {
 		return err
@@ -171,7 +189,7 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 		if e.sl == nil {
 			continue
 		}
-		ok := show || slices.Contains([]mediafiles.SlotState{mediafiles.SlotWanted, mediafiles.SlotBetterWanted, mediafiles.SlotFailed, mediafiles.SlotRejected, mediafiles.SlotStalled}, e.sl.State)
+		ok := show || slices.Contains([]mediafiles.SlotState{mediafiles.SlotWanted, mediafiles.SlotBetterWanted, mediafiles.SlotFailed, mediafiles.SlotRejected}, e.sl.State) || (hand && e.sl.State == mediafiles.SlotStalled)
 		if ok && (e.kept || anyEp || show) {
 			looking = append(looking, e)
 		}
@@ -218,7 +236,7 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 		if len(first) == 0 {
 			first = looking
 		}
-		n, err := s.queueEpisodes(ctx, first, hand, skipGate, by)
+		n, err := s.queueEpisodes(ctx, first, hand, skipGate, false, by)
 		if err != nil {
 			return err
 		}
@@ -227,7 +245,7 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 		return nil
 	}
 	if !show && (!whole || len(looking) < 2) {
-		n, err := s.queueEpisodes(ctx, looking, hand, skipGate, by)
+		n, err := s.queueEpisodes(ctx, looking, hand, skipGate, false, by)
 		if err != nil {
 			return err
 		}
@@ -247,10 +265,7 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 			if !set.target[e.sl.ID] {
 				continue
 			}
-			to := mediafiles.SlotWanted
-			if e.cur != nil || e.sl.State == mediafiles.SlotBetterWanted {
-				to = mediafiles.SlotBetterWanted
-			}
+			to := s.restSlot(ctx, e.sl, e.sl.State, e.hasFile)
 			if st := s.slotState(ctx, e.sl.ID); st == mediafiles.SlotSearching {
 				_ = mediafiles.MoveSlot(ctx, s.Store, e.sl.ID, to, reason, by)
 				s.publish("slot", map[string]any{"id": e.sl.ID, "state": to, "reason": reason})
@@ -273,12 +288,78 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 
 	sq := showQuery(ti, season, nil)
 	sq.other = s.nameAsk(ctx, ti, hand)
-	withWanted(&sq, wantedNames(ti, ver.AudioLanguages, s.titleLanguage(ctx)))
-	found, failures, answered, skipped, note, err := s.askAll(ctx, r, sq, hand, true, ti, ver.ID, set.pr.Body.Tags)
+	s.addNames(ctx, &sq, ti, ver.AudioLanguages)
+	pinWords(&sq, words)
+	if !show && !hand {
+		sq.slots = targets
+	}
+	// ask runs every search of this season against one pass of Sources.
+	ask := func(pass askPass) (asked, error) {
+		var a asked
+		var err error
+		pq := sq
+		pq.pass = pass
+		a.found, a.failures, a.answered, a.skipped, a.note, err = s.askAll(ctx, r, pq, hand, true, ti, ver.ID, set.pr.Body.Tags)
+		if err != nil {
+			return a, err
+		}
+		also := func(x Query) error {
+			x.pass = pass
+			more, _, n, _, _, err := s.askAll(ctx, r, x, hand, true, ti, ver.ID, set.pr.Body.Tags)
+			a.found, a.answered = append(a.found, more...), max(a.answered, n)
+			return err
+		}
+		if !keptApart(a.note) {
+			if err := askSaved(ti, sq, words, also); err != nil {
+				return a, err
+			}
+		}
+		if yq, ok := yearQuery(ti, sq); ok && words == "" && !keptApart(a.note) {
+			if err := also(yq); err != nil {
+				return a, err
+			}
+		}
+		if nq, ok := seasonNameQuery(set, season); ok && !keptApart(a.note) {
+			if err := also(nq); err != nil {
+				return a, err
+			}
+		}
+		if keptApart(a.note) && len(targets) > 0 {
+			return a, nil
+		}
+		// Release names may number some episodes in other seasons (an anime
+		// part TMDB keeps inside this one): ask for those seasons too, by the
+		// title only, so the other names are asked once a search.
+		seen := map[int]bool{season: true}
+		for _, e := range looking {
+			named, _ := e.ref.Named()
+			if seen[named] {
+				continue
+			}
+			seen[named] = true
+			oq := showQuery(ti, named, nil)
+			pinWords(&oq, words)
+			if err := also(oq); err != nil {
+				return a, err
+			}
+			if nq, ok := seasonNameQuery(set, named); ok {
+				if err := also(nq); err != nil {
+					return a, err
+				}
+			}
+		}
+		return a, nil
+	}
+	// A search that only lists Releases for a person asks every Source.
+	pass := askFirst
+	if show {
+		pass = askEvery
+	}
+	got, err := ask(pass)
 	if err != nil {
 		return err
 	}
-	if keptApart(note) && len(targets) > 0 {
+	if note := got.note; keptApart(note) && len(targets) > 0 {
 		rest(note)
 		ids := make([]int64, 0, len(looking))
 		for _, e := range looking {
@@ -288,39 +369,52 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 		s.keptApartDone(ctx, r, by, ti.ID, targets[0], hand, note)
 		return nil
 	}
-	// Release names may number some episodes in other seasons (an anime
-	// part TMDB keeps inside this one): ask for those seasons too, by the
-	// title only, so the other names are asked once a search.
-	asked := map[int]bool{season: true}
-	for _, e := range looking {
-		named, _ := e.ref.Named()
-		if asked[named] {
-			continue
+	now := time.Now().UTC()
+	var all []found
+	var rels []mediafiles.ReleaseFacts
+	var vs []mediafiles.Verdict
+	var picks []showPick
+	judged := func(l []found) []mediafiles.Verdict {
+		_, v, err := s.judgeShow(ctx, set, l, hand, skipGate, s.showRules(ctx))
+		if err != nil {
+			return nil
 		}
-		asked[named] = true
-		more, _, n, _, _, err := s.askAll(ctx, r, showQuery(ti, named, nil), hand, true, ti, ver.ID, set.pr.Body.Tags)
+		return v
+	}
+	weigh := func() error {
+		var err error
+		if rels, vs, err = s.judgeShow(ctx, set, all, hand, skipGate, s.showRules(ctx)); err != nil {
+			return err
+		}
+		if !show {
+			picks = s.pickShow(ctx, all, vs, now)
+		}
+		return nil
+	}
+	all = dedupe(got.found)
+	s.realSeeders(ctx, all, judged)
+	if err := weigh(); err != nil {
+		return err
+	}
+	// Nothing to take: now the kept-back Sources are asked too.
+	if !show && len(picks) == 0 {
+		kept, err := ask(askKept)
 		if err != nil {
 			return err
 		}
-		found, answered = append(found, more...), max(answered, n)
-	}
-	if reason, data, ok, failed := noAnswer(failures, answered, skipped); ok {
-		rest(reason)
-		s.addEvent(ctx, by, &jobID, ti.ID, targets[0], EventSearchFailed, reason, noted(data, note))
-		if !failed {
-			return nil
+		s.realSeeders(ctx, kept.found, judged)
+		got = got.and(kept)
+		if len(kept.found) > 0 {
+			all = dedupe(append(all, kept.found...))
+			if err := weigh(); err != nil {
+				return err
+			}
 		}
-		return errors.New(reason)
 	}
-	all := dedupe(found)
-	rels, vs, err := s.judgeShow(ctx, set, all, hand, skipGate, s.showRules(ctx))
-	if err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	var picks []showPick
-	if !show {
-		picks = s.pickShow(ctx, all, vs, now)
+	answered, note := got.answered, got.note
+	if reason, data, ok, failed := noAnswer(got.failures, answered, got.skipped); ok && len(picks) == 0 {
+		rest(reason)
+		return s.endNoAnswer(ctx, r, by, ti.ID, targets[0], reason, noted(data, note), got.skipped, failed, hand || show)
 	}
 	foundBy := "auto_search"
 	if hand {
@@ -351,7 +445,7 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 		r.SetResult(result)
 		return nil
 	}
-	chosen, held, took := s.settlePicks(ctx, by, &jobID, set.ti.ID, set.labels(), all, vs, ids, picks, "Season search", note)
+	chosen, held, took, picks := s.settlePicks(ctx, by, &jobID, set.ti.ID, set.labels(), all, vs, ids, picks, "Season search", note, s.OnChosen)
 	if chosen > 0 {
 		for _, pk := range picks {
 			if took[pk.slots[0]] && !pk.held {
@@ -370,21 +464,42 @@ func (s *Searcher) HandleSeason(ctx context.Context, r *jobs.Run) error {
 	result["chosen"], result["held"] = chosen, held
 	var left []*epSlot
 	for _, e := range looking {
-		if set.target[e.sl.ID] && !took[e.sl.ID] {
+		// An episode another search took meanwhile is not searched on its own.
+		if set.target[e.sl.ID] && !took[e.sl.ID] && slices.Contains(pickStates, s.slotState(ctx, e.sl.ID)) {
 			left = append(left, e)
 		}
 	}
 	if len(left) > 0 {
 		reason := fmt.Sprintf("the season search found nothing for it (%d found, %d refused); searching the episode on its own", len(all), refused)
+		// An episode a Release was found for, held back only by automatic
+		// downloads being off, is not searched again on its own.
+		if s.autoOff(ctx) {
+			listed := map[int64]bool{}
+			for _, v := range vs {
+				if v.Passed {
+					for _, id := range v.SlotIDs {
+						listed[id] = true
+					}
+				}
+			}
+			if slices.ContainsFunc(left, func(e *epSlot) bool { return listed[e.sl.ID] }) {
+				reason = autoOffWhy
+				left = slices.DeleteFunc(left, func(e *epSlot) bool { return listed[e.sl.ID] })
+			}
+		}
 		rest(reason)
-		n, err := s.queueEpisodes(ctx, left, hand, skipGate, by)
+		n, err := s.queueEpisodes(ctx, left, hand, skipGate, !hand, by)
 		if err != nil {
 			return err
 		}
 		result["episodes_queued"] = n
 	}
 	if chosen+held == 0 {
-		s.addEvent(ctx, by, &jobID, ti.ID, targets[0], EventSearchDone, fmt.Sprintf("Season %d: no Release passed the Pick rules (%d found, %d refused)", season, len(all), refused), noted(map[string]any{"found": len(all)}, note))
+		line := fmt.Sprintf("Season %d: no Release passed the Pick rules (%d found, %d refused)", season, len(all), refused)
+		if b := blockedWhy(vs); b == autoOffWhy {
+			line = fmt.Sprintf("Season %d: %s", season, b)
+		}
+		s.addEvent(ctx, by, &jobID, ti.ID, targets[0], EventSearchDone, line, noted(map[string]any{"found": len(all)}, note))
 	}
 	r.SetResult(result)
 	return nil
@@ -395,8 +510,9 @@ func (s *Searcher) slotState(ctx context.Context, id int64) mediafiles.SlotState
 	return mediafiles.SlotState(st)
 }
 
-// queueEpisodes queues an episode search for each Slot.
-func (s *Searcher) queueEpisodes(ctx context.Context, eps []*epSlot, hand, skipGate bool, by domain.Actor) (int, error) {
+// queueEpisodes queues an episode search for each Slot. With behind, they
+// wait for new requests and grabs: the fallback after an empty season search.
+func (s *Searcher) queueEpisodes(ctx context.Context, eps []*epSlot, hand, skipGate, behind bool, by domain.Actor) (int, error) {
 	if s.Queue == nil {
 		return 0, errors.New("searching episodes needs the job queue")
 	}
@@ -412,7 +528,11 @@ func (s *Searcher) queueEpisodes(ctx context.Context, eps []*epSlot, hand, skipG
 		if skipGate {
 			params["skip_gate"] = true
 		}
-		_, created, err := s.Queue.EnqueueAt(ctx, jobs.KindSearchSlot, &domain.Subject{Type: "slot", ID: e.sl.ID}, params, key, by, start.Add(time.Duration(n)*bulkStagger))
+		enqueue := s.Queue.EnqueueAt
+		if behind {
+			enqueue = s.Queue.EnqueueIdleAt
+		}
+		_, created, err := enqueue(ctx, jobs.KindSearchSlot, &domain.Subject{Type: "slot", ID: e.sl.ID}, params, key, by, start.Add(time.Duration(n)*bulkStagger))
 		if err != nil {
 			return n, err
 		}
@@ -421,4 +541,20 @@ func (s *Searcher) queueEpisodes(ctx context.Context, eps []*epSlot, hand, skipG
 		}
 	}
 	return n, nil
+}
+
+// yearQuery is the extra search for a show whose name is one short word
+// ("You"): name-only Sources answer "You S01" with every show that has "you"
+// in its name, so the show is also asked for with its year ("You 2018 S01"):
+// releases of such shows often carry the year to stand apart. Ids
+// are left out: a Source that takes them has already found the show.
+func yearQuery(ti mediafiles.Title, q Query) (Query, bool) {
+	words := splitWords(ti.Name)
+	if ti.Year == nil || *ti.Year <= 0 || len(words) != 1 || len([]rune(words[0])) > 4 {
+		return Query{}, false
+	}
+	q.Title = ti.Name + " " + strconv.Itoa(*ti.Year)
+	q.Aliases, q.other = nil, nameAsk{}
+	q.IMDb, q.TMDb, q.TVDB, q.TVMaze = "", 0, 0, 0
+	return q, true
 }

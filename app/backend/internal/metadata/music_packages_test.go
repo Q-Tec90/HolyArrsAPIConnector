@@ -30,7 +30,7 @@ func TestMusicPackagesSendsNoCredential(t *testing.T) {
 		if r.Header.Get("Authorization") != "" {
 			t.Error("the package list must not carry the install's credential")
 		}
-		if r.URL.Path != "/v1/music/packages" || r.URL.Query().Get("since") != "5" || r.URL.Query().Get("limit") != "200" {
+		if r.URL.Path != "/metadata/v1/music/packages" || r.URL.Query().Get("since") != "5" || r.URL.Query().Get("limit") != "200" {
 			t.Errorf("asked %s", r.URL)
 		}
 		_, _ = w.Write([]byte(`{"schema_version":1,"since":5,"next":6,"more":false,"latest":6,"packages":[` + testPackage(6) + `]}`))
@@ -65,7 +65,7 @@ func TestMusicPackagesRefusesBadPage(t *testing.T) {
 func TestWantMusicPackage(t *testing.T) {
 	code := http.StatusAccepted
 	s := testService(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer fixture-installation" || !strings.HasSuffix(r.URL.Path, "/v1/music/package-want/"+pkgArtist) {
+		if r.Header.Get("Authorization") != "Bearer fixture-installation" || !strings.HasSuffix(r.URL.Path, "/metadata/v1/music/package-want/"+pkgArtist) {
 			t.Errorf("asked %s", r.URL)
 		}
 		w.WriteHeader(code)
@@ -166,7 +166,7 @@ func TestTracklistOnlyNeverFansOut(t *testing.T) {
 	m := s.Artists(nil)
 	_, _ = m.Pressings(TracklistOnly(MemberLookup(context.Background())), pkgAlbum)
 	for _, p := range paths {
-		if !strings.HasPrefix(p, "/v1/music/album/") && !strings.Contains(p, "token") && !strings.Contains(p, "access") {
+		if !strings.HasPrefix(p, "/metadata/v1/music/album/") && !strings.Contains(p, "token") && !strings.Contains(p, "access") {
 			t.Fatalf("a warm-up ask went past the album answer: %v", paths)
 		}
 	}
@@ -174,11 +174,38 @@ func TestTracklistOnlyNeverFansOut(t *testing.T) {
 	_, _ = m.Pressings(MemberLookup(context.Background()), pkgAlbum)
 	fanned := false
 	for _, p := range paths {
-		if !strings.HasPrefix(p, "/v1/music/album/") {
+		if !strings.HasPrefix(p, "/metadata/v1/music/album/") {
 			fanned = true
 		}
 	}
 	if !fanned {
 		t.Fatalf("a page ask should fall back past the album answer: %v", paths)
+	}
+}
+
+type stubArtists struct{ name string }
+
+func (s stubArtists) SearchArtists(context.Context, string) ([]Artist, error) { return nil, nil }
+func (s stubArtists) Artist(_ context.Context, mbid string) (Artist, error) {
+	return Artist{MBID: mbid, Name: s.name}, nil
+}
+func (s stubArtists) Pressings(context.Context, string) ([]Pressing, error) { return nil, nil }
+
+func TestOwnKeysModeSkipsKeptPackage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		own  bool
+		want string
+	}{{"server mode answers from the package", false, "Kept"}, {"own keys asks MusicBrainz", true, "Fresh"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testService(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+			s.SetLocalMusic(&fakeLocal{})
+			own := tc.own
+			s.PackagesOff = func() bool { return own }
+			a, err := s.Artists(stubArtists{"Fresh"}).Artist(context.Background(), pkgArtist)
+			if err != nil || a.Name != tc.want {
+				t.Fatalf("artist %+v err %v, want %s", a, err, tc.want)
+			}
+		})
 	}
 }

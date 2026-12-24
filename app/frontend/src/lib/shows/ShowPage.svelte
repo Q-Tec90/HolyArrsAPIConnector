@@ -1,16 +1,20 @@
 <script lang="ts">
 	import PersonText from '#lib/ui/PersonText.svelte';
 	import { serverWords } from '#lib/core/i18n/server-words.ts';
+	import { episodeNamed } from '#lib/core/episodes.ts';
 	// Show detail page: episodes by season, staff tools, requests and history.
 	import Button from '#lib/ui/Button.svelte';
-	import AskedByLine from '#lib/ui/AskedByLine.svelte';
+	import { OwnTitleField, ownName } from '#lib/mediafiles/index.ts';
+	import TitleInfoMenu from '#lib/ui/TitleInfoMenu.svelte';
 	import { loadAskedBy, type AskedByAnswer } from '#lib/ui/asked-by.ts';
 	import TitleHero, { richMetadata, shortFolder, type RichMeta } from '#lib/ui/TitleHero.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import FollowButton from '#lib/ui/FollowButton.svelte';
 	import ActionButton from '#lib/ui/ActionButton.svelte';
-	import ActionMenu from '#lib/ui/ActionMenu.svelte';
+	import { pluginPages, withPluginActions, type PluginPageEntry } from '#lib/ui/plugin-cards.ts';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
+	import IconButton from '#lib/ui/IconButton.svelte';
+	import SeasonFolderTree from './SeasonFolderTree.svelte';
 	import StatusPill from '#lib/ui/StatusPill.svelte';
 	import Chip from '#lib/ui/Chip.svelte';
 	import Skeleton from '#lib/ui/Skeleton.svelte';
@@ -22,7 +26,7 @@
 	import TitleSection from '#lib/ui/TitleSection.svelte';
 	import '#lib/ui/title-page.css';
 	import { extrasIdOf } from '#lib/ui/library-art.ts';
-	import { RenamePreview, ShowDeleteDialog, ShowReleases, CopyControls, artName, crumbFor, qualityBadges, slotKind, staleWhileImporting, type ReleaseScope } from '../mediafiles/index.ts';
+	import { RenamePreview, ShowDeleteDialog, ChangeMatchSheet, ShowReleases, CopyControls, artName, crumbFor, qualityBadges, saveHref, slotKind, staleWhileImporting, type ReleaseScope } from '../mediafiles/index.ts';
 	import { SubtitlePanel } from '../subtitles/index.ts';
 	import { groupDownloads, HistoryLine as CompactRow, isRoutine, NoDownloaderNote } from '../downloads/index.ts';
 	import ShowVersions from './ShowVersions.svelte';
@@ -46,6 +50,7 @@
 		seasonWords,
 		searchWord,
 		showProgress,
+		slotKept,
 		packWindowValue,
 	} from './labels.ts';
 	import type { AskShowSheet } from './types.ts';
@@ -109,7 +114,10 @@
 	let eNew = $state('all');
 	// Season packs: 0 gets the whole season, 1 to 10 that many episodes ahead.
 	let ePack = $state(0);
+	// Season folders: '' follows the naming setting; files move only with Rename files.
+	let eFolders = $state<'' | 'on' | 'off'>('');
 	let eSource = $state('tmdb');
+	let eName = $state('');
 	let editError = $state('');
 	let saving = $state(false);
 	let again: ReturnType<typeof setTimeout> | undefined;
@@ -118,6 +126,9 @@
 	const staff = $derived(session.can('manage_library'));
 	const show = $derived(title.show);
 	const order = $derived(show?.episode_order ?? 'aired');
+	// The example tree under the Season folders choice: what the show's folder looks like with it.
+	const foldersOn = $derived(eFolders === 'on' || (eFolders === '' && (show?.naming_season_folders ?? true)));
+	const showFolderName = $derived(title.versions.find((v) => v.main)?.folder_path.split(/[\\/]/).filter(Boolean).pop() || title.name);
 	// Routine events stay off this card; the History page lists them all.
 	const historyRows = $derived(groupDownloads(history.filter((e) => !isRoutine(e.Kind))).slice(0, 8));
 	const historyTitles = $derived(new Map([[title.id, title]]));
@@ -126,11 +137,14 @@
 	const curSeason = $derived(show?.seasons.find((x) => x.number === cur));
 	const statusWord = (s: string): string => ({ running: t('shows.page.running'), ended: t('shows.page.ended'), announced: t('shows.page.announced') })[s] ?? s;
 	const heroMeta = $derived([title.year ? String(title.year) : '', show?.seasons.length ? t(show.seasons.length === 1 ? 'shows.page.seasonCountOne' : 'shows.page.seasonCountOther', { n: show.seasons.length }) : '', show?.network ?? '', show ? statusWord(show.status) : '', ...(title.genres?.length ? title.genres : (rich?.genres ?? [])).slice(0, 2)].filter(Boolean));
-	const heroBadges = $derived(qualityBadges(title.slots.map((s) => s.file)));
+	const heroBadges = $derived(qualityBadges(title.show_files ?? []));
 	const nextWords = $derived(show?.next_air_date ? date(show.next_air_date) : '');
 	const heroKind = $derived(show?.missing ? 'missing' : show?.in_library ? 'in_library' : show?.not_out_yet ? 'coming_soon' : 'missing');
 	// Staff also see how many episodes are missing.
 	const heroWords = $derived(audienceStatus(!staff && show?.in_library ? 'in_library' : heroKind, staff ? 'staff' : 'member', { tracked: true, titleKind: 'show' }));
+	let matchOpen = $state(false);
+	let actionPages = $state<PluginPageEntry[]>([]);
+	void pluginPages().then((p) => (actionPages = p));
 	const heroItems = $derived<MenuItem[]>([
 		{ label: t('shows.search.now'), icon: 'search', onselect: searchShow, disabled: searching === 'show' },
 		{ label: t('shows.sheet.keep'), checked: title.keep_up_to_date, disabled: busy === 'show', onselect: () => setKeep(!title.keep_up_to_date) },
@@ -138,10 +152,13 @@
 		{ label: t('shows.page.edit'), icon: 'tools', onselect: openEdit },
 		{ label: t('shows.page.renameFiles'), icon: 'copy', onselect: openRename },
 		{ label: t('shows.page.refreshMenu'), icon: 'refresh', onselect: refresh, disabled: refreshing },
+		{ label: t('mediafiles.match.title'), icon: 'pencil', onselect: () => (matchOpen = true) },
 		{ label: t('shows.page.allHistory'), icon: 'clock', href: to(`/downloads/history?title=${title.id}`) },
 		{ kind: 'separator' },
 		{ label: t('shows.page.deleteShow'), icon: 'trash', destructive: true, onselect: () => deleter?.open() }
 	]);
+	// Plugin actions sit under the staff's own entries; anyone else gets just them.
+	const moreItems = $derived(withPluginActions(staff ? heroItems : [], actionPages, 'show', title.id));
 
 	$effect(() => {
 		const id = title?.id;
@@ -244,7 +261,8 @@
 		void loadHistory();
 	}
 
-	async function startSearch(key: string, body: Record<string, unknown>, done: string, list?: ReleaseScope, onStarted?: () => void) {
+	// `more` is the toast's second line and the season it opens on: a search toast names the show and opens its page, also later from the alerts list.
+	async function startSearch(key: string, body: Record<string, unknown>, done: string, list?: ReleaseScope, onStarted?: () => void, more: { body?: string; season?: number } = {}) {
 		searching = key;
 		try {
 			if (list) body.choose = false;
@@ -257,7 +275,8 @@
 				scrollToStart(document.querySelector('[data-testid="show-releases"]'));
 			}
 			if (r.job_ids.length) onStarted?.();
-			toasts.push(r.job_ids.length ? done : t('shows.page.nothingToSearch'), r.job_ids.length ? 'info' : 'ok');
+			if (r.job_ids.length) toasts.push(done, 'info', { body: more.body, href: `/library/${title.id}${more.season != null ? `?season=${more.season}` : ''}` });
+			else toasts.push(t('shows.page.nothingToSearch'), 'ok');
 		} catch (e) {
 			toasts.push(t('shows.sheet.startSearchFailed'), 'fail', { body: message(e) });
 		} finally {
@@ -267,7 +286,7 @@
 	}
 
 	function searchShow() {
-		void startSearch('show', {}, t('shows.page.searchingAll'));
+		void startSearch('show', {}, t('shows.page.searchingNamed', { name: title.name }), undefined, undefined, { body: t('shows.page.searchingAll') });
 	}
 
 	function searchSeason(n: number, list = false) {
@@ -275,8 +294,10 @@
 		void startSearch(
 			`s${n}${list ? 'l' : ''}`,
 			{ season: n },
-			t('shows.page.searchingNamed', { name }),
-			list ? { label: name, query: `season=${n}` } : undefined
+			t('shows.page.searchingNamed', { name: title.name }),
+			list ? { label: name, query: `season=${n}` } : undefined,
+			undefined,
+			{ body: name, season: n }
 		);
 	}
 
@@ -288,9 +309,10 @@
 			`e${ep.id}${list ? 'l' : ''}`,
 			// A release list is only for the main Version.
 			!list && ep.slots.length > 1 ? { item_id: ep.id } : { slot_id: sl.id },
-			t('shows.page.searchingNamed', { name: code }),
+			t('shows.page.searchingNamed', { name: title.name }),
 			list ? { label: code, query: `item_id=${ep.id}`, slotId: sl.id, slotState: sl.state } : undefined,
-			list ? undefined : () => notSent.watch(ep.slots.length > 1 ? ep.slots.map((x) => x.id) : [sl.id], code)
+			list ? undefined : () => notSent.watch(ep.slots.length > 1 ? ep.slots.map((x) => x.id) : [sl.id], code),
+			{ body: episodeNamed(code, ep.name), season: ep.season }
 		);
 	}
 
@@ -334,10 +356,16 @@
 		const word = searchWord(mainSlot(ep)?.state);
 		const items: MenuItem[] = [];
 		if (word) items.push({ label: word, icon: 'search', onselect: () => searchEpisode(ep), disabled: searching === `e${ep.id}` });
-		if (mainSlot(ep)) items.push({ label: t('shows.page.chooseRelease'), icon: 'grid', onselect: () => searchEpisode(ep, true), disabled: searching === `e${ep.id}l` });
+		if (mainSlot(ep)) items.push({ label: t('shows.page.chooseRelease'), icon: 'list', onselect: () => searchEpisode(ep, true), disabled: searching === `e${ep.id}l` });
 		if (ep.slots.some((x) => x.file_id)) items.push({ label: t('shows.sheet.subtitles'), icon: 'subtitle', onselect: () => openSubtitles(ep) });
 		items.push({ label: t('shows.tools.history'), icon: 'clock', href: to(`/downloads/history?title=${title.id}&episode=${ep.id}`) });
 		items.push({ label: t('shows.page.keepNamed', { name: code }), checked: ep.keep_up_to_date, disabled: busy === `e${ep.id}`, onselect: () => setEpisode(ep, !ep.keep_up_to_date) });
+		// With more than one Version, each one may want the episode or not on its own (a dubbed Version kept only for some episodes).
+		if (title.versions.length > 1)
+			for (const sl of ep.slots) {
+				const on = slotKept(ep, sl, title.versions);
+				items.push({ label: t('shows.page.keepNamed', { name: `${code} (${sl.version})` }), checked: on, disabled: busy === `e${ep.id}`, onselect: () => setEpisodeIn(ep, sl.version_id, !on) });
+			}
 		items.push({ kind: 'separator' }, { label: t('shows.tools.delete', { season: code }), icon: 'trash', destructive: true, onselect: () => deleter?.open({ episodeIds: [ep.id], label: code }) });
 		return items;
 	}
@@ -355,6 +383,21 @@
 			await reload();
 		} catch (e) {
 			toasts.push(t('shows.page.updateSeasonFailed'), 'fail', { body: message(e) });
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function setEpisodeIn(ep: EpisodeView, versionId: number, keep: boolean) {
+		busy = `e${ep.id}`;
+		try {
+			const r = await api.put<EpisodeView>(`/episodes/${ep.id}`, { keep_up_to_date: keep, version_id: versionId });
+			const list = episodes[ep.season];
+			const i = list?.findIndex((x) => x.id === ep.id) ?? -1;
+			const got = r.slots.find((x) => x.version_id === versionId);
+			if (list && i >= 0) list[i] = { ...list[i], slots: list[i].slots.map((x) => (x.version_id === versionId ? { ...x, keep_up_to_date: got?.keep_up_to_date } : x)) };
+		} catch (e) {
+			toasts.push(t('shows.sheet.updateFailed'), 'fail', { body: message(e) });
 		} finally {
 			busy = '';
 		}
@@ -405,7 +448,9 @@
 		eOrder = show?.episode_order ?? 'aired';
 		eNew = show?.new_seasons ?? 'all';
 		ePack = show?.pack_window ?? 0;
+		eFolders = show?.season_folders ?? '';
 		eSource = show?.details_source ?? 'tmdb';
+		eName = title.custom_name ? title.name : '';
 		editDialog?.showModal();
 		if (!rules.length) {
 			try {
@@ -422,7 +467,7 @@
 		saving = true;
 		editError = '';
 		try {
-			const body: Record<string, unknown> = { episode_order: eOrder, new_seasons: eNew, pack_window: packWindowValue(ePack), details_source: eSource };
+			const body: Record<string, unknown> = { episode_order: eOrder, new_seasons: eNew, pack_window: packWindowValue(ePack), season_folders: eFolders, details_source: eSource, custom_name: ownName(eName, title) };
 			if (eRules) body.pick_rules_id = eRules;
 			onchange((await api.put<{ title: TitleView }>(`/titles/${title.id}`, body)).title);
 			editDialog?.close();
@@ -464,7 +509,7 @@
 		}));
 	const seasonMenu = (n: number, keep: boolean): MenuItem[] => [
 		{ label: t('shows.page.searchSeason'), icon: 'search', onselect: () => searchSeason(n), disabled: searching === `s${n}` },
-		{ label: t('shows.page.chooseRelease'), icon: 'grid', onselect: () => searchSeason(n, true), disabled: searching === `s${n}l` },
+		{ label: t('shows.page.chooseRelease'), icon: 'list', onselect: () => searchSeason(n, true), disabled: searching === `s${n}l` },
 		{ label: t('shows.page.keepNamed', { name: seasonName(n) }), checked: keep, disabled: busy === `s${n}`, onselect: () => setSeason(n, !keep) },
 		{ kind: 'separator' },
 		{ label: t('shows.tools.delete', { season: seasonName(n) }), icon: 'trash', destructive: true, onselect: () => deleter?.open({ season: n, label: seasonName(n) }) }
@@ -474,6 +519,7 @@
 <div class="tp">
 <TitleHero
 	title={title.name}
+	originalName={title.custom_name ? title.provider_name : undefined}
 	kind="show"
 	tmdb={realTmdb}
 	poster={title.artwork[0] ?? rich?.poster}
@@ -492,17 +538,17 @@
 	vtName={artName(title.id)}
 >
 	{#snippet byline()}
-		<AskedByLine {askers} />
 		{#if show?.next_air_date}<span data-testid="next-episode"><b>{t('shows.page.nextEpisode')}</b> {nextWords}</span>{/if}
 		{#if staff}<span class="tp-progress" data-testid="show-progress">{showProgress(show)}</span>{/if}
 	{/snippet}
 	{#snippet actions()}
 		{#if staff}
 			<ActionButton icon="library" label={t('shows.page.goLibrary')} caption={t('shows.page.inLibraryCaption')} primary onclick={toLibrary} data-testid="hero-library" />
-			<ActionMenu label={t('shows.page.moreActions')} caption={t('shows.page.more')} icon="more" items={heroItems} />
+			<TitleInfoMenu titleId={title.id} {askers} items={moreItems} label={t('shows.page.moreActions')} caption={t('shows.page.more')} />
 		{:else if session.can('ask')}
 			<ActionButton icon="wish" label={t('shows.page.askSeasons')} primary onclick={askMore} data-testid="ask-seasons-more" />
 		{/if}
+		{#if !staff}<TitleInfoMenu titleId={title.id} {askers} items={moreItems} label={t('shows.page.moreActions')} caption={t('shows.page.more')} />{/if}
 		<FollowButton titleId={title.id} kind="show" />
 	{/snippet}
 </TitleHero>
@@ -539,6 +585,8 @@
 						{#if staff && main}<StatusPill kind={slotKind(main.state)} label={eps[i].slots.length > 1 ? eps[i].slots.map((x) => `${x.version}: ${serverWords(x.state_label)}`).join(' · ') : serverWords(main.state_label)} testid="episode-state" />{/if}
 					{/snippet}
 					{#snippet action(i: number)}
+						{@const save = saveHref(title.id, eps[i].slots.find((x) => x.file_id)?.file_id)}
+						{#if save}<IconButton icon="download" size="sm" label={t('shows.page.saveToDevice')} href={save} data-testid="episode-save" />{/if}
 						{#if staff}<Menu label={t('shows.page.episodeActions', { name: episodeLabel(eps[i], order) })} items={episodeItems(eps[i])} width={250} />{/if}
 					{/snippet}
 					{#snippet after(i: number)}
@@ -573,7 +621,7 @@
 		{#if show?.network}<dt>{t('shows.page.network')}</dt><dd>{show.network}</dd>{/if}
 		{#if show?.status}<dt>{t('shows.page.status')}</dt><dd>{statusWord(show.status)}</dd>{/if}
 		{#if title.rating ?? rich?.certification}<dt>{t('shows.page.rated')}</dt><dd>{title.rating ?? rich?.certification}</dd>{/if}
-		{#if title.genres?.length}<dt>{t('shows.page.genres')}</dt><dd>{title.genres.join(', ')}</dd>{/if}
+		{#if title.genres?.length}<dt>{t('shows.page.genres')}</dt><dd>{title.genres.map((g) => serverWords(g)).join(', ')}</dd>{/if}
 	</dl>
 </TitleSection>
 
@@ -645,6 +693,7 @@
 </div>
 
 {#if staff}
+	<ChangeMatchSheet bind:open={matchOpen} titleId={title.id} name={title.provider_name || title.name} year={title.year} kind="show" source={title.show?.details_source} ondone={onchange} />
 	<ShowDeleteDialog bind:this={deleter} titleId={title.id} name={title.name} ondone={deleted} />
 {/if}
 
@@ -661,7 +710,7 @@
 	{#if renameOpen}
 		<h2 id="rename-show-title" class="h2">{t('shows.page.renameTitle', { name: title.name })}</h2>
 		<p class="small muted">{t('shows.page.renameNote')}</p>
-		<RenamePreview titleId={title.id} onDone={() => void reload()} />
+		<RenamePreview titleId={title.id} show onDone={() => void reload()} />
 		<div class="row modal-actions">
 			<Button variant="plain" onclick={() => renameDialog?.close()}>{t('shows.page.close')}</Button>
 		</div>
@@ -671,7 +720,8 @@
 <dialog bind:this={editDialog} aria-labelledby="edit-show-title" class="modal">
 	<form onsubmit={saveEdit}>
 		<h2 id="edit-show-title" class="h2">{t('shows.page.editTitle', { name: title.name })}</h2>
-		<div class="field" style="margin-top: var(--s-5)">
+		<div style="margin-top: var(--s-5)"><OwnTitleField bind:value={eName} original={title.provider_name || title.name} /></div>
+		<div class="field">
 			<label for="e-rules">{t('shows.page.pickRules')}{title.versions.length > 1 ? ` ${t('shows.page.mainVersionParen')}` : ''}</label>
 			<select id="e-rules" class="input" bind:value={eRules}>
 				{#each rules as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
@@ -703,6 +753,16 @@
 				</label>
 				<span class="hint">{t('shows.page.packHint', { n: packWindowValue(ePack) })}</span>
 			{/if}
+		</div>
+		<div class="field">
+			<label for="e-folders">{t('shows.page.seasonFolders')}</label>
+			<select id="e-folders" class="input" bind:value={eFolders}>
+				<option value="">{t('shows.page.seasonFoldersFollow')}</option>
+				<option value="on">{t('shows.page.seasonFoldersOn')}</option>
+				<option value="off">{t('shows.page.seasonFoldersOff')}</option>
+			</select>
+			<SeasonFolderTree show={showFolderName} season={show?.season_folder_name ?? ''} on={foldersOn} />
+			<span class="hint">{t('shows.page.seasonFoldersRename')}</span>
 		</div>
 		<div class="field">
 			<label for="e-source">{t('shows.page.detailsFrom')}</label>

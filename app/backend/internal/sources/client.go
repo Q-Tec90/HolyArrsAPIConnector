@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,9 +20,6 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
 )
-
-// maxRetryAfter caps a Source's Retry-After, in seconds (one day).
-const maxRetryAfter = 86400
 
 const (
 	// Error kinds. They match the reasons a Source can be paused for.
@@ -44,6 +42,10 @@ type Error struct {
 	// mainApp names Prowlarr or Jackett when its own main page answered an
 	// address with no site in it.
 	mainApp string
+	// reason is the Source's own words for a slow-down answer, and waitSaid
+	// whether it named the wait (Retry-After); the test line shows both.
+	reason   string
+	waitSaid bool
 }
 
 // Error describes the failure without the URL.
@@ -91,6 +93,8 @@ type Config struct {
 	SiteLogin string
 	// SiteAgent is the browser user agent sent with a cookie sign-in.
 	SiteAgent string
+	// BotCheckPin is the bot-check solver this Source's key was typed for (see bot_check_solver.go).
+	BotCheckPin string
 }
 
 // Client is a Torznab/Newznab client for one Source. It is safe for
@@ -103,6 +107,10 @@ type Client struct {
 	last time.Time
 	hits []time.Time
 	caps *Caps
+	// pass is, per host, what a bot-check solver's browser got past the check with.
+	pass map[string]*clearance
+	// nyaaRecent holds Nyaa's latest search answers, by address.
+	nyaaRecent map[string]nyaaAnswer
 }
 
 // New makes a Client from cfg, filling in the defaults.
@@ -159,16 +167,6 @@ func (c *Client) scrub(msg string) string {
 		hide(pass)
 	}
 	return msg
-}
-
-// Backoff is how long a Source stays paused after n failures in a row: one
-// minute, doubling, at most six hours.
-func Backoff(n int) time.Duration {
-	d := time.Minute
-	for i := 1; i < n && d < 6*time.Hour; i++ {
-		d *= 2
-	}
-	return min(d, 6*time.Hour)
 }
 
 // wait spaces requests by the gap and refuses once the window is full.
@@ -274,6 +272,7 @@ func (c *Client) send(ctx context.Context, method, raw string, payload []byte, h
 			req.Header.Add(k, v)
 		}
 	}
+	pass := c.useClearance(req)
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", UserAgent)
 	}
@@ -308,6 +307,14 @@ func (c *Client) send(ctx context.Context, method, raw string, payload []byte, h
 		return nil, &Error{Kind: KindDown, Msg: "reading the answer failed"}
 	}
 	outcome = outbound.HTTPOutcome(resp.StatusCode, nil, ctx)
+	if s := c.solver(botCheck(resp, body), method, head); s != nil {
+		c.forget(req.URL.Host, pass)
+		body, err := c.solve(ctx, s, raw)
+		if err == nil {
+			outcome = outbound.HTTPOutcome(http.StatusOK, nil, ctx)
+		}
+		return body, err
+	}
 	out, err := c.judge(req, resp, body)
 	app := ""
 	if !siteFeedPath(req.URL.Path) {
@@ -334,9 +341,9 @@ func (c *Client) judge(req *http.Request, resp *http.Response, body []byte) ([]b
 	}
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
-		e := &Error{Kind: KindRateLimited, Msg: "the Source asked us to slow down", RetryAfter: Backoff(1)}
-		if s, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64); err == nil && s > 0 {
-			e.RetryAfter = time.Duration(min(s, maxRetryAfter)) * time.Second
+		e := &Error{Kind: KindRateLimited, Msg: "the Source asked us to slow down", RetryAfter: Backoff(1), reason: slowReason(body)}
+		if d := retryAfter(resp.Header.Get("Retry-After"), time.Now()); d > 0 {
+			e.RetryAfter, e.waitSaid = d, true
 		}
 		return nil, e
 	case (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && siteFeedPath(req.URL.Path):
@@ -425,15 +432,19 @@ type capsXML struct {
 
 // Caps reads what the Source can do and remembers it.
 func (c *Client) Caps(ctx context.Context) (Caps, error) {
+	return c.capsWith(ctx, c.cfg.Observe)
+}
+
+func (c *Client) capsWith(ctx context.Context, observer func(string, time.Duration, error)) (Caps, error) {
 	if c.cfg.Format == "site" {
 		return c.siteCaps()
 	}
-	body, err := c.get(ctx, "caps", url.Values{"t": {"caps"}})
+	body, err := c.getWithObserver(ctx, "caps", url.Values{"t": {"caps"}}, observer)
 	if err != nil {
 		return Caps{}, err
 	}
 	var x capsXML
-	if err := xml.Unmarshal(body, &x); err != nil {
+	if err := outbound.UnmarshalNamesXML(body, &x); err != nil {
 		return Caps{}, &Error{Kind: KindBroken, Msg: "caps are not valid XML: " + err.Error()}
 	}
 	if strings.EqualFold(x.XMLName.Local, "html") {
@@ -486,6 +497,13 @@ type Query struct {
 	Album  string
 	// feed asks a built-in site for its newest releases.
 	feed bool
+	// running is the running number the title ends in, for the second search of an episode in absolute order.
+	running int
+	// hand is a person's search: an id answer is topped up by a search by
+	// words, so a release the site did not tag with the id is still listed.
+	hand  bool
+	pass  askPass // which Sources, see ask_reserve.go
+	slots []int64 // the Slots an automatic search picks for, see feedLosers
 	// drops, when set, counts the id answers a Source sent that were not
 	// for the title, by Source name.
 	drops *dropTally
@@ -493,16 +511,22 @@ type Query struct {
 
 // Item is one search result, before parsing and judging.
 type Item struct {
-	Title     string
-	GUID      string
-	Link      string
-	Size      int64
-	Protocol  string
-	Seeders   *int
-	Peers     *int
-	Published time.Time
-	InfoHash  string
-	Files     int
+	Title    string
+	GUID     string
+	Link     string
+	Size     int64
+	Protocol string
+	Seeders  *int
+	// ClaimedSeeders is the count the site gave, kept when trackers gave a different one (see realSeeders). nil: Seeders is still the site's.
+	ClaimedSeeders *int
+	Peers          *int
+	// Freeleech: the site said the download does not count against the ratio.
+	Freeleech bool
+	// DoubleUpload: the site counts what is uploaded twice.
+	DoubleUpload bool
+	Published    time.Time
+	InfoHash     string
+	Files        int
 	// InfoURL is the release's own page on the Source; "" when it gives none.
 	InfoURL string
 	// TVDB, TMDb and IMDb are the ids the Source gives for the release's
@@ -511,10 +535,12 @@ type Item struct {
 	TVDB int
 	TMDb int
 	IMDb string
-	// Languages are the audio languages the Source sends for the release
-	// (Torznab/Newznab "language"); when set they win over the languages
-	// read from the name, as in the old apps.
-	Languages []string
+	// Languages are the audio languages the Source sends (Torznab/Newznab
+	// "language"); see parseItem. AudioListed: they come from the file's report.
+	Languages   []string
+	AudioListed bool
+	// Audio is the main track the Source's report names (UNIT3D); zero if none.
+	Audio releasename.Audio
 }
 
 type rssXML struct {
@@ -558,6 +584,11 @@ func searchValues(q Query, caps Caps, withIDs bool) (url.Values, bool, error) {
 	switch {
 	case q.Music && caps.MusicSearch:
 		v.Set("t", "music")
+		// Like an id: a reissue tagged another year misses it, so the retry by words drops it.
+		if withIDs && q.Year > 0 && caps.Supports("music", "year") {
+			v.Set("year", strconv.Itoa(q.Year))
+			ids = true
+		}
 		named := false
 		if caps.Supports("music", "artist") {
 			v.Set("artist", q.Artist)
@@ -639,8 +670,9 @@ func searchValues(q Query, caps Caps, withIDs bool) (url.Values, bool, error) {
 
 func (c *Client) searchWith(ctx context.Context, q Query, caps Caps, v url.Values) ([]Item, error) {
 	if len(q.Categories) > 0 {
-		cs := make([]string, len(q.Categories))
-		for i, n := range q.Categories {
+		cats := withSubCategories(q.Categories, caps.Categories)
+		cs := make([]string, len(cats))
+		for i, n := range cats {
 			cs[i] = strconv.Itoa(n)
 		}
 		v.Set("cat", strings.Join(cs, ","))
@@ -652,7 +684,56 @@ func (c *Client) searchWith(ctx context.Context, q Query, caps Caps, v url.Value
 	if err != nil {
 		return nil, err
 	}
-	return parseItems(body, c.cfg.Protocol)
+	return c.items(body)
+}
+
+// items reads a result answer. A link that names no server, as RundfunkArr's
+// does, is read from the Source's own address, without the key in its query.
+func (c *Client) items(body []byte) ([]Item, error) {
+	items, err := parseItems(body, c.cfg.Protocol)
+	if err != nil {
+		return nil, err
+	}
+	for n := range items {
+		items[n].Link = fullLink(c.cfg.URL, c.cfg.Format, items[n].Link)
+	}
+	return items, nil
+}
+
+// fullLink completes a link that names no server from its Source's address.
+func fullLink(source, format, link string) string {
+	ref, err := url.Parse(link)
+	if err != nil || ref.Scheme != "" || link == "" || format == "site" {
+		return link
+	}
+	if format != "rss" {
+		source = feedAddress(source)
+	}
+	base, err := url.Parse(source)
+	if err != nil || base.Host == "" {
+		return link
+	}
+	return base.ResolveReference(ref).String()
+}
+
+// withSubCategories adds to each parent category asked (2000, 5000: a whole
+// thousand) the sub-categories the Source lists under it. Some sites match
+// categories exactly, so asking only for Movies misses a release filed under
+// Movies/SD; the older apps send the whole range for the same reason.
+// Sub-categories a person chose stay as chosen.
+func withSubCategories(asked, offered []int) []int {
+	out := slices.Clone(asked)
+	for _, p := range asked {
+		if p <= 0 || p%1000 != 0 || p >= 100000 {
+			continue
+		}
+		for _, c := range offered {
+			if c > p && c < p+1000 && !slices.Contains(out, c) {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
 }
 
 // Feed reads the newest releases: an rss Source's feed as it is, or a
@@ -676,6 +757,20 @@ func (c *Client) feed(ctx context.Context, categories []int, observer func(strin
 	if c.cfg.Format != "rss" {
 		v.Set("t", "search")
 		if len(categories) > 0 {
+			// Language sections (5100 TV - DE, 2100 Movies - DE) sit beside the
+			// asked top-level ranges: widen the feed as a search does. A caps
+			// failure leaves the categories as asked.
+			c.mu.Lock()
+			caps := c.caps
+			c.mu.Unlock()
+			if caps == nil {
+				if got, err := c.capsWith(ctx, observer); err == nil {
+					caps = &got
+				}
+			}
+			if caps != nil {
+				categories = withSubCategories(categories, caps.Categories)
+			}
 			cs := make([]string, len(categories))
 			for i, n := range categories {
 				cs[i] = strconv.Itoa(n)
@@ -687,7 +782,7 @@ func (c *Client) feed(ctx context.Context, categories []int, observer func(strin
 	if err != nil {
 		return nil, err
 	}
-	return parseItems(body, c.cfg.Protocol)
+	return c.items(body)
 }
 
 // Test checks that the Source answers: its caps for Torznab and Newznab, its
@@ -702,74 +797,4 @@ func (c *Client) Test(ctx context.Context) (int, error) {
 	}
 	_, err := c.Caps(ctx)
 	return 0, err
-}
-
-func parseItems(body []byte, protocol string) ([]Item, error) {
-	var x rssXML
-	if err := xml.Unmarshal(body, &x); err != nil {
-		return nil, &Error{Kind: KindBroken, Msg: "results are not valid XML: " + err.Error()}
-	}
-	out := make([]Item, 0, len(x.Items))
-	for _, it := range x.Items {
-		i := Item{Title: strings.TrimSpace(it.Title), GUID: it.GUID, Link: it.Enclosure.URL, Size: it.Enclosure.Length, Protocol: protocol,
-			InfoURL: itemInfoURL(it.Comments, it.GUID)}
-		if i.Link == "" {
-			i.Link = strings.TrimSpace(it.Link)
-		}
-		if i.Size == 0 {
-			i.Size = it.Size
-		}
-		switch it.Enclosure.Type {
-		case "application/x-nzb":
-			i.Protocol = "usenet"
-		case "application/x-bittorrent":
-			i.Protocol = "torrent"
-		}
-		pd := strings.TrimSpace(it.PubDate)
-		if t, err := time.Parse(time.RFC1123Z, pd); err == nil {
-			i.Published = t.UTC()
-		} else if t, err := time.Parse(time.RFC1123, pd); err == nil {
-			i.Published = t.UTC()
-		}
-		for _, a := range it.Attrs {
-			switch strings.ToLower(a.Name) {
-			case "seeders":
-				if n, err := strconv.Atoi(a.Value); err == nil {
-					i.Seeders = &n
-				}
-			case "peers":
-				if n, err := strconv.Atoi(a.Value); err == nil {
-					i.Peers = &n
-				}
-			case "infohash":
-				if h := strings.ToLower(strings.TrimSpace(a.Value)); releasename.ValidInfoHash(h) {
-					i.InfoHash = h
-				}
-			case "files":
-				if n, err := strconv.Atoi(a.Value); err == nil && n > 0 {
-					i.Files = n
-				}
-			case "tvdbid":
-				i.TVDB, _ = strconv.Atoi(strings.TrimSpace(a.Value))
-			case "tmdbid", "tmdb":
-				i.TMDb, _ = strconv.Atoi(strings.TrimSpace(a.Value))
-			case "imdb", "imdbid":
-				i.IMDb = strings.TrimLeft(strings.TrimPrefix(strings.TrimSpace(a.Value), "tt"), "0")
-			case "language":
-				i.Languages = addLanguages(i.Languages, a.Value)
-			case "size":
-				if i.Size == 0 {
-					i.Size, _ = strconv.ParseInt(a.Value, 10, 64)
-				}
-			}
-		}
-		if len(i.Languages) == 0 {
-			i.Languages = addLanguages(nil, it.Language)
-		}
-		if i.Title == "" || i.Link == "" {
-			continue
-		}
-		out = append(out, i)
-	}
-	return out, nil
 }

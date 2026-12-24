@@ -16,7 +16,7 @@
 	import { minimalLook } from '../core/look.svelte.ts';
 	import { autoplayHere, loadUISettings, trailerSources, type TrailerSource } from '../core/trailer/autoplay.svelte.ts';
 	import { fromHandoff, openTheater } from '../core/trailer/theater.svelte.ts';
-	import { THEATER_GROW_MS } from '../core/motion.ts';
+	import { THEATER_GROW_MS, reducedMotion } from '../core/motion.ts';
 
 	// How long the trailer stays faded out so the card can settle first.
 	const HOLD_MS = 1200;
@@ -216,7 +216,7 @@
 		onleave?.();
 	}
 
-	const reduce = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+	const reduce = () => reducedMotion();
 	const focusables = () => (card ? [...card.querySelectorAll<HTMLElement>('a[href]:not([tabindex="-1"]), button:not([disabled])')].filter((e) => e.getClientRects().length > 0) : []);
 
 	// Start box for the grow. A non 16:9 anchor gets a 16:9 box centred on it so the card lines up.
@@ -254,13 +254,27 @@
 	}
 
 	// Moves the card to body so page transforms and overflow cannot clip it.
+	// A card in a dialog stays inside it (anything outside is inert) and goes to the top layer to escape its box.
 	function portal(node: HTMLElement) {
-		document.body.appendChild(node);
+		const dialog = anchor.closest('dialog');
+		(dialog ?? document.body).appendChild(node);
+		if (dialog && typeof node.showPopover === 'function') {
+			node.popover = 'manual';
+			node.showPopover();
+		}
 		return { destroy: () => node.remove() };
+	}
+
+	// With focus in the preview, Escape closes only the preview. A resting pointer would regrow it, so then Escape closes the dialog too.
+	function escape(e: KeyboardEvent) {
+		if (e.key !== 'Escape') return;
+		const inside = !!card?.contains(document.activeElement);
+		if (inside && anchor.closest('dialog')) e.preventDefault();
+		onclose(inside);
 	}
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && onclose(!!card?.contains(document.activeElement))} />
+<svelte:window onkeydown={escape} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_element_interactions -->
 <div
@@ -305,8 +319,8 @@
 			{#each facts as f, i (f.part)}{#if i}<i aria-hidden="true">·</i>{/if}<span class:rating={f.part === 'rating'} class:stars={f.part === 'stars'}>{f.text}</span>{/each}
 			{#if service}<span class="svc" title={t('ui.growCard.on', { name: service.name })}>{#if service.logo}<img src={proxied(service.logo)} alt="" />{/if}<span class={service.logo ? 'sr' : 'svc-word'}>{t('ui.growCard.on', { name: service.name })}</span></span>{/if}
 		</p>
-		{#if context}<p class="ctx" class:why={context.kind === 'why'} data-testid="grow-context">{context.text}</p>
-		{:else}<p class="tags">{#each tags as t, i (t)}{#if i}<i aria-hidden="true">·</i>{/if}<span>{t}</span>{/each}</p>{/if}
+		<p class="tags">{#each tags as t, i (t)}{#if i}<i aria-hidden="true">·</i>{/if}<span>{t}</span>{/each}</p>
+		{#if context}<p class="ctx" class:why={context.kind === 'why'} data-testid="grow-context">{context.text}</p>{/if}
 	</div>
 </div>
 
@@ -321,6 +335,8 @@
 		transform-origin: 0 0;
 		visibility: hidden;
 	}
+	/* Drops the browser's own popover box. */
+	.ui-grow:global([popover]) { inset: auto; margin: 0; padding: 0; border: 0; }
 	/* Minimal: a lighter shadow. */
 	:global(html[data-look='minimal']) .ui-grow { --grow-shadow: 0 8px 24px rgb(0 0 0 / 0.22); }
 	.ui-grow.shown { visibility: visible; }
@@ -364,12 +380,12 @@
 	.ctx { margin: 0; font: var(--t-footnote); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.ctx.why { color: var(--text-muted); }
 	.svc { display: inline-flex; align-items: center; margin-left: 4px; flex: none; }
-	.svc img { display: block; width: 18px; height: 18px; border-radius: 4px; object-fit: cover; box-shadow: 0 0 0 1px var(--line); }
+	.svc img { display: block; width: 18px; height: 18px; border-radius: calc(4px * var(--radius-scale, 1)); object-fit: cover; box-shadow: 0 0 0 1px var(--line); }
 	.svc-word { color: var(--text); }
 	/* Visually hidden but still read by screen readers. */
 	.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 	.facts { display: flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; overflow: hidden; font: var(--t-footnote); color: var(--text-muted); font-variant-numeric: tabular-nums; }
-	.rating { padding: 0 5px; border: 1px solid color-mix(in srgb, var(--text) 45%, transparent); border-radius: 3px; color: var(--text); font-size: 11px; line-height: 16px; }
+	.rating { padding: 0 5px; border: 1px solid color-mix(in srgb, var(--text) 45%, transparent); border-radius: calc(3px * var(--radius-scale, 1)); color: var(--text); font-size: 11px; line-height: 16px; }
 	.stars { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
 	.tags { display: flex; flex-wrap: nowrap; overflow: hidden; white-space: nowrap; align-items: center; gap: 6px; font: var(--t-footnote); color: var(--text); }
 	.tags i { color: var(--text-muted); font-style: normal; font-size: 9px; }

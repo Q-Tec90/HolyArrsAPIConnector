@@ -13,6 +13,7 @@ import (
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
 )
@@ -21,6 +22,9 @@ import (
 type EventView struct {
 	domain.Event
 	TitleName string `json:"title_name,omitempty"`
+	// TitleOriginal is the English name when TitleName is in another
+	// language: the Summary names the title in English.
+	TitleOriginal string `json:"title_original,omitempty"`
 	// Episode names the episodes of a show Event: S01E02, or S01E01-E03
 	// for a pack.
 	Episode string `json:"episode,omitempty"`
@@ -61,11 +65,11 @@ func parseDay(v string) (time.Time, error) {
 
 // ListEvents is History: ?title=<id>&kind=a,b,import_*&from=&to=&limit=&offset=.
 // to is a day that is included (or an exact time that is not).
-func ListEvents(store *database.Store) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) { listEvents(store, w, r) }
+func ListEvents(store *database.Store, md metadata.Provider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { listEvents(store, md, w, r) }
 }
 
-func listEvents(store *database.Store, w http.ResponseWriter, r *http.Request) {
+func listEvents(store *database.Store, md metadata.Provider, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := database.EventFilter{Limit: webserver.QueryLimit(r, 50)}
 	if v := q.Get("title"); v != "" {
@@ -188,9 +192,9 @@ func listEvents(store *database.Store, w http.ResponseWriter, r *http.Request) {
 	}
 	for _, k := range strings.Split(q.Get("kind"), ",") {
 		if k = strings.TrimSpace(k); k != "" {
-			// History's default list (every kind but routine) is about 52 long.
-			if len(k) > 60 || len(f.Kinds) >= 64 {
-				webserver.Fail(w, http.StatusBadRequest, "kind is a comma list of at most 64 Event kinds")
+			// Every step of the History Filter picked at once is about 66 kinds.
+			if len(k) > 60 || len(f.Kinds) >= 128 {
+				webserver.Fail(w, http.StatusBadRequest, "kind is a comma list of at most 128 Event kinds")
 				return
 			}
 			f.Kinds = append(f.Kinds, k)
@@ -257,6 +261,20 @@ func listEvents(store *database.Store, w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.SourceReleaseIDs = ids
+		if f.SourceOldIDs, err = sources.FoldedIDs(r.Context(), store.Read(), f.SourceID); err != nil {
+			webserver.Internal(w, "api", err)
+			return
+		}
+		// Ids of a Source or Release deleted before 1.3.33 can come back,
+		// so older Events naming them are not this Source's.
+		at, ok, err := sources.CreatedAt(r.Context(), store.Read(), f.SourceID)
+		if err != nil {
+			webserver.Internal(w, "api", err)
+			return
+		}
+		if ok && at.After(f.From) {
+			f.From = at
+		}
 	}
 	es, total, err := store.Events(r.Context(), f)
 	if err != nil {
@@ -273,6 +291,7 @@ func listEvents(store *database.Store, w http.ResponseWriter, r *http.Request) {
 		webserver.Internal(w, "api", err)
 		return
 	}
+	page.localizeTitles(r.Context(), md, metadata.TextLanguage(r))
 	// Member names for the rows a person did (a missing name stays empty).
 	var people []int64
 	for _, e := range es {
@@ -309,6 +328,7 @@ func listEvents(store *database.Store, w http.ResponseWriter, r *http.Request) {
 		}
 		if e.TitleID != nil {
 			v.TitleName = page.TitleName(e)
+			v.TitleOriginal = page.TitleOriginal(e)
 			v.Episode = page.Episode(e)
 			v.Version = page.Version(e)
 		}

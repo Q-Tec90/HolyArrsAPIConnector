@@ -1,8 +1,10 @@
 <script lang="ts">
 	import PluginCards from '#lib/ui/PluginCards.svelte';
-	import { titleSections, type PluginCard } from '#lib/ui/plugin-cards.ts';
-	import { t, appLocale } from '#lib/core/i18n/i18n.svelte.ts';
+	import { pluginPages, titleSections, withPluginActions, type PluginCard, type PluginPageEntry } from '#lib/ui/plugin-cards.ts';
+	import { t, appLocale, lang as appLang } from '#lib/core/i18n/i18n.svelte.ts';
 	import '#lib/ui/title-page.css';
+	import { serverWords } from '#lib/core/i18n/server-words.ts';
+	import { countryName, langName, statusWord } from './title-words.ts';
 	import PageLoader from '#lib/ui/PageLoader.svelte';
 	import TitleHero, { richMetadata, runtimeWords, type RichMeta } from '#lib/ui/TitleHero.svelte';
 	import ActionButton from '#lib/ui/ActionButton.svelte';
@@ -10,17 +12,16 @@
 	import TitleRows from '#lib/ui/TitleRows.svelte';
 	import FollowButton from '#lib/ui/FollowButton.svelte';
 	import type { InfoDetails } from '#lib/ui/title-info.ts';
-	import { tmdbArtName } from '#lib/ui/title-cards.ts';
+	import { ownedOnWords, tmdbArtName } from '#lib/ui/title-cards.ts';
 	import { loadExtras, scoreName, type OutsideScore } from '#lib/ui/outside-ratings.ts';
 	import { ratingPicks, shownRatings } from '#lib/ui/rating-picks.svelte.ts';
-	import { loadWikiFacts, type WikiAward } from '#lib/ui/wiki-facts.ts';
+	import { awardWord, loadWikiFacts, type WikiAward } from '#lib/ui/wiki-facts.ts';
 	import ActionMenu from '#lib/ui/ActionMenu.svelte';
 	import PersonCircle from '#lib/ui/PersonCircle.svelte';
 	import EmptyState from '#lib/ui/EmptyState.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import { loadAskedBy, type AskedByAnswer } from '#lib/ui/asked-by.ts';
-	import AskedByLine from '#lib/ui/AskedByLine.svelte';
 	import { audienceOf, titleStatus } from '#lib/ui/title-status.ts';
 	import TitleScores from './TitleScores.svelte';
 	import TitleTrailers from './TitleTrailers.svelte';
@@ -28,16 +29,19 @@
 	import { NoDownloaderNote } from '#lib/downloads/index.ts';
 	import { WatchLinks } from '#lib/mediaservers/index.ts';
 	import TitleLibrary from './TitleLibrary.svelte';
+	import TitleTabs from '#lib/ui/TitleTabs.svelte';
 	import TitleOwnedSheets from './TitleOwnedSheets.svelte';
-	import { SearchOutcomeLine, keptSeasons, completeSeasons, seasonsToAsk, QuickAsk, AddMovieDialog, AddShowDialog, AskShowDialog, AskMovieDialog, fourKReady } from '#lib/requests/index.ts';
+	import { type NeverAddEntry, keptSeasons, completeSeasons, seasonsToAsk, QuickAsk, AddMovieDialog, AddShowDialog, AskShowDialog, AskMovieDialog, fourKReady, askQualities, copyMissing } from '#lib/requests/index.ts';
 	import { seasonWords, SeasonFolds } from '#lib/shows/index.ts';
-	import { detailPath, fourKOffer, isDetailKind, loadDetails, remembered, type TitleDetails } from '#lib/metadata/index.ts';
+	import { detailPath, fourKOffer, isDetailKind, loadDetails, metadataDownText, metadataDownTitle, metadataHealth, remembered, type TitleDetails } from '#lib/metadata/index.ts';
 	import type { GateDefaults } from '#lib/mediafiles/index.ts';
 	import type { ShowSettings } from '#lib/shows/index.ts';
 	import { savedDefaults } from '#lib/mediafiles/index.ts';
 	import { goto, replaceState, snapshot } from '$app/navigation';
 	import { page } from '$app/state';
 	import { untrack } from 'svelte';
+	import { theme as look, usePoster } from '#lib/accounts/index.ts';
+	import { sized } from '#lib/core/tmdb-image.ts';
 	import { to } from '#lib/core/paths.ts';
 	import { api, message, ApiError } from '#lib/core/api.ts';
 	import { session } from '#lib/core/session.svelte.ts';
@@ -53,8 +57,13 @@
 	import HideSheet from './HideSheet.svelte';
 	import CheckReleasesSheet from './CheckReleasesSheet.svelte';
 	import { chosenToast } from '#lib/mediafiles/index.ts';
+	import TitleInfoMenu from '#lib/ui/TitleInfoMenu.svelte';
 	import type { Choice, ReleaseView } from '#lib/core/types.ts';
 	import { hiddenPill, type Hide } from './hidden.ts';
+	import { neverAddEntries } from './never-add.ts';
+	import OneRowChips from './OneRowChips.svelte';
+	import { createLibraryLanding } from '#lib/ui/library-landing.ts';
+	const land = createLibraryLanding(() => own.landOnOpen);
 
 
 	// The one title page for a movie or show, wherever it is opened from (/title/<kind>/<tmdb> and /library/<id> both render it). Not in the Library: Add (people who manage it) or Ask (members). In the Library: the same page with its Library tab.
@@ -84,7 +93,22 @@
 	const own = createOwnedTitle();
 	const manage = $derived(own.manage);
 	const owned = $derived(own.owned);
+	// "Accent from the poster": this title's poster colours the buttons and links while the page is open.
+	$effect(() => {
+		const src = look.posterAccent && details?.poster ? sized(details.poster, 'poster', 92) : '';
+		if (!src) return;
+		const img = new Image();
+		img.crossOrigin = 'anonymous';
+		img.onload = () => usePoster(img);
+		img.src = src;
+		return () => {
+			img.onload = null;
+			usePoster(null);
+		};
+	});
 	const ownState = $derived(own.ownState);
+	// A show with episodes still missing leads with the action, not its count.
+	const getMissing = $derived(manage && ownState.kind === 'have' && !!own.owned?.show && own.owned.show.in_library < own.owned.show.episodes - (own.owned.show.not_out_yet ?? 0));
 	const ownBadges = $derived(own.ownBadges);
 	const ownTab = $derived(own.ownTab);
 	const ownTabs = $derived(own.ownTabs);
@@ -109,7 +133,11 @@
 		if (mayHide) loadPeople();
 	});
 	const hideItem = $derived<MenuItem>({ label: t('discover.hidden.menu'), icon: 'eyeOff', onselect: () => { loadPeople(); hideOpen = true; } });
-	const titleMenu = $derived<MenuItem[]>(mayHide ? [...moreMenu, ...(moreMenu.length ? [{ kind: 'separator' as const }] : []), hideItem] : moreMenu);
+	const ownMenu = $derived<MenuItem[]>(mayHide ? [...moreMenu, ...(moreMenu.length ? [{ kind: 'separator' as const }] : []), hideItem] : moreMenu);
+	let actionPages = $state<PluginPageEntry[]>([]);
+	void pluginPages().then((p) => (actionPages = p));
+	const ownShown = $derived(manage || mayReport || mayHide);
+	const titleMenu = $derived(owned && (details?.kind === 'movie' || details?.kind === 'show') ? withPluginActions(ownShown ? ownMenu : [], actionPages, details.kind, owned.id) : ownShown ? ownMenu : []);
 	const hiddenShown = (d: TitleDetails) => mayHide && !!(d.hides?.length || d.hidden);
 	function hidesChanged(next: Hide[]) {
 		if (!details) return;
@@ -127,14 +155,30 @@
 	});
 	const askers = $derived(owned ? (askedBy.titles[String(owned.id)]?.askers ?? []) : []);
 	const mayAsk = $derived(session.can('ask') && !manage);
+	// A media server holds it in a library counted as owned, though the Library does not.
+	const ownedOn = $derived(!owned && details?.ownedOn?.length ? details.ownedOn[0] : undefined);
+	const serverCopy = $derived(ownedOn ? details?.serverCopy : undefined);
+	const upgrade = $derived(!!serverCopy?.upgrade);
 	// A show in the Library can still be asked for the seasons it does not keep up to date.
 	const kept = $derived(owned ? keptSeasons(owned) : []);
 	const complete = $derived(owned ? completeSeasons(owned) : []);
 	const askable = $derived(owned ? seasonsToAsk(details?.show?.seasons, [...kept, ...complete]) : []);
 	// The 4K request button shows only when 4K quality is set up for movies.
 	let fourKMovies = $state(false);
+	// The movie lines I may ask for. When one of them is a quality the owner keeps as its own copy (a dub beside the original), one
+	// Request button covers every quality, 4K included, and the separate 4K button stays away; a movie in the Library takes it
+	// while a copy is missing. Without such a line the page keeps its Request 4K button.
+	let movieLines = $state<{ id: string; extra: boolean }[]>([]);
+	const oneButton = $derived(movieLines.some((l) => l.extra && l.id !== '4k'));
+	// The show lines I may ask for that are kept as their own copy: a show in the Library can still be asked for in one it lacks.
+	let showCopyLines = $state<{ id: string; extra: boolean }[]>([]);
 	$effect(() => {
-		if (mayAsk) void fourKReady().then((r) => (fourKMovies = r.movie));
+		if (!mayAsk) return;
+		void fourKReady().then((r) => (fourKMovies = r.movie));
+		void askQualities().then((q) => {
+			movieLines = q.movie.map((l) => ({ id: l.id, extra: l.extra }));
+			showCopyLines = q.show.filter((l) => l.extra).map((l) => ({ id: l.id, extra: true }));
+		});
 	});
 	// Phones share one row between the 4K, Follow and Trailer buttons: the 4K caption shortens to "4K" so it is never cut to "Req…".
 	// Choose a release does the same: a pill reading "Releases" on phones, where a round icon has no hover label.
@@ -155,7 +199,7 @@
 	let allCast = $state(false);
 	let askMovieDialog: ReturnType<typeof AskMovieDialog> | undefined = $state();
 	let loadedSettings = false;
-	async function load(k: string, id: string) {
+	async function load(k: string, id: string, quiet = false) {
 		if (!isDetailKind(k) || !id) {
 			missing = true;
 			loading = false;
@@ -164,20 +208,22 @@
 		const first = remembered(k, id);
 		// The hero backdrop starts loading before the details answer arrives.
 		preloadHero(first?.backdrop);
-		details = first ? { kind: k, tmdb: id, name: '', genres: [], cast: [], similar: [], ...first } : null;
-		loading = true;
-		error = '';
-		missing = false;
-		blocked = false;
+		if (!quiet) {
+			details = first ? { kind: k, tmdb: id, name: '', genres: [], cast: [], similar: [], ...first } : null;
+			loading = true;
+			error = '';
+			missing = false;
+			blocked = false;
+		}
 		// Opened from the Library: its record loads beside the details, not after them.
 		if (libraryId && own.ownedFor !== libraryId) void own.loadOwned(libraryId);
 		try {
 			// The metadata answer draws the hero at once; the Library and ask facts follow.
-			const d = await loadDetails(api.get, k, id, undefined, (m) => {
+			const d = await loadDetails(api.get, k, id, undefined, quiet ? undefined : (m) => {
 				if (k !== kind || id !== tmdb) return;
 				preloadHero(m.backdrop);
 				details = { ...m, titleId: m.titleId ?? details?.titleId };
-			});
+			}, undefined, libraryId);
 			if (k !== kind || id !== tmdb) return;
 			preloadHero(d?.backdrop);
 			if (!d) {
@@ -194,6 +240,8 @@
 				void own.loadOwned(ownId);
 			}
 		} catch (e) {
+			// A quiet retry that fails keeps the page as it is.
+			if (quiet) return;
 			if (e instanceof ApiError && e.status === 403) {
 				blocked = true;
 				details = null;
@@ -202,6 +250,19 @@
 			loading = false;
 		}
 	}
+	// A Library page built without the metadata server fills in cast, similar titles and scores after the app's own health check (every 10 s while down) finds it back. No timer of its own.
+	// Only a new check counts, so a title the server still cannot answer is asked once per check, never in a loop.
+	let refillAt = 0;
+	$effect(() => {
+		const at = metadataHealth.checked;
+		if (!at || at === refillAt || !metadataHealth.up) return;
+		const k = sameKind, id = sameTmdb;
+		untrack(() => {
+			if (!details?.partial) return;
+			refillAt = at;
+			void load(k, id, true);
+		});
+	});
 	// Load only when the title itself changes. A live update hands over the same kind and TMDB id, and reloading then would drop open sheets and scroll.
 	let loadedKey = '';
 	$effect(() => {
@@ -238,13 +299,22 @@
 	});
 	// Check releases: the release picked before the movie was added; it is sent once the add sheet has added it.
 	let checkOpen = $state(false);
+	// Not in the Library yet: the release list sits in More, next to Hide, so the hero keeps two buttons.
+	const checkItem = $derived.by((): MenuItem | null => {
+		const d = details;
+		if (!manage || !d || d.neverAdd) return null;
+		if (d.kind === 'movie' && d.movie) return { label: t('discover.titleOwned.checkReleases'), icon: 'list', onselect: () => (checkOpen = true) };
+		if (d.kind === 'show' && d.show) return { label: t('discover.titleOwned.checkReleases'), icon: 'list', onselect: () => addShow?.open(d.show as LookupShow, { choose: true }) };
+		return null;
+	});
+	const notOwnedMenu = $derived<MenuItem[]>([...(checkItem ? [checkItem] : []), ...(checkItem && mayHide ? [{ kind: 'separator' as const }] : []), ...(mayHide ? [hideItem] : [])]);
 	let checked: { checkId: number; release: ReleaseView } | null = null;
 	function checkPicked(r: ReleaseView, rulesId: number, checkId: number) {
 		checked = { checkId, release: r };
 		addMovie?.open(details?.movie as LookupMovie, { choose: true, rulesId });
 	}
 	async function added(title: TitleView, choose = false) {
-		toasts.push(t('discover.titlePage.added2', { name: title.name }), 'ok');
+		toasts.push(t('discover.titlePage.added2', { name: title.name }), 'ok', { href: `/library/${title.id}` });
 		const pick = choose ? checked : null;
 		checked = null;
 		if (pick) {
@@ -258,9 +328,29 @@
 				return void goto(to(`/library/${title.id}?pick`));
 			}
 		}
+		// A show is searched by season or episode: open its seasons, each with Choose a release, and search nothing yet.
+		if (choose && title.kind === 'show') return void goto(to(`/library/${title.id}?tab=library`));
 		// Choose a release: start the pick-it-yourself search, then open the release list on the Library page.
 		if (choose) await api.post(`/titles/${title.id}/search`, { choose: false }).catch((e) => toasts.push(t('mediafiles.title.startFailed'), 'fail', { body: message(e) }));
 		void goto(to(`/library/${title.id}${choose ? '?pick' : ''}`));
+	}
+	/** Takes this title off the Never-add list, so it can be added, requested and listed again. */
+	let allowing = $state(false);
+	async function allowAgain(d: TitleDetails) {
+		allowing = true;
+		try {
+			const { never_add } = await api.get<{ never_add: NeverAddEntry[] }>('/never-add');
+			// Owned: the Library title's ids too, so an entry brought over from an old app (TVDB or IMDb only) is found.
+			const hits = neverAddEntries(never_add, d.kind, { ...(owned?.ids ?? {}), tmdb: d.tmdb });
+			// None left (taken off elsewhere meanwhile): the title is allowed either way.
+			for (const n of hits) await api.del(`/never-add/${n.id}`);
+			if (details) details = { ...details, neverAdd: false };
+			toasts.push(t('settings.outsideLists.allowedAgain', { name: d.name }), 'ok');
+		} catch (err) {
+			toasts.push(t('settings.outsideLists.updateFailed'), 'fail', { body: message(err) });
+		} finally {
+			allowing = false;
+		}
 	}
 	/** Add all put this page's own movie in the Library: the page shows it as owned, without leaving. */
 	function ownAdded(id: number) {
@@ -291,10 +381,15 @@
 		const alias = KIND_ALIASES[kind.toLowerCase()];
 		if (alias && typeof location !== 'undefined') void goto(location.pathname.replace(`/title/${kind}/`, `/title/${alias}/`) + location.search, { replaceState: true });
 	});
+	// The kind and TMDB id as values. The Library page passes them as expressions over its own copy of the title, which a
+	// live update replaces; read directly, the effects below would empty the logo, scores and awards and fetch them again
+	// for the same title, and the logo blinks out for a frame.
+	const sameKind = $derived(kind);
+	const sameTmdb = $derived(tmdb);
 	// The logo and age rating, when the metadata endpoint has them (cached, shared with loadDetails).
 	let rich = $state<RichMeta | null>(null);
 	$effect(() => {
-		const k = kind, id = tmdb;
+		const k = sameKind, id = sameTmdb;
 		rich = null;
 		if (!isDetailKind(k) || !id) return;
 		let live = true;
@@ -312,34 +407,21 @@
 	const networkOf = (d: TitleDetails) => d.network ?? d.show?.network ?? '';
 	// The hero says what it is (year, length or seasons, genres, age rating, scores); the details under the story say only what the hero does not.
 	const personHref = (id?: string) => (id ? to(`/people/${id.replace(/^tmdb:/, '')}`) : undefined);
+	// Crew rows carry the role code; actors carry their character's name.
+	const crewWord = (role?: string) => (role === 'creator' ? t('discover.titlePage.role.creator') : role === 'director' ? t('discover.titlePage.role.director') : role);
 	/** The director (movies) or creators (shows). */
 	const makers = $derived((info?.crew ?? []).filter((p) => p.role === (kind === 'show' ? 'creator' : 'director')));
 	const madeBy = $derived(kind === 'show' ? t('discover.titlePage.createdBy') : t('discover.titlePage.directedBy'));
 	const stars = $derived((details?.cast ?? []).slice(0, 3).map((p) => ({ name: p.name, id: p.id })));
 	const heroFacts = (d: TitleDetails) =>
-		[d.year ? String(d.year) : '', d.kind === 'show' && regular ? `${regular} ${regular === 1 ? 'season' : 'seasons'}` : d.kind === 'movie' ? runtimeWords(d.runtime) : '', ...d.genres.slice(0, d.kind === 'show' ? 2 : 3)].filter(Boolean);
-	const langName = (code?: string) => {
-		if (!code) return '';
-		try {
-			return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) ?? code;
-		} catch {
-			return code;
-		}
-	};
-	const countryName = (code: string) => {
-		try {
-			return new Intl.DisplayNames(['en'], { type: 'region' }).of(code) ?? code;
-		} catch {
-			return code;
-		}
-	};
+		[d.year ? String(d.year) : '', d.kind === 'show' && regular ? t(regular === 1 ? 'home.season' : 'home.seasons', { n: regular }) : d.kind === 'movie' ? runtimeWords(d.runtime) : '', ...d.genres.slice(0, d.kind === 'show' ? 2 : 3).map((g) => serverWords(g))].filter(Boolean);
 	const lang = $derived(langName(info?.originalLanguage));
 	const countries = $derived((info?.originCountry ?? []).map(countryName));
 	const network = $derived(details ? networkOf(details) : '');
 	// The scores sit under the story, not in the hero.
 	let outside = $state<OutsideScore[]>([]);
 	$effect(() => {
-		const k = kind, id = tmdb;
+		const k = sameKind, id = sameTmdb;
 		outside = [];
 		if (!isDetailKind(k) || !id) return;
 		let live = true;
@@ -352,12 +434,11 @@
 	// The second row of facts: dates, where the title stands, studio, money, awards, original title.
 	const fmtDay = (d?: string) => (d ? new Date(`${d}T00:00:00Z`).toLocaleDateString(appLocale(), { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : '');
 	const money = (n?: number) => (n ? new Intl.NumberFormat(appLocale('en-US'), { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 1 }).format(n) : '');
-	const statusWord = (s?: string) => (!s || s === 'Released' ? '' : s.charAt(0) + s.slice(1).toLowerCase());
 	// Award badges ("3 Oscars"), in the hero or under it with the facts line.
 	let awards = $state<WikiAward[]>([]);
 	let awardBadges = $state<string[]>([]);
 	$effect(() => {
-		const k = kind, id = tmdb;
+		const k = sameKind, id = sameTmdb;
 		awards = [];
 		awardBadges = [];
 		if (!isDetailKind(k) || !id) return;
@@ -367,8 +448,9 @@
 	});
 	const topScores = $derived(picked.scores);
 	const topTmdb = $derived(picked.tmdb);
-	const tags = $derived((info?.keywords ?? []).slice(0, 10));
-	const cert = $derived(details ? (rich?.certification ?? certOf(details.rating) ?? '') : '');
+	const tags = $derived((info?.keywords ?? []).slice(0, 12));
+	// The reader's own country's rating first (Spain's "7", not "PG"), then the US one.
+	const cert = $derived(details ? (details.ratings?.[appLang.value] ?? rich?.certification ?? certOf(details.rating) ?? '') : '');
 	// About band: every score this title has (first is the big one), the award count, and three fact columns.
 	const allScores = $derived.by(() => {
 		const out: { name: string; value: string; votes: string }[] = [];
@@ -452,7 +534,9 @@
 	{@const d = details}
 	<article class="tp" data-testid="title-detail">
 		<TitleHero
-			title={d.name}
+			trailerFirst={!owned && manage && !d.neverAdd}
+			title={owned?.custom_name ? owned.name : d.name}
+			originalName={owned?.custom_name ? owned.provider_name : undefined}
 			kind={d.kind}
 			tmdb={d.tmdb}
 			poster={d.poster}
@@ -465,53 +549,63 @@
 			showFacts={false}
 			ratings={false}
 			tagline={info?.tagline}
-			certification={rich?.certification ?? certOf(d.rating)}
+			certification={cert || undefined}
 			score={rich?.score ?? scoreOf(d.rating)}
-			status={hiddenShown(d) ? 'turned_down' : d.neverAdd || d.ask ? heroPill(d).kind : undefined}
-			statusLabel={hiddenShown(d) ? hiddenPill(d.hides ?? [], people) : d.neverAdd || d.ask ? heroPill(d).label : undefined}
+			status={hiddenShown(d) ? 'turned_down' : ownedOn ? 'in_library' : d.neverAdd || d.ask ? heroPill(d).kind : undefined}
+			statusLabel={hiddenShown(d) ? hiddenPill(d.hides ?? [], people) : ownedOn ? ownedOnWords(ownedOn) : d.neverAdd || d.ask ? heroPill(d).label : undefined}
 			vtName={tmdbArtName(d.kind, d.tmdb)}
 		>
-			{#snippet byline()}{#if owned}<AskedByLine {askers} />{#if ownState.kind !== 'have' && ownState.kind !== 'downloading'}<SearchOutcomeLine titleId={owned.id} />{/if}{/if}{/snippet}
+			{#snippet byline()}{#if ownedOn && serverCopy}<span data-testid="server-copy">{t('discover.titlePage.serverQuality', { server: ownedOn, quality: serverCopy.quality })}</span>{/if}{/snippet}
 			{#snippet actions()}
 				{#if owned}
-					<ActionButton icon={ownState.kind === 'have' ? 'check' : ownState.kind === 'failed' ? 'refresh' : ownState.kind === 'downloading' ? 'download' : 'search'} label={ownState.label} caption={ownState.kind === 'failed' && manage ? t('discover.titlePage.retry') : ownState.kind === 'missing' && manage ? t('discover.titlePage.searchNow') : ownState.label} primary onclick={() => (manage && (ownState.kind === 'failed' || ownState.kind === 'missing') ? own.ownRun('search') : own.setTab('library'))} data-testid="hero-library" />
+					<ActionButton icon={getMissing ? 'search' : ownState.kind === 'have' ? 'check' : ownState.kind === 'failed' ? 'refresh' : ownState.kind === 'downloading' ? 'download' : 'search'} label={ownState.label} caption={getMissing ? t('discover.titlePage.getMissing') : ownState.kind === 'failed' && manage ? t('discover.titlePage.retry') : ownState.kind === 'missing' && manage ? t('discover.titlePage.searchNow') : ownState.label} primary={ownState.kind !== 'have' || getMissing} onclick={() => (manage && (getMissing || ownState.kind === 'failed' || ownState.kind === 'missing') ? own.ownRun('search') : own.setTab('library'))} data-testid="hero-library" />
 					{#if manage && ownState.kind !== 'missing'}<WatchLinks titleId={owned.id} />{/if}
-					{#if manage || mayReport || mayHide}<ActionMenu label={t('discover.titlePage.moreActions')} caption={t('discover.titlePage.more')} icon="more" items={titleMenu} />{/if}
-					{#if mayAsk}{@render ask4kButton(d)}{/if}
-					{#if mayAsk && d.kind === 'show' && d.show && !d.neverAdd && askable.length > 0}
+					{#if own.held.length}<ActionButton icon="star" pill label={t('mediafiles.heldBetter.title')} caption={t('mediafiles.filter.better')} onclick={() => (own.heldOpen = true)} data-testid="hero-better-copy" />{/if}
+					<TitleInfoMenu titleId={owned.id} {askers} items={titleMenu} search={ownState.kind !== 'have' && ownState.kind !== 'downloading'} label={t('discover.titlePage.moreActions')} caption={t('discover.titlePage.more')} />
+					{#if mayAsk}{#if oneButton}{@render askCopyButton(d)}{:else}{@render ask4kButton(d)}{/if}{/if}
+					{#if manage && d.neverAdd && (d.kind === 'movie' || d.kind === 'show')}
+						<ActionButton icon="check" pill label={t('discover.titlePage.allowAgainLabel', { name: d.name })} caption={t('discover.titlePage.allowAgain')} disabled={allowing} onclick={() => allowAgain(d)} data-testid="hero-allow-again" />
+					{/if}
+					{#if mayAsk && d.kind === 'show' && d.show && !d.neverAdd && (askable.length > 0 || copyMissing(showCopyLines, d.copies ?? []))}
 						<ActionButton icon="wish" pill label={t('discover.titlePage.askFor', { name: d.name })} caption={t('discover.titlePage.request')} onclick={() => askShow?.open(d.show as LookupShow, kept, complete)} data-testid="hero-ask-seasons" />
 					{/if}
 				{:else if manage && !d.neverAdd}
 					{#if d.kind === 'movie' && d.movie}
-						<ActionButton icon="plus" label={t('discover.titlePage.addToTheLibrary', { name: d.name })} caption={t('discover.titlePage.addToLibrary')} primary onclick={() => addMovie?.open(d.movie as LookupMovie)} />
-						<ActionButton icon="grid" pill={phone} label={t('discover.titleOwned.checkReleases')} caption={phone ? t('library.title.releases') : t('discover.titleOwned.checkReleases')} onclick={() => (checkOpen = true)} data-testid="hero-choose-release" />
+						<ActionButton icon="plus" label={upgrade ? t('discover.titlePage.getBetterCopyOf', { name: d.name }) : t('discover.titlePage.addToTheLibrary', { name: d.name })} caption={upgrade ? t('discover.titlePage.betterCopy') : t('discover.titlePage.addToLibrary')} onclick={() => addMovie?.open(d.movie as LookupMovie, { upgrade })} />
 					{:else if d.kind === 'show' && d.show}
-						<ActionButton icon="plus" label={t('discover.titlePage.addToTheLibrary', { name: d.name })} caption={t('discover.titlePage.addToLibrary')} primary onclick={() => addShow?.open(d.show as LookupShow)} />
+						<ActionButton icon="plus" label={upgrade ? t('discover.titlePage.getBetterCopyOf', { name: d.name }) : t('discover.titlePage.addToTheLibrary', { name: d.name })} caption={upgrade ? t('discover.titlePage.betterCopy') : t('discover.titlePage.addToLibrary')} onclick={() => addShow?.open(d.show as LookupShow, { upgrade })} />
 					{/if}
-				{:else if mayAsk && !d.neverAdd}
+				{:else if manage && d.neverAdd && (d.kind === 'movie' || d.kind === 'show')}
+					<ActionButton icon="check" label={t('discover.titlePage.allowAgainLabel', { name: d.name })} caption={t('discover.titlePage.allowAgain')} primary disabled={allowing} onclick={() => allowAgain(d)} data-testid="hero-allow-again" />
+				{:else if mayAsk && !d.neverAdd && !(ownedOn && d.kind === 'movie')}
 					{#if d.kind === 'movie'}
-						<ActionButton icon="wish" label={d.ask ? t('discover.titlePage.askForToo', { name: d.name }) : t('discover.titlePage.askFor', { name: d.name })} caption={d.ask?.mine ? t('discover.titlePage.requestedCaption') : d.ask ? t('discover.titlePage.requestToo') : t('discover.titlePage.request')} primary disabled={!!d.ask?.mine} onclick={() => askMovieDialog?.open({ tmdb: d.tmdb, name: d.name, year: d.year, ask: d.ask, ask4k: d.ask4k, has4k: d.has4k })} />
-						{@render ask4kButton(d)}
+						<ActionButton icon="wish" label={d.ask ? t('discover.titlePage.askForToo', { name: d.name }) : t('discover.titlePage.askFor', { name: d.name })} caption={d.ask?.mine ? t('discover.titlePage.requestedCaption') : d.ask ? t('discover.titlePage.requestToo') : t('discover.titlePage.request')} primary disabled={!!d.ask?.mine} onclick={() => askMovieDialog?.open({ tmdb: d.tmdb, name: d.name, year: d.year, ask: d.ask, ask4k: d.ask4k, has4k: d.has4k, copies: d.copies, lineAsks: d.lineAsks })} />
+						{#if !oneButton}{@render ask4kButton(d)}{/if}
 					{:else if d.show}
 						<ActionButton icon="wish" label={d.ask ? t('discover.titlePage.askForToo', { name: d.name }) : t('discover.titlePage.askFor', { name: d.name })} caption={d.ask ? t('discover.titlePage.requestToo') : t('discover.titlePage.request')} primary onclick={() => askShow?.open(d.show as LookupShow)} />
 					{/if}
 				{/if}
 				{#if d.kind === 'show' || d.kind === 'movie'}<FollowButton titleId={owned?.id} tmdb={d.tmdb} kind={d.kind} />{/if}
-				{#if mayHide && !owned}<ActionMenu label={t('discover.titlePage.moreActions')} caption={t('discover.titlePage.more')} icon="more" items={[hideItem]} />{/if}
+				{#if !owned && notOwnedMenu.length}<ActionMenu label={t('discover.titlePage.moreActions')} caption={t('discover.titlePage.more')} icon="more" items={notOwnedMenu} />{/if}
 			{/snippet}
 		</TitleHero>
 
+		{#snippet askCopyButton(td: TitleDetails)}
+			{#if td.kind === 'movie' && !td.neverAdd && (td.titleId ?? owned?.id) && td.copies && copyMissing(movieLines, td.copies)}
+				<ActionButton icon="wish" pill label={t('discover.titlePage.askFor', { name: td.name })} caption={t('discover.titlePage.request')} onclick={() => askMovieDialog?.open({ tmdb: td.tmdb, name: td.name, year: td.year, ask: td.ask, ask4k: td.ask4k, inLibrary: true, has4k: td.has4k, copies: td.copies, lineAsks: td.lineAsks })} data-testid="hero-ask-copy" />
+			{/if}
+		{/snippet}
 		{#snippet ask4kButton(td: TitleDetails)}
 			{@const offer = fourKMovies ? fourKOffer({ ...td, titleId: td.titleId ?? owned?.id }) : null}
 			{#if offer}
-				<ActionButton icon="wish" pill label={offer === 'asked' ? t('discover.titlePage.askedFor4k', { name: td.name }) : t('discover.titlePage.askFor4k', { name: td.name })} caption={phone ? '4K' : offer === 'asked' ? t('discover.titlePage.requested4kCaption') : t('discover.titlePage.request4k')} disabled={offer === 'asked'} onclick={() => askMovieDialog?.open({ tmdb: td.tmdb, name: td.name, year: td.year, ask: td.ask, ask4k: td.ask4k, fourKOnly: true, inLibrary: !!(td.titleId ?? owned?.id), has4k: td.has4k })} data-testid="hero-ask-4k" />
+				<ActionButton icon="wish" pill label={offer === 'asked' ? t('discover.titlePage.askedFor4k', { name: td.name }) : t('discover.titlePage.askFor4k', { name: td.name })} caption={phone ? '4K' : offer === 'asked' ? t('discover.titlePage.requested4kCaption') : t('discover.titlePage.request4k')} disabled={offer === 'asked'} onclick={() => askMovieDialog?.open({ tmdb: td.tmdb, name: td.name, year: td.year, ask: td.ask, ask4k: td.ask4k, fourKOnly: true, inLibrary: !!(td.titleId ?? owned?.id), has4k: td.has4k, copies: td.copies, lineAsks: td.lineAsks })} data-testid="hero-ask-4k" />
 			{/if}
 		{/snippet}
 		{#snippet castRow()}
 			{#if d.cast.length}
 				<Shelf title={t('discover.titlePage.castAndCrew')} item="112px" anchor="title-cast" whole onseeall={() => (allCast = true)}>
 					{#each d.cast.slice(0, 12) as p, i (p.name + i)}
-						<PersonCircle name={p.name} role={p.role} image={p.image} href={personHref(p.id)} />
+						<PersonCircle name={p.name} role={crewWord(p.role)} image={p.image} href={personHref(p.id)} />
 					{/each}
 				</Shelf>
 			{/if}
@@ -529,39 +623,34 @@
 		{#snippet factsLine()}
 			{@const parts = heroFacts(d).slice(0, heroFacts(d).length - d.genres.slice(0, d.kind === 'show' ? 2 : 3).length)}
 			<div class="calm-meta">
-				{#each parts as f, i (i)}{#if i}<span class="sep" aria-hidden="true">·</span>{/if}<span>{f}</span>{/each}
-				{#if cert}<span class="sep" aria-hidden="true">·</span><span class="fb cert">{cert}</span>{/if}
-				{#if topScores.length || topTmdb}<span class="sep" aria-hidden="true">·</span><a class="top-scores" href="#ratings" title={t('discover.titlePage.allRatings')}><TitleScores scores={topScores} tmdb={topTmdb} variant="mono" /></a>{/if}
+				{#each parts as f, i (i)}<span class="it">{#if i}<span class="sep" aria-hidden="true">·</span>{/if}<span>{f}</span></span>{/each}
+				{#if cert}<span class="it"><span class="sep" aria-hidden="true">·</span><span class="fb cert">{cert}</span></span>{/if}
+				{#if topScores.length || topTmdb}<a class="top-scores" href="#ratings" title={t('discover.titlePage.allRatings')}><TitleScores scores={topScores} tmdb={topTmdb} variant="mono" /></a>{/if}
 			</div>
+		{/snippet}
+		{#snippet linkLine()}
+			{#if outLinks.length}<ul class="tagchips out-links" data-testid="title-links">{#each outLinks as l (l.name)}<li><a href={l.href} target="_blank" rel="noopener noreferrer">{l.name} ↗</a></li>{/each}</ul>{/if}
 		{/snippet}
 		{#snippet tagLine()}
-			{#if tags.length}<ul class="tagchips quiet" data-testid="title-tags">{#each tags.slice(0, 5) as t (t)}<li>{t}</li>{/each}</ul>{/if}
+			{#if tags.length}<div class="tagrow"><OneRowChips items={tags} testid="title-tags" /></div>{/if}
 		{/snippet}
-		{#snippet ownTabBar()}
-			<div class="own-tabs" role="tablist" data-testid="own-tabs">
-				{#each ownTabs as tab (tab.v)}
-					<button type="button" role="tab" aria-selected={ownTab === tab.v} tabindex={ownTab === tab.v ? 0 : -1} class:on={ownTab === tab.v} onclick={() => own.setTab(tab.v)} onkeydown={(e) => { const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0; if (!d) return; e.preventDefault(); const el = e.currentTarget as HTMLElement; const i = ownTabs.findIndex((x) => x.v === ownTab); const next = ownTabs[(i + d + ownTabs.length) % ownTabs.length]; own.setTab(next.v); requestAnimationFrame(() => el.parentElement?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus()); }}>
-						{tab.label}{#if tab.count}<span class="own-count">{tab.count}</span>{/if}{#if tab.alert}<span class="own-badge" aria-hidden="true">!</span><span class="sr-only">{t('discover.titlePage.needsAttention')}</span>{/if}
-					</button>
-				{/each}
-			</div>
-		{/snippet}
+		{#if d.partial}<p class="details-offline" data-testid="details-offline" role="status"><strong>{metadataDownTitle()}</strong> {metadataDownText()}</p>{/if}
 		{#if !owned && ownedFailed && libraryId}
 			<LoadError hasData={false} message={t('discover.titlePage.couldNotLoadThis2')} onretry={() => libraryId && void own.loadOwned(libraryId)} />
 		{/if}
 		{#if owned}
-			{@render ownTabBar()}
+			<TitleTabs tabs={ownTabs} value={ownTab} onchange={(v) => own.setTab(v)} fallback={own.defaultTab} landing={land} />
 			<NoDownloaderNote kind={owned.no_downloader} {manage} />
 			<TitleLibrary {own} {folders} {rules} />
 			<TitleOwnedSheets {own} />
 		{/if}
 		{#if !(owned && ownTab !== 'overview')}
 		<div class="side" data-testid="title-side">
-			<div class="d-left">{@render factsLine()}{@render story()}{@render tagLine()}</div>
+			<div class="d-left">{@render factsLine()}{@render linkLine()}{@render story()}{@render tagLine()}</div>
 			<dl class="side-credits">
 				{#if makers.length}<div><dt>{madeBy}</dt><dd>{@render names(makers, 2)}</dd></div>{/if}
 				{#if stars.length}<div><dt>{t('discover.titlePage.starring')}</dt><dd>{@render names(stars, 3)}</dd></div>{/if}
-				{#if d.genres.length}<div><dt>{t('discover.titlePage.genres')}</dt><dd>{d.genres.slice(0, 3).join(', ')}</dd></div>{/if}
+				{#if d.genres.length}<div><dt>{t('discover.titlePage.genres')}</dt><dd>{d.genres.slice(0, 3).map((g) => serverWords(g)).join(', ')}</dd></div>{/if}
 				{#if info?.contentNotes.length}<div data-testid="title-content-notes"><dt>{t('discover.titlePage.contains')}</dt><dd>{info.contentNotes.join(', ')}</dd></div>{/if}
 				{#if network}<div><dt>{t('discover.titlePage.network')}</dt><dd>{network}</dd></div>
 				{:else if info?.studios.length}<div><dt>{t('discover.titlePage.studio')}</dt><dd>{info.studios[0]}</dd></div>{/if}
@@ -589,7 +678,7 @@
 					{:else}
 					<article class="atv-card">
 						<h3>{d.name}</h3>
-						<p class="atv-cap">{d.genres.slice(0, 2).join(', ') || (d.kind === 'show' ? t('discover.titlePage.tvShow') : t('discover.titlePage.movie'))}</p>
+						<p class="atv-cap">{d.genres.slice(0, 2).map((g) => serverWords(g)).join(', ') || (d.kind === 'show' ? t('discover.titlePage.tvShow') : t('discover.titlePage.movie'))}</p>
 						{#if d.overview}<p class="atv-text clamp">{d.overview}</p>{/if}
 					</article>
 					{/if}
@@ -601,7 +690,7 @@
 					{/if}
 					{#if awards.length}
 						<article class="atv-card">
-							<h3>{awardBadges[0] ?? t('discover.titlePage.winsCount', { n: awardWins })}</h3>
+							<h3>{awardBadges[0] ? awardWord(awardBadges[0]) : t('discover.titlePage.winsCount', { n: awardWins })}</h3>
 								<dl class="atv-rows">
 									<div><dt>{t('discover.titlePage.wins')}</dt><dd>{awardWins}</dd></div>
 									<div><dt>{t('discover.titlePage.nominations')}</dt><dd>{awards.length - awardWins}</dd></div>
@@ -611,7 +700,6 @@
 				</div>
 				<h3 class="atv-h3">{t('discover.titlePage.information')}</h3>
 				<dl class="atv-grid">{#each atvCols.flatMap((c) => c.rows) as r (r.label)}<div><dt>{r.label}</dt><dd>{r.value}</dd></div>{/each}</dl>
-				<p class="atv-links">{#each outLinks as l, i (l.name)}{#if i}<span class="sep" aria-hidden="true">·</span>{/if}<a href={l.href} target="_blank" rel="noopener noreferrer">{l.name} ↗</a>{/each}</p>
 			</section>
 
 		{/if}
@@ -619,7 +707,7 @@
 		<Sheet bind:open={allCast} title={t('discover.titlePage.castAndCrew')} size="lg">
 			<ul class="all-grid people">
 				{#each d.cast as p, i (p.name + i)}
-					<li><PersonCircle name={p.name} role={p.role} image={p.image} href={personHref(p.id)} /></li>
+					<li><PersonCircle name={p.name} role={crewWord(p.role)} image={p.image} href={personHref(p.id)} /></li>
 				{/each}
 			</ul>
 		</Sheet>
@@ -632,11 +720,11 @@
 {#if manage}
 	{#if details?.movie}<CheckReleasesSheet bind:open={checkOpen} movie={details.movie} {folders} {rules} onpick={checkPicked} />{/if}
 	<AddMovieDialog bind:this={addMovie} {folders} {rules} {gateDefault} loaded={choicesLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_m, t, choose) => void added(t, choose)} />
-	<AddShowDialog bind:this={addShow} {folders} {rules} defaults={showDefaults} loaded={choicesLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_s, t) => added(t)} />
+	<AddShowDialog bind:this={addShow} {folders} {rules} defaults={showDefaults} loaded={choicesLoaded} failed={choicesFailed} onretry={loadAddChoices} onadded={(_s, t, choose) => void added(t, choose)} />
 {/if}
 {#if mayAsk}
-	<AskMovieDialog bind:this={askMovieDialog} onasked={(_m, r) => movieAsked(r)} onrefused={(_m, body) => { if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
-	<AskShowDialog bind:this={askShow} onasked={showAsked} onrefused={(_s, body) => { if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
+	<AskMovieDialog bind:this={askMovieDialog} onasked={(_m, r) => movieAsked(r)} onrefused={(_m, body) => { if (typeof body.server === 'string' && body.server) toasts.push(t('discover.titlePage.alreadyOnServer', { name: details?.name ?? kindWord, server: body.server }), 'info'); else if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
+	<AskShowDialog bind:this={askShow} onasked={showAsked} onrefused={(_s, body) => { if (typeof body.server === 'string' && body.server) toasts.push(t('discover.titlePage.alreadyOnServer', { name: details?.name ?? kindWord, server: body.server }), 'info'); else if (typeof body.title_id === 'number') { toasts.push(t('discover.titlePage.alreadyInLibrary', { name: details?.name ?? kindWord }), 'info'); void goto(to(`/library/${body.title_id}`)); } }} />
 {/if}
 
 <style>
@@ -646,23 +734,19 @@
 	.d-left { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 	.top-scores { display: contents; color: inherit; text-decoration: none; }
 	#ratings { scroll-margin-top: 90px; }
-	.own-tabs { display: flex; gap: 6px; }
-	.own-tabs button { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 40px; padding: 0 14px; border: 0; background: none; color: var(--text-muted); font: 600 14px/1 var(--font-ui); cursor: pointer; }
-	.own-tabs button.on { color: var(--text); }
-	.own-count { color: var(--text-muted); font: 600 12px/1 var(--font-ui); font-variant-numeric: tabular-nums; }
-	.own-tabs { border-bottom: 1px solid var(--line); }
-	.own-tabs button { border-bottom: 2px solid transparent; transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out); }
-	.own-tabs button:hover { color: var(--text); }
-	.own-tabs button.on { border-bottom-color: var(--text); }
-	@keyframes own-pulse { 50% { opacity: .35; } }
 	
-	.own-badge { margin-left: 6px; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--fail); color: #fff; font-size: 11px; }
 	/* Every separator is one fixed 21px lead before its item, and the row is pulled 21px left and clipped there, so a line that wraps never starts with a lone dot. */
+	.details-offline { max-width: 72ch; margin: 0 0 12px; font: 400 14px/1.45 var(--font-ui); color: var(--text-muted); }
+	.details-offline strong { color: var(--text); font-weight: 600; }
 	.calm-meta .sep { flex: none; width: 21px; text-align: center; color: var(--text-faint); }
 	.calm-meta { margin: 0; margin-inline-start: -21px; clip-path: inset(-8px -8px -8px 21px); }
 	.calm-meta > :first-child { margin-inline-start: 21px; }
+	.calm-meta .it { display: inline-flex; align-items: center; white-space: nowrap; }
 	.calm-meta :global(.mono li + li) { margin-left: 0; }
 	.calm-meta :global(.mono li + li::before) { flex: none; width: 16px; margin: 0; text-align: center; }
+	.calm-meta :global(.mono li:first-child::before) { content: '·'; flex: none; width: 21px; margin: 0; text-align: center; color: var(--text-faint); }
+	.calm-meta :global(.mono li) { white-space: nowrap; }
+	.calm-meta :global(.mono .n) { display: none; }
 	.side-credits dt { color: var(--text-muted); font-weight: 500; }
 	.side-credits a { color: inherit; }
 	.side { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 20px 48px; align-items: start; padding-bottom: 8px; }
@@ -670,8 +754,8 @@
 	.side-credits div { display: flex; flex-wrap: wrap; gap: 0 6px; }
 	.side-credits dd { margin: 0; color: var(--text); }
 	@media (max-width: 899px) { .side { grid-template-columns: minmax(0, 1fr); } }
-	.calm-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 0; color: var(--text-muted); font: 500 15.5px/1.4 var(--font-ui); }
-	.d-left .tagchips.quiet { margin-top: -6px; }
+	.calm-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 0; color: var(--text-muted); font: 500 15.5px/1.4 var(--font-ui); height: 1.4em; overflow: hidden; }
+	.d-left .tagrow { margin-top: -6px; min-width: 0; }
 	.atv { position: relative; margin-top: 32px; padding: 32px 0 40px; background: var(--atv-band); box-shadow: 0 0 0 100vmax var(--atv-band); clip-path: inset(0 -100vmax -100vmax -100vmax); --atv-band: color-mix(in srgb, var(--text) 7%, var(--bg)); --atv-card: rgb(255 255 255 / 10%); }
 	:global([data-theme='light']) .atv { --atv-band: color-mix(in srgb, var(--text) 5%, var(--bg)); --atv-card: var(--bg); }
 	.atv-scores :global(.list li) { padding: 0; border-top: 0; font-size: 15px; line-height: 20px; }
@@ -679,7 +763,7 @@
 	.atv-scores :global(.list .v) { color: var(--text-muted); font: 400 15px/20px var(--font-ui); font-variant-numeric: tabular-nums; }
 	.atv-h { margin: 0 0 13px; color: var(--text); font: 700 17px/21px var(--font-ui); }
 	.atv-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
-	.atv-card { min-width: 0; padding: 14px 16px 16px; border-radius: 12px; background: var(--atv-card); }
+	.atv-card { min-width: 0; padding: 14px 16px 16px; border-radius: var(--r-card); background: var(--atv-card); }
 	.atv-card h3 { margin: 0; padding-bottom: 8px; color: var(--text); font: 700 17px/21px var(--font-ui); }
 	.atv-cap { margin: 0; padding-bottom: 5px; color: var(--text-muted); font: 400 11px/14px var(--font-ui); text-transform: uppercase; }
 	.atv-text { margin: 0; color: var(--text-muted); font: 400 15px/20px var(--font-ui); }
@@ -691,15 +775,14 @@
 	.atv-grid dt { color: var(--text); font: 400 12px/16px var(--font-ui); }
 	.atv-grid dd { margin: 0; color: var(--text-muted); font: 400 12px/16px var(--font-ui); overflow-wrap: anywhere; }
 	.atv-h3 { margin: 22px 0 13px; color: var(--text); font: 700 17px/21px var(--font-ui); }
-	.atv-links { display: flex; flex-wrap: wrap; align-items: center; margin: 20px 0 0; color: var(--text-muted); font: 400 12px/16px var(--font-ui); }
-	.atv-links .sep { margin: 0 8px; color: var(--text-faint); }
-	.atv-links a { color: var(--text-muted); text-decoration: none; }
-	/* A 44px-tall hit area over the 16px link line on touch phones. */
-	@media (max-width: 767px) and (pointer: coarse) { .atv-links a { position: relative; } .atv-links a::after { content: ''; position: absolute; inset: -14px 0; } }
-	.atv-links a:hover { color: var(--text); }
+	/* Links out sit under the facts line as small chips; the whole chip is the link, 44px tall on touch phones. */
+	.d-left .out-links { margin-top: -8px; }
+	.tagchips.out-links li { padding: 0; min-height: 28px; color: var(--text-muted); font-size: 12px; }
+	.out-links a { display: inline-flex; align-items: center; min-height: inherit; padding: 0 12px; color: inherit; text-decoration: none; }
+	.tagchips.out-links li:hover { color: var(--text); border-color: var(--text-faint); }
+	@media (max-width: 767px) and (pointer: coarse) { .tagchips.out-links li { min-height: 44px; } }
 	@media (max-width: 899px) { .atv-cards { grid-template-columns: minmax(0, 1fr); } .atv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; } }
-	.tagchips.quiet li { background: none; border: 1px solid var(--line); color: var(--text-muted); font-size: 12px; }
-	.fb { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border-radius: 5px; border: 1.5px solid currentColor; font: 700 11.5px/1 var(--font-ui); letter-spacing: .03em; white-space: nowrap; }
+	.fb { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border-radius: calc(5px * var(--radius-scale, 1)); border: 1.5px solid currentColor; font: 700 11.5px/1 var(--font-ui); letter-spacing: .03em; white-space: nowrap; }
 	.tagchips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-	.tagchips li { display: inline-flex; align-items: center; min-height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; color: var(--text); font: 500 13px/1 var(--font-ui); }
+	.tagchips li { display: inline-flex; align-items: center; min-height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--r-pill); color: var(--text); font: 500 13px/1 var(--font-ui); }
 </style>

@@ -85,7 +85,9 @@ func (h *Handlers) askableAlbums(ctx context.Context, titleID int64, albums []me
 			return nil, err
 		}
 		for _, p := range ps {
-			byMBID[p.SourceIDs["musicbrainz"]] = p
+			if p.Edition() == "" {
+				byMBID[p.SourceIDs["musicbrainz"]] = p
+			}
 		}
 	}
 	out := make([]AskableAlbum, 0, len(albums))
@@ -142,7 +144,7 @@ func (h *Handlers) lookupArtists(w http.ResponseWriter, r *http.Request) {
 		webserver.Fail(w, http.StatusBadRequest, "send ?term=<artist name> or an id such as mbid:5b11f4ce-a62d-471e-81fc-a69a8278c7da")
 		return
 	}
-	if h.KidMax(r) != "" {
+	if h.KidMax(r).NoMusic() {
 		// Music has no age ratings, so a Kid finds none.
 		webserver.WriteJSON(w, http.StatusOK, map[string]any{"artists": []ArtistResult{}, "source": "musicbrainz"})
 		return

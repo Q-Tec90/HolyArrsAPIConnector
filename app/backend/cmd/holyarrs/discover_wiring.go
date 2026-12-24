@@ -12,6 +12,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/health"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/music"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/shows"
 	engine "github.com/HolyArrs/holyarrs/app/backend/internal/suggest"
 )
 
@@ -30,6 +31,10 @@ func (a *handlers) wireExplore() {
 	e.KnownRating = a.knownRating
 	e.LookupRating = a.lookupRating
 	e.QueueCardArt = e.Cards.QueuePool
+	if a.s.MetadataModes != nil {
+		// A Top 10 that was off a moment ago is asked again at once.
+		a.s.MetadataModes.AlsoOnSet(a.serviceTop.ForgetMisses)
+	}
 	e.LookupsOff = func() bool { return a.s.MetadataModes != nil && a.s.MetadataModes.Current() == metadata.ModeOff }
 }
 
@@ -55,9 +60,10 @@ func (a *handlers) StartExplore(ctx context.Context) {
 // newDiscover builds the Explore handlers on this API's cache and glue.
 func (a *handlers) newDiscover() *discover.Handlers {
 	cards := &a.explore.Cards
-	return &discover.Handlers{Deps: discover.Deps{Store: a.s.Store, Metadata: a.s.Metadata, Secrets: a.s.Secrets, TraktBase: a.s.TraktBase, Modes: a.s.MetadataModes,
-		Cache: &a.discover, Explore: &a.explore, KidMax: a.kidMax, UserID: func(r *http.Request) int64 { return a.person(r).UserID }, Actor: actor,
-		PartOn: a.partIsOn, Parts: a.s.Parts, TitleAllowed: a.titleAllowed, LibraryRating: a.libraryRating, KidItems: a.kidItems,
+	return &discover.Handlers{Deps: discover.Deps{Store: a.s.Store, Metadata: a.s.Metadata, Secrets: a.s.Secrets, TraktBase: a.s.TraktBase, Trakt: a.s.Lists.TraktAuth, Modes: a.s.MetadataModes,
+		ShowSource: func(name string) (metadata.ShowProvider, error) { return a.shows.ShowSource(name) },
+		Cache:      &a.discover, Explore: &a.explore, KidMax: a.kidMax, UserID: func(r *http.Request) int64 { return a.person(r).UserID }, Actor: actor,
+		PartOn: a.partIsOn, Parts: a.s.Parts, TitleAllowed: a.titleAllowed, LibraryRating: a.libraryRating, PluginDetails: a.s.PluginDetails, KidItems: a.kidItems,
 		CardFresh: func(ctx context.Context, it metadata.DiscoverItem, titleID int64) (*engine.Fresh, error) {
 			return discover.CardFresh(ctx, a.s.Store, a.explore.Now(), it, titleID)
 		},
@@ -118,6 +124,9 @@ func (a *handlers) suggest() *discover.Suggest {
 		PartOn:     a.partIsOn, KidMax: a.kidMax, UserID: func(r *http.Request) int64 { return a.person(r).UserID },
 		TitleAllowed: a.titleAllowed, TitleView: a.titleView, LibraryPeople: a.libraryPeople,
 		OpenAsk: a.openAsk, OpenShowAsk: a.openShowAsk,
+		LookupShow: func(ctx context.Context, id, source string) (metadata.Show, error) {
+			return shows.New(a.shows.Library).LookupShow(ctx, id, source)
+		},
 	}
 }
 
@@ -159,7 +168,7 @@ func (h trailerHost) Warm(lang string, titles [][2]string) { h.a.warmTitles(lang
 
 // fillTrailerKeys sets trailer_key on Explore cards whose key is kept.
 func (a *handlers) fillTrailerKeys(r *http.Request, items []discover.ItemView) {
-	discover.FillTrailerKeys(r, items, a.kidMax(r) != "", a.warmTitles, a.trailers.KnownKey)
+	discover.FillTrailerKeys(r, items, a.kidMax(r).Max != "", a.warmTitles, a.trailers.KnownKey)
 }
 
 // trailerPassLanguages are the languages the trailer pass fills.

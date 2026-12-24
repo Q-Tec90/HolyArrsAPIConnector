@@ -7,8 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,9 +31,11 @@ const (
 )
 
 var (
-	errOIDCConfig   = errors.New("OIDC configuration is invalid")
-	errOIDCFlow     = errors.New("OIDC sign-in could not be continued")
-	errOIDCProvider = errors.New("OIDC provider did not accept sign-in")
+	errOIDCConfig         = errors.New("OIDC configuration is invalid")
+	errOIDCConfigIssuer   = fmt.Errorf("%w: issuer", errOIDCConfig)
+	errOIDCConfigRedirect = fmt.Errorf("%w: callback address", errOIDCConfig)
+	errOIDCFlow           = errors.New("OIDC sign-in could not be continued")
+	errOIDCProvider       = errors.New("OIDC provider did not accept sign-in")
 )
 
 // OIDCOptions configures one fixed OpenID Connect provider.
@@ -64,6 +67,7 @@ type oidcRuntime struct {
 	discovering       chan struct{}
 	discoveryErr      error
 	discoveryErrUntil time.Time
+	addressRefused    bool // the last discovery was refused a local-network address (settings Test says so)
 	flows             map[string]oidcTransaction
 	results           map[string]oidcResult
 }
@@ -98,7 +102,7 @@ type oidcResult struct {
 func newOIDCRuntime(opt OIDCOptions) (*oidcRuntime, error) {
 	issuer, redirect, err := validateOIDCOptions(opt)
 	if err != nil {
-		return nil, errOIDCConfig
+		return nil, err
 	}
 	client := newOIDCHTTPClient(opt, issuer)
 	ctx, cancel := context.WithCancel(oidc.ClientContext(context.Background(), client))
@@ -150,8 +154,21 @@ func (r *oidcRuntime) discoverProvider(done chan struct{}) {
 		return
 	}
 	discoveryCtx = oidc.ClientContext(discoveryCtx, r.client)
-	provider, err := oidc.NewProvider(discoveryCtx, r.opt.Issuer)
+	issuerNow := r.opt.Issuer
+	provider, err := oidc.NewProvider(discoveryCtx, issuerNow)
+	// Providers differ on a trailing slash (Authelia has none, Authentik has one); accept the other form when only that differs.
+	var mismatch *oidc.IssuerMismatchError
+	if errors.As(err, &mismatch) && strings.TrimSuffix(mismatch.Discovered, "/") == strings.TrimSuffix(issuerNow, "/") {
+		alt := mismatch.Discovered
+		if p2, err2 := oidc.NewProvider(discoveryCtx, alt); err2 == nil {
+			provider, err, issuerNow = p2, nil, alt
+		}
+	}
 	if err != nil {
+		logOIDCDiscoveryFailure(time.Now(), err)
+		r.mu.Lock()
+		r.addressRefused = errors.Is(err, outbound.ErrAddressRefused) && !errors.Is(err, outbound.ErrMetadataRefused)
+		r.mu.Unlock()
 		r.finishDiscovery(done, errOIDCProvider, nil, nil)
 		return
 	}
@@ -162,7 +179,7 @@ func (r *oidcRuntime) discoverProvider(done chan struct{}) {
 		JWKSURI               string `json:"jwks_uri"`
 		UserInfo              string `json:"userinfo_endpoint"`
 	}
-	if provider.Claims(&metadata) != nil || metadata.Issuer != r.opt.Issuer ||
+	if provider.Claims(&metadata) != nil || metadata.Issuer != issuerNow ||
 		!oidcEndpointAllowed(r.issuer, metadata.AuthorizationEndpoint) ||
 		!oidcEndpointAllowed(r.issuer, metadata.TokenEndpoint) ||
 		!oidcEndpointAllowed(r.issuer, metadata.JWKSURI) {
@@ -202,26 +219,29 @@ func (r *oidcRuntime) finishDiscovery(done chan struct{}, err error, oauth *oaut
 }
 
 func validateOIDCOptions(opt OIDCOptions) (*url.URL, *url.URL, error) {
-	if strings.TrimSpace(opt.Issuer) != opt.Issuer || strings.TrimSpace(opt.ClientID) == "" || opt.ClientID != strings.TrimSpace(opt.ClientID) ||
-		strings.TrimSpace(opt.RedirectURL) != opt.RedirectURL || len(opt.Issuer) > 1000 || len(opt.ClientID) > 1000 ||
-		len(opt.ClientSecret) > 4096 || len(opt.RedirectURL) > 2000 {
-		return nil, nil, errOIDCConfig
+	if strings.TrimSpace(opt.Issuer) != opt.Issuer || len(opt.Issuer) > 1000 {
+		return nil, nil, errOIDCConfigIssuer
 	}
 	issuer, err := url.Parse(opt.Issuer)
-	if err != nil || issuer.Host == "" || issuer.User != nil || issuer.RawQuery != "" || issuer.Fragment != "" {
-		return nil, nil, errOIDCConfig
+	if err != nil || issuer.Host == "" || issuer.User != nil || issuer.RawQuery != "" || issuer.Fragment != "" ||
+		!oidcURLSchemeAllowed(issuer, opt.AllowLoopbackHTTP) {
+		return nil, nil, errOIDCConfigIssuer
+	}
+	if strings.TrimSpace(opt.RedirectURL) != opt.RedirectURL || len(opt.RedirectURL) > 2000 {
+		return nil, nil, errOIDCConfigRedirect
 	}
 	redirect, err := url.Parse(opt.RedirectURL)
 	if err != nil || redirect.Host == "" || redirect.User != nil || redirect.RawQuery != "" || redirect.Fragment != "" || redirect.RawPath != "" ||
 		!strings.HasSuffix(redirect.Path, "/api/v1/auth/oidc/callback") {
-		return nil, nil, errOIDCConfig
+		return nil, nil, errOIDCConfigRedirect
 	}
 	base := strings.TrimSuffix(redirect.Path, "/api/v1/auth/oidc/callback")
 	cleanBase, err := webserver.CleanURLBase(base)
-	if err != nil || cleanBase != base {
-		return nil, nil, errOIDCConfig
+	if err != nil || cleanBase != base || !oidcURLSchemeAllowed(redirect, opt.AllowLoopbackHTTP) {
+		return nil, nil, errOIDCConfigRedirect
 	}
-	if !oidcURLSchemeAllowed(issuer, opt.AllowLoopbackHTTP) || !oidcURLSchemeAllowed(redirect, opt.AllowLoopbackHTTP) {
+	if strings.TrimSpace(opt.ClientID) == "" || opt.ClientID != strings.TrimSpace(opt.ClientID) ||
+		len(opt.ClientID) > 1000 || len(opt.ClientSecret) > 4096 {
 		return nil, nil, errOIDCConfig
 	}
 	return issuer, redirect, nil
@@ -323,15 +343,21 @@ func (r *oidcRuntime) begin(ctx context.Context, now time.Time, ip string, userI
 }
 
 func (r *oidcRuntime) takeTransaction(now time.Time, states []string, browser string) (oidcTransaction, error) {
-	if len(states) != 1 || states[0] == "" || browser == "" {
-		return oidcTransaction{}, errOIDCFlow
+	if len(states) != 1 || states[0] == "" {
+		return oidcTransaction{}, errOIDCNoState
+	}
+	if browser == "" {
+		return oidcTransaction{}, errOIDCNoCookie
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.clean(now)
 	tx, ok := r.flows[states[0]]
-	if !ok || subtle.ConstantTimeCompare([]byte(tx.cookie), []byte(sum(browser))) != 1 || !now.Before(tx.expires) {
-		return oidcTransaction{}, errOIDCFlow
+	if !ok || !now.Before(tx.expires) {
+		return oidcTransaction{}, errOIDCUnknown
+	}
+	if subtle.ConstantTimeCompare([]byte(tx.cookie), []byte(sum(browser))) != 1 {
+		return oidcTransaction{}, errOIDCCookie
 	}
 	delete(r.flows, states[0])
 	return tx, nil
@@ -348,35 +374,41 @@ func (r *oidcRuntime) exchange(ctx context.Context, code string, tx oidcTransact
 	case r.provider <- struct{}{}:
 		defer func() { <-r.provider }()
 	case <-ctx.Done():
-		return oidcClaims{}, errOIDCProvider
+		return oidcClaims{}, oidcFailure("gave up waiting for a free slot to the provider (it is busy, or the browser left)")
 	}
 	tok, err := r.oauth.Exchange(ctx, code, oauth2.VerifierOption(tx.pkce))
 	if err != nil {
-		// The one cause the owner can fix in Settings; the provider's own text is not logged.
-		if re := (*oauth2.RetrieveError)(nil); errors.As(err, &re) && re.ErrorCode == "invalid_client" {
-			log.Print("auth: single sign-on: the provider refused HolyArrs's client id or secret; check them in Settings > Sign-in")
-		}
-		return oidcClaims{}, errOIDCProvider
+		return oidcClaims{}, oidcFailure(oidcTokenFailure(err, code, r.opt.ClientSecret, tx.pkce))
 	}
 	raw, ok := tok.Extra("id_token").(string)
 	if !ok || raw == "" {
-		return oidcClaims{}, errOIDCProvider
+		return oidcClaims{}, oidcFailure("the token endpoint sent no ID token; check that the openid scope is allowed for HolyArrs")
 	}
 	id, err := r.verifier.Verify(ctx, raw)
-	if err != nil || id.Issuer != r.opt.Issuer || len(id.Audience) == 0 ||
-		id.Subject == "" || !ssoText(id.Subject, 255) || subtle.ConstantTimeCompare([]byte(id.Nonce), []byte(tx.nonce)) != 1 {
-		return oidcClaims{}, errOIDCProvider
+	if err != nil {
+		return oidcClaims{}, oidcFailure(oidcIDTokenFailure(err, raw))
+	}
+	switch {
+	case !sameIssuer(id.Issuer, r.opt.Issuer):
+		return oidcClaims{}, oidcFailure("the ID token's issuer " + oidcProviderText(id.Issuer) + " is not the issuer set in HolyArrs")
+	case len(id.Audience) == 0:
+		return oidcClaims{}, oidcFailure("the ID token has no audience")
+	case id.Subject == "" || !ssoText(id.Subject, 255):
+		return oidcClaims{}, oidcFailure("the ID token has no usable subject (sub)")
+	case subtle.ConstantTimeCompare([]byte(id.Nonce), []byte(tx.nonce)) != 1:
+		return oidcClaims{}, oidcFailure("the ID token's nonce is not the one HolyArrs sent")
 	}
 	var extra struct {
 		AZP               string `json:"azp"`
 		Name              string `json:"name"`
 		PreferredUsername string `json:"preferred_username"`
+		Email             string `json:"email"`
 		AuthTime          int64  `json:"auth_time"`
 	}
 	if id.Claims(&extra) != nil ||
 		extra.AZP != "" && extra.AZP != r.opt.ClientID ||
 		len(id.Audience) > 1 && extra.AZP != r.opt.ClientID {
-		return oidcClaims{}, errOIDCProvider
+		return oidcClaims{}, oidcFailure("the ID token could not be read, or was made for another client (azp)")
 	}
 	var all map[string]any
 	_ = id.Claims(&all)
@@ -394,6 +426,11 @@ func (r *oidcRuntime) exchange(ctx context.Context, code string, tx oidcTransact
 	}
 	if role == "" {
 		role = groupRole(r.opt.GroupsClaim, r.opt.GroupRoles, info)
+	}
+	// Providers with no name claims at all (Cloudflare Access PIN and
+	// passkey logins) still send a readable, unique email.
+	if !ssoText(display, 200) {
+		display = strings.TrimSpace(extra.Email)
 	}
 	if !ssoText(display, 200) {
 		display = "oidc-user"
@@ -556,6 +593,10 @@ func (a *Auth) oidcStart(w http.ResponseWriter, r *http.Request, linking bool) {
 			return
 		}
 	}
+	if !a.oidcOnRedirectOrigin(r, o) {
+		writeJSON(w, http.StatusOK, oidcElsewhere(o, linking, body.Fresh))
+		return
+	}
 	if !a.ssoAttempt(w, r) {
 		return
 	}
@@ -575,12 +616,25 @@ func (a *Auth) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	o := a.ssoNow().oidc // read once: a settings save may swap it
 	if o == nil {
+		logOIDCRefusal(a.now(), "single sign-on is not set up")
 		fail(w, http.StatusBadRequest, "OIDC callback was not accepted")
 		return
 	}
-	if !a.oidcCallbackTrusted(r, o) {
+	// The browser that came back is not the one that started (a home-screen
+	// app, an in-app browser, another address), or it took too long: a person
+	// lands on the sign-in page with a plain message. Scripts and API clients
+	// keep the bare 400, and neither answer says which check failed.
+	refused := func(why string) {
+		logOIDCRefusal(a.now(), why)
 		a.setOIDCCookie(w, o, "", -1)
+		if oidcBrowserNavigation(r) {
+			http.Redirect(w, r, "/login?sso=elsewhere", http.StatusSeeOther)
+			return
+		}
 		fail(w, http.StatusBadRequest, "OIDC callback was not accepted")
+	}
+	if !a.oidcCallbackTrusted(r, o) {
+		refused("host or path differs from the redirect URL")
 		return
 	}
 	ck, _ := r.Cookie(oidcCookieName)
@@ -590,31 +644,43 @@ func (a *Auth) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	tx, err := o.takeTransaction(a.now(), r.URL.Query()["state"], browser)
 	if err != nil {
-		a.setOIDCCookie(w, o, "", -1)
-		fail(w, http.StatusBadRequest, "OIDC callback was not accepted")
+		why := "sign-in could not be continued"
+		if re := (*oidcRefusal)(nil); errors.As(err, &re) {
+			why = re.why
+		}
+		refused(why)
 		return
 	}
 	// From here the browser came back from the provider: failures go back to
 	// the sign-in page with a plain message, never a bare error with the code
 	// still in the address bar.
-	failed := func() {
+	failed := func(why string) {
+		logOIDCFailure(a.now(), why)
 		a.setOIDCCookie(w, o, "", -1)
-		http.Redirect(w, r, webserver.URLBaseFrom(r.Context())+"/login?sso=failed", http.StatusSeeOther)
+		http.Redirect(w, r, "/login?sso=failed", http.StatusSeeOther)
 	}
 	query := r.URL.Query()
 	codes, providerErrors := query["code"], query["error"]
-	if len(codes) != 1 || codes[0] == "" || len(providerErrors) != 0 {
-		failed()
+	if len(providerErrors) != 0 {
+		failed(oidcAnswerFailure(providerErrors[0], query.Get("error_description"), query.Get("state")))
+		return
+	}
+	if len(codes) != 1 || codes[0] == "" {
+		failed("the provider sent no code, or more than one")
 		return
 	}
 	claims, err := o.exchange(r.Context(), codes[0], tx)
 	if err != nil {
-		failed()
+		why := "the provider did not accept the sign-in"
+		if f := oidcFailure(""); errors.As(err, &f) {
+			why = string(f)
+		}
+		failed(why)
 		return
 	}
 	resultCookie, err := o.saveResult(a.now(), claims, tx)
 	if err != nil {
-		failed()
+		failed("too many sign-ins are waiting to finish; wait five minutes and try again")
 		return
 	}
 	a.setOIDCCookie(w, o, resultCookie, int(oidcFlowLife.Seconds()))
@@ -622,8 +688,7 @@ func (a *Auth) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	if tx.userID != 0 {
 		to = "/account?sso=finish"
 	}
-	// Under a URL base the pages live below it too.
-	http.Redirect(w, r, webserver.URLBaseFrom(r.Context())+to, http.StatusSeeOther)
+	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
 func (a *Auth) oidcFinish(w http.ResponseWriter, r *http.Request, linking bool) {
@@ -680,13 +745,7 @@ func (a *Auth) oidcFinish(w http.ResponseWriter, r *http.Request, linking bool) 
 }
 
 func (a *Auth) oidcCallbackTrusted(r *http.Request, o *oidcRuntime) bool {
-	scheme := "http"
-	if r.TLS != nil || a.behindHTTPS(r) {
-		scheme = "https"
-	}
-	host := &url.URL{Scheme: scheme, Host: r.Host}
-	return strings.EqualFold(scheme, o.redirect.Scheme) && oidcOriginHost(host) == oidcOriginHost(o.redirect) &&
-		webserver.URLBaseFrom(r.Context())+r.URL.Path == o.redirect.Path
+	return a.oidcOnRedirectOrigin(r, o) && webserver.URLBaseFrom(r.Context())+r.URL.Path == o.redirect.Path
 }
 
 func (a *Auth) setOIDCCookie(w http.ResponseWriter, o *oidcRuntime, value string, maxAge int) {
@@ -703,4 +762,12 @@ func (a *Auth) setOIDCCookie(w http.ResponseWriter, o *oidcRuntime, value string
 func oidcPrivate(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+}
+
+// refusedLocalAddress reports that the last discovery failed because the
+// issuer resolves to a local-network address the settings do not allow.
+func (r *oidcRuntime) refusedLocalAddress() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.addressRefused
 }

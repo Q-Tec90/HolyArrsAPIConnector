@@ -77,7 +77,7 @@ func newMoveLabWith(t *testing.T, change func(radarr, bazarr, seerr *Snapshot)) 
 		Indexers:        []Provider{{Name: "Nyaa", Kind: "Torznab", Enabled: true, Priority: 25, Settings: map[string]any{"baseUrl": "http://prowlarr:9696/1/"}, NeedsReentry: []string{"apiKey"}}},
 		DownloadClients: []Provider{{Name: "qBit", Kind: "QBittorrent", Enabled: true, Priority: 1, Settings: map[string]any{"host": "qbit", "port": int64(8080), "username": "admin"}, NeedsReentry: []string{"password"}}},
 		Notifications: []Provider{{Name: "Discord", Kind: "Discord", Enabled: true, NeedsReentry: []string{"webHookUrl"}},
-			{Name: "Tele", Kind: "Telegram", Enabled: true, Settings: map[string]any{"chatId": "@holyarrs_news"}, NeedsReentry: []string{"botToken"}},
+			{Name: "Tele", Kind: "Telegram", Enabled: true, Settings: map[string]any{"chatId": "@holyarrs_news", "topicId": int64(9)}, NeedsReentry: []string{"botToken"}},
 			{Name: "Ntfy", Kind: "Ntfy", Enabled: true, Settings: map[string]any{"serverUrl": "https://ntfy.example.com", "link.onGrab": true, "link.onDownload": true, "link.onHealthIssue": false}, NeedsReentry: []string{"topics"}}},
 		Naming: map[string]any{"renameMovies": false, "standardMovieFormat": "{Movie Title} ({Release Year}) {Quality Full}"},
 	}
@@ -276,7 +276,7 @@ func TestMoveAppliesOnceAndUndoes(t *testing.T) {
 	if n := l.count(t, "SELECT count(*) FROM alerts WHERE enabled = 0 AND kind = 'discord'"); n != 1 {
 		t.Fatal("alert not off")
 	}
-	if n := l.count(t, "SELECT count(*) FROM alerts WHERE enabled = 0 AND kind = 'telegram' AND chat_id = '@holyarrs_news'"); n != 1 {
+	if n := l.count(t, "SELECT count(*) FROM alerts WHERE enabled = 0 AND kind = 'telegram' AND chat_id = '@holyarrs_news' AND thread_id = '9'"); n != 1 {
 		t.Fatal("telegram alert not off with its chat")
 	}
 	if n := l.count(t, `SELECT count(*) FROM alerts WHERE enabled = 0 AND kind = 'ntfy' AND server_url = 'https://ntfy.example.com' AND moments = '["grab","import"]'`); n != 1 {
@@ -296,7 +296,7 @@ func TestMoveAppliesOnceAndUndoes(t *testing.T) {
 		t.Fatal("never add")
 	}
 	ns, _ := mediafiles.ReadNaming(context.Background(), l.st.Read())
-	if ns.RenameOnImport || ns.FilePattern != "{title} ({year}) {quality}" {
+	if ns.RenameOnImport || ns.FilePattern != "{title} ({year}) {quality_full}" {
 		t.Fatalf("naming %+v", ns)
 	}
 	if langs := subtitles.ReadSettings(context.Background(), l.st.Read()).Languages; len(langs) != 2 || langs[1].Language != "es" {
@@ -610,7 +610,7 @@ func TestMoveOutsideLists(t *testing.T) {
 		t.Fatal("the watchlist did not come over paused")
 	}
 	next := strings.Join(mv.Report.Next, "\n")
-	if !strings.Contains(next, "Outside lists come over paused") || !strings.Contains(next, "Add your Trakt key under Settings > Outside lists") {
+	if !strings.Contains(next, "Outside lists come over paused") || !strings.Contains(next, "Add your Trakt key under Settings › Lists & Tracking") {
 		t.Fatalf("next %v", mv.Report.Next)
 	}
 	again := l.move(t, Choices{})

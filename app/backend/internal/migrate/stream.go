@@ -67,6 +67,10 @@ func (c *apiClient) stream(ctx context.Context, path string, q url.Values, each 
 		if pe := parent.Err(); pe != nil {
 			return pe
 		}
+		// The connection broke mid-answer: not the app's JSON at fault.
+		if g.cut {
+			return fmt.Errorf("%w: the answer was cut off", ErrUnreachable)
+		}
 		var se *json.SyntaxError
 		var te *json.UnmarshalTypeError
 		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || errors.As(err, &se) || errors.As(err, &te) {
@@ -129,6 +133,7 @@ type guardReader struct {
 	maxDepth   int
 	inStr, esc bool
 	err        error
+	cut        bool // the body read failed before its end
 	progress   func()
 }
 
@@ -137,6 +142,9 @@ func (g *guardReader) Read(p []byte) (int, error) {
 		return 0, g.err
 	}
 	n, err := g.r.Read(p)
+	if err != nil && err != io.EOF {
+		g.cut = true
+	}
 	if n > 0 && g.progress != nil {
 		g.progress()
 	}
@@ -226,16 +234,17 @@ func (s *slimSeasons) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// slimFile is a movie's file: its name and recorded quality.
+// slimFile is a movie's file: its name, recorded quality and the release
+// it came from (scene name and group).
 type slimFile struct {
-	ID, RelativePath, Quality any
-	ok                        bool
+	ID, RelativePath, Quality, SceneName, ReleaseGroup any
+	ok                                                 bool
 }
 
 func (f *slimFile) UnmarshalJSON(b []byte) error {
-	var v struct{ ID, RelativePath, Quality any }
+	var v struct{ ID, RelativePath, Quality, SceneName, ReleaseGroup any }
 	if decodeNumbers(b, &v) == nil {
-		f.ID, f.RelativePath, f.Quality, f.ok = v.ID, v.RelativePath, v.Quality, true
+		f.ID, f.RelativePath, f.Quality, f.SceneName, f.ReleaseGroup, f.ok = v.ID, v.RelativePath, v.Quality, v.SceneName, v.ReleaseGroup, true
 	}
 	return nil
 }
@@ -264,7 +273,14 @@ func (t *slimTitle) row() map[string]any {
 		m["seasons"] = ss
 	}
 	if t.MovieFile != nil && t.MovieFile.ok {
-		m["moviefile"] = map[string]any{"id": t.MovieFile.ID, "relativepath": t.MovieFile.RelativePath, "quality": t.MovieFile.Quality}
+		f := map[string]any{"id": t.MovieFile.ID, "relativepath": t.MovieFile.RelativePath, "quality": t.MovieFile.Quality}
+		if t.MovieFile.SceneName != nil {
+			f["scenename"] = t.MovieFile.SceneName
+		}
+		if t.MovieFile.ReleaseGroup != nil {
+			f["releasegroup"] = t.MovieFile.ReleaseGroup
+		}
+		m["moviefile"] = f
 	}
 	return m
 }
@@ -305,7 +321,7 @@ func decodeNumbers(b []byte, v any) error {
 // file and episode lists; an episode is kept when it has a file or is
 // switched off.
 func keepEpisodeFile(m map[string]any) map[string]any {
-	return pick(m, []string{"id", "relativepath", "quality"})
+	return pick(m, []string{"id", "relativepath", "quality", "scenename", "releasegroup"})
 }
 
 func keepEpisode(m map[string]any) map[string]any {

@@ -12,7 +12,7 @@ func TestSlotTransitionsAllowed(t *testing.T) {
 		{SlotHeld, SlotChosen},
 		{SlotChosen, SlotDownloading}, {SlotChosen, SlotWanted}, {SlotChosen, SlotNeedsADecision},
 		{SlotDownloading, SlotStalled}, {SlotDownloading, SlotFailed}, {SlotDownloading, SlotImporting},
-		{SlotStalled, SlotDownloading}, {SlotStalled, SlotSearching}, {SlotStalled, SlotFailed}, {SlotSearching, SlotNeedsADecision},
+		{SlotStalled, SlotDownloading}, {SlotStalled, SlotSearching}, {SlotStalled, SlotFailed}, {SlotSearching, SlotNeedsADecision}, {SlotSearching, SlotStalled}, {SlotChosen, SlotStalled},
 		{SlotFailed, SlotSearching}, {SlotFailed, SlotNeedsADecision},
 		{SlotImporting, SlotNeedsADecision}, {SlotImporting, SlotRejected}, {SlotImporting, SlotInLibrary},
 		{SlotNeedsADecision, SlotImporting}, {SlotNeedsADecision, SlotWanted},
@@ -27,9 +27,11 @@ func TestSlotTransitionsAllowed(t *testing.T) {
 		{SlotInLibrary, SlotSearching},
 		// Stage 4.1: removed by hand without a new search; a person decides.
 		{SlotFailed, SlotWanted}, {SlotFailed, SlotBetterWanted},
-		{SlotNeedsADecision, SlotSearching}, {SlotNeedsADecision, SlotChosen}, {SlotNeedsADecision, SlotBetterWanted},
+		{SlotNeedsADecision, SlotSearching}, {SlotNeedsADecision, SlotChosen}, {SlotNeedsADecision, SlotBetterWanted}, {SlotNeedsADecision, SlotInLibrary},
 		// Stage 4.2.1: a pack that did not hold an episode.
 		{SlotImporting, SlotWanted}, {SlotImporting, SlotBetterWanted},
+		// A hand search for a copy gone from disk that found nothing.
+		{SlotSearching, SlotInLibrary},
 	}
 	allowed := map[[2]SlotState]bool{}
 	for _, m := range moves {

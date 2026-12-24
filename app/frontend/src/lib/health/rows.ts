@@ -23,6 +23,8 @@ export interface StatusRow {
 	// Settings page that fixes the problem.
 	fix?: string;
 	check?: CheckAction;
+	// The folder of a no-hardlink warning, for "Copying is expected".
+	copies?: number;
 	// Job rows only: when it last ran, when it runs next and how the last run ended.
 	lastRun?: string;
 	nextRun?: string;
@@ -43,6 +45,8 @@ export interface StatusInput {
 	alerts?: AlertView[] | null;
 	// Null or missing while the answer is not in.
 	metadataUp?: boolean | null;
+	// The server is down, and movie and show lookups go on with the owner's own TMDB key.
+	metadataOwnKey?: boolean;
 	metadataAt?: string;
 	now?: number;
 }
@@ -84,7 +88,8 @@ const checkFix: Record<string, string> = {
 	save_folder: '/settings/downloaders',
 	no_downloader: '/settings/downloaders',
 	same_downloader: '/settings/downloaders',
-	people_check: '/settings/media-servers'
+	people_check: '/settings/media-servers',
+	plugin_import_check: '/add-ons'
 };
 const checkName: Record<string, string> = {
 	get library_folder() { return t('health.check.folder'); },
@@ -97,7 +102,8 @@ const checkName: Record<string, string> = {
 	get clear_waiting() { return t('health.check.clearWaiting'); },
 	get save_folder() { return t('health.check.saveFolder'); },
 	get same_downloader() { return t('health.check.sameDownloader'); },
-	get people_check() { return t('health.check.peopleCheck'); }
+	get people_check() { return t('health.check.peopleCheck'); },
+	get plugin_import_check() { return t('health.check.pluginImportCheck'); }
 };
 
 // The server's own steps need a shell, so say what a container screen can do.
@@ -182,6 +188,13 @@ export function jobTone(s: ScheduleRow, now = Date.now()): { tone: Tone; word: s
 	return { tone: 'ok', word: t('health.result.ok'), reason: seen.why ? skipWords(s.kind, seen.why) : '' };
 }
 
+// sameDownloaderWhy: when the twins are fenced but still share a category,
+// the server names it in quotes, so say which one to change.
+function sameDownloaderWhy(c: HealthCheck): string {
+	const shared = /both use the category "([^"]*)"/.exec(c.message || '');
+	return shared ? t('health.check.sameDownloaderShared', { app: c.subject, category: shared[1] }) : t('health.check.sameDownloaderWhy', { app: c.subject });
+}
+
 const downloaderChecks = new Set(['save_folder', 'no_downloader', 'same_downloader']);
 
 // One pass per kind of input, so group order is set later by groupRows.
@@ -211,10 +224,12 @@ export function buildRows(i: StatusInput): StatusRow[] {
 			name: checkTitle(c),
 			tone,
 			word: tone === 'ok' ? t('health.word.working') : tone === 'wait' ? t('health.state.warning') : t('health.word.broken'),
-			reason: c.kind === 'config_folder' && c.state !== 'ok' ? t('health.check.configSteps') : c.kind === 'save_folder' && c.state !== 'ok' ? t('health.check.saveFolderWhy', { app: c.subject }) : c.kind === 'no_downloader' && c.state !== 'ok' ? t(c.subject === 'usenet' ? 'health.check.noUsenetDl' : 'health.check.noTorrentDl') : c.kind === 'same_downloader' && c.state !== 'ok' ? t('health.check.sameDownloaderWhy', { app: c.subject }) : c.key === 'backups:key' && c.state === 'ok' && c.message ? keyKitNote(c.message) : c.message,
+			reason: c.kind === 'config_folder' && c.state !== 'ok' ? t('health.check.configSteps') : c.kind === 'save_folder' && c.state !== 'ok' ? t('health.check.saveFolderWhy', { app: c.subject }) : c.kind === 'no_downloader' && c.state !== 'ok' ? t(c.subject === 'usenet' ? 'health.check.noUsenetDl' : 'health.check.noTorrentDl') : c.kind === 'same_downloader' && c.state !== 'ok' ? sameDownloaderWhy(c) : c.key === 'backups:key' && c.state === 'ok' && c.message ? keyKitNote(c.message) : serverWords(c.message),
 			at: c.checked_at || c.since,
 			fix: checkFix[c.kind] || undefined,
-			check: { kind: 'checks' }
+			check: { kind: 'checks' },
+			// A folder check only warns for no hardlinks; its other problems are errors.
+			copies: c.kind === 'library_folder' && c.state === 'warning' ? (linkId(c.key) ?? undefined) : undefined
 		});
 	}
 	for (const l of i.lists ?? []) {
@@ -234,14 +249,16 @@ export function buildRows(i: StatusInput): StatusRow[] {
 	if (i.metadataUp != null) {
 		const m = i.metadataUp
 			? { tone: 'ok' as const, word: t('health.word.working'), reason: '' }
-			: { tone: 'fail' as const, word: t('health.word.broken'), reason: t('health.metadata.down') };
+			: i.metadataOwnKey
+				? { tone: 'wait' as const, word: t('health.state.warning'), reason: t('health.metadata.ownKey') }
+				: { tone: 'fail' as const, word: t('health.word.broken'), reason: t('health.metadata.down') };
 		rows.push({ group: 'metadata', key: 'metadata', name: t('health.metadata.name'), at: i.metadataAt, ...m });
 	}
 	for (const s of i.schedules ?? []) {
 		rows.push({
 			group: 'jobs',
 			key: `job:${s.kind}`,
-			name: s.label,
+			name: serverWords(s.label),
 			...jobTone(s, i.now),
 			at: s.last_job_ended || s.last_run,
 			lastRun: lastSeen(s).at,
@@ -303,7 +320,7 @@ export function stopped(r: Pick<StatusRow, 'word'>): boolean {
 function checkTitle(c: Pick<HealthCheck, 'kind' | 'subject'>): string {
 	const n = checkName[c.kind];
 	if (c.kind === 'no_downloader') return c.subject === 'usenet' ? t('health.check.usenetDl') : t('health.check.torrentDl');
-	if (!c.subject || c.subject === n || c.kind === 'waiting_downloads' || c.kind === 'clear_waiting' || c.kind.startsWith('config_')) return n;
+	if (!c.subject || c.subject === n || (c.kind === 'backups' && c.subject === 'Backups') || c.kind === 'waiting_downloads' || c.kind === 'clear_waiting' || c.kind.startsWith('config_')) return n;
 	return c.kind === 'update' ? c.subject : `${n} ${c.subject}`;
 }
 

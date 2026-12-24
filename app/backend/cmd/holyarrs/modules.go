@@ -33,7 +33,7 @@ func (a *handlers) ModuleRoutes(rt *webserver.Router) {
 func (a *handlers) sourceHandlers() *sources.Handlers {
 	a.sourceOnce.Do(func() {
 		h := &sources.Handlers{Store: a.s.Store, Vault: a.s.Secrets, Search: a.searcher, Bridges: a.s.Bridges, Queue: a.s.Queue,
-			Catalog: libraryCatalog{a}, OldApps: oldApps{a}, PartOn: a.partIsOn}
+			Catalog: libraryCatalog{a}, OldApps: oldApps{a}, Metadata: a.s.Metadata, PartOn: a.partIsOn}
 		if a.s.Live != nil {
 			h.Live = a.s.Live
 		}
@@ -206,6 +206,9 @@ func (a *handlers) holding() *mediafiles.HoldingHandlers {
 		HeldCount: a.s.Library.HeldCount,
 		RestoreHeld: func(ctx context.Context, ids []int64, how string, by domain.Actor) (any, []int64, error) {
 			return a.s.Library.RestoreHeld(ctx, ids, how, by)
+		},
+		DeleteHeld: func(ctx context.Context, ids []int64, by domain.Actor) (any, error) {
+			return a.s.Library.DeleteHeld(ctx, ids, by)
 		},
 		QueueRescan: func(ctx context.Context, by domain.Actor) (int64, error) {
 			id, _, err := a.s.Queue.Enqueue(ctx, library.KindRescan, nil, nil, library.KindRescan, by)

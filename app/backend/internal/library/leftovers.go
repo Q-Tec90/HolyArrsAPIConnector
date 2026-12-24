@@ -58,6 +58,10 @@ func (s *Service) Leftovers(ctx context.Context, titleID int64) ([]LeftoverView,
 		v := LeftoverView{FileID: f.ID, RelativePath: f.RelativePath, Size: f.Size, Resolution: f.Quality.Resolution, Dismissed: f.LeftoverDismissed, Reason: "episode_not_listed"}
 		if f.LeftoverReason != nil && *f.LeftoverReason != "" {
 			v.Reason = *f.LeftoverReason
+		} else if f.Origin == "found" && movieExtraIn(path.Dir(f.RelativePath), path.Base(f.RelativePath)) {
+			// An extra beside a movie (a trailer) noted before extras had
+			// their own reason: no episode is missing it.
+			v.Reason = "extra"
 		}
 		if f.Origin != "found" {
 			v.Reason = "episode_not_listed"
@@ -82,7 +86,7 @@ func (s *Service) Leftovers(ctx context.Context, titleID int64) ([]LeftoverView,
 					return nil, err
 				}
 			}
-			v.Guess = guessByName(path.Base(f.RelativePath), eps, append([]string{t.Name, strings.Split(f.RelativePath, "/")[0]}, t.Aliases...)...)
+			v.Guess = guessByName(path.Base(f.RelativePath), eps, append([]string{t.Name, t.SearchName(), strings.Split(f.RelativePath, "/")[0]}, t.Aliases...)...)
 		case p.Show != nil && len(p.Show.Seasons) == 1 && len(p.Show.Episodes) > 0:
 			v.Guess = &LeftoverGuess{Season: p.Show.Seasons[0], Episodes: append([]int{}, p.Show.Episodes...)}
 		}
@@ -285,6 +289,15 @@ func (s *Service) matchEpisodesTx(ctx context.Context, tx *sql.Tx, f mediafiles.
 			}
 		}
 		if sl.FileID != nil && *sl.FileID != f.ID {
+			freed, err := mediafiles.UnlinkMissingTx(ctx, tx, *sl.FileID, s.now(), by)
+			if err != nil {
+				return err
+			}
+			if freed {
+				sl.FileID = nil
+			}
+		}
+		if sl.FileID != nil && *sl.FileID != f.ID {
 			if !replace {
 				return errRefused{"episode_has_file"}
 			}
@@ -303,11 +316,11 @@ func (s *Service) matchEpisodesTx(ctx context.Context, tx *sql.Tx, f mediafiles.
 		release = *f.ReleaseName
 	}
 	ge := false
-	var kind string
-	if err := tx.QueryRowContext(ctx, "SELECT kind FROM titles WHERE id = ?", v.TitleID).Scan(&kind); err != nil {
+	var t mediafiles.Title
+	if err := database.Get(ctx, tx, "titles", v.TitleID, &t); err != nil {
 		return err
 	}
-	if kind == "artist" {
+	if t.Kind == "artist" {
 		// A track file is named for its album folder and format, as a scan names it.
 		var root string
 		if err := tx.QueryRowContext(ctx, "SELECT path FROM library_folders WHERE id = ?", v.LibraryFolderID).Scan(&root); err != nil {
@@ -320,7 +333,16 @@ func (s *Service) matchEpisodesTx(ctx context.Context, tx *sql.Tx, f mediafiles.
 		}
 		ge = mediafiles.ReachesGoodEnough(release, pr.Body)
 	} else {
-		ge = mediafiles.OwnedReachesGoodEnough(release, f.MediaInfo, pr.Body)
+		ge = mediafiles.OwnedFileReachesGoodEnough(f, release, v, t, pr.Body)
+		// A found note has no Quality until it is linked; the name and the
+		// inspected facts give it, so the row shows the copy's quality.
+		if f.Quality.Resolution == 0 && f.Quality.Source == "" && f.Quality.Codec == "" && len(f.Quality.HDR) == 0 {
+			if q := mediafiles.OwnedQuality(release, f.MediaInfo); q.Resolution != 0 || q.Source != "" || q.Codec != "" || len(q.HDR) != 0 {
+				if err := mediafiles.SetFileQualityTx(ctx, tx, f.ID, q); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	state := mediafiles.SlotInLibrary
 	if !ge && v.KeepUpToDate {
@@ -372,6 +394,10 @@ func (s *Service) UnmatchLeftovers(ctx context.Context, titleID int64, fileIDs [
 		}
 		return nil
 	})
+	// Open pages (the Library tab's seasons, other tabs) reload, as after a match or a file delete (#1323).
+	if err == nil && n > 0 {
+		s.Publish("title", map[string]any{"id": titleID})
+	}
 	return n, err
 }
 

@@ -63,9 +63,13 @@ func cutFolder(p, folder string) (string, bool) {
 	return "", false
 }
 
-// windowsPath says whether p reads as a Windows path: a drive letter ("D:")
-// or a backslash.
+// windowsPath says whether p reads as a Windows path: a drive letter ("D:"),
+// a backslash, or a network share written with slashes ("//server/share"),
+// which matches the "\\server\share" a Downloader on Windows reports.
 func windowsPath(p string) bool {
+	if strings.HasPrefix(p, "//") {
+		return true
+	}
 	if len(p) >= 2 && p[1] == ':' && (p[0] >= 'a' && p[0] <= 'z' || p[0] >= 'A' && p[0] <= 'Z') {
 		return true
 	}
@@ -108,4 +112,29 @@ func HasLinkPair(maps []PathMap) bool {
 		}
 	}
 	return false
+}
+
+// SameOrUnder says whether p is folder or lies inside it. Trailing
+// separators do not count; Windows paths compare without case and with
+// either separator, others exactly.
+func SameOrUnder(p, folder string) bool {
+	p, folder = strings.TrimRight(p, `/\`), strings.TrimRight(folder, `/\`)
+	if p == "" || folder == "" {
+		return false
+	}
+	if windowsPath(p) && !windowsPath(folder) {
+		folder = strings.ReplaceAll(folder, "/", `\`)
+	}
+	_, ok := cutFolder(p, folder)
+	return ok
+}
+
+// PathKey is p in a form two spellings of one place share: no trailing
+// separator and, for a Windows path, lower case with forward slashes.
+func PathKey(p string) string {
+	p = strings.TrimRight(strings.TrimSpace(p), `/\`)
+	if windowsPath(p) {
+		return strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	}
+	return p
 }

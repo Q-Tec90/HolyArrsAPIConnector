@@ -6,10 +6,12 @@
 package sources
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strconv"
@@ -30,8 +32,8 @@ var (
 	ErrName     = errors.New("give the Source a name of 1 to 80 characters")
 	ErrNameUsed = errors.New("another Source has that name")
 	ErrFormat   = errors.New("format must be torznab, newznab, rss or site")
-	ErrSite     = errors.New("site must be one of the built-in sites: knaben, torrentscsv, subsplease or iptorrents")
-	ErrProtocol = errors.New("protocol must be torrent or usenet")
+	ErrSite     = errors.New("site must be one of the built-in sites: knaben, torrentscsv, subsplease, nyaa, yts, unit3d, iptorrents, thepiratebay, limetorrents, tokyotoshokan, bangumimoe, torrentdownload, 1337x, torrent9 or bigfangroup")
+	ErrProtocol = errors.New("protocol must be torrent, usenet or a download type the Source's plugin brings")
 	ErrURL      = errors.New("the address must start with http:// or https:// and name a host")
 	// ErrQuery matches ErrURL under errors.Is, so callers that check ErrURL treat it the same.
 	ErrQuery      error = queryErr{}
@@ -47,6 +49,7 @@ var (
 	ErrKeyAgainProxy = errors.New("the proxy changed and the Source address is plain http, so the new proxy would see the key; type the key again")
 	ErrNoVault       = errors.New("keys cannot be stored: the secrets vault is not open")
 	ErrSeeders       = errors.New("min_seeders must be 0 or more")
+	ErrSeedGoal      = errors.New("seed_goal is a torrent Source's ratio above 0 and up to 1000, and minutes from 1 to 1 year")
 	ErrSiteUser      = errors.New("site_user is your user id on the site: digits only")
 	ErrSiteLogin     = errors.New("site_login is passkey or cookie, and site_agent is one line of up to 500 characters")
 )
@@ -64,7 +67,7 @@ type Input struct {
 	Name   string `json:"name"`
 	Format string `json:"format"`
 	// Site names the built-in site a site-format Source reads (knaben,
-	// torrentscsv, subsplease, iptorrents). It is set when the Source is added.
+	// torrentscsv, subsplease, nyaa, yts, unit3d, iptorrents, thepiratebay, limetorrents, tokyotoshokan, bangumimoe, torrentdownload, 1337x, torrent9, bigfangroup). It is set when the Source is added.
 	Site string `json:"site,omitempty"`
 	// SiteUser is the person's user id on a built-in site that asks for one
 	// beside its key (IPTorrents: the passkey goes in APIKey). Nil keeps it.
@@ -90,6 +93,8 @@ type Input struct {
 	ProxyAllowLocal *bool                `json:"proxy_allow_local_network"`
 	// Tags limit the Source to titles that share one of them. Nil keeps the stored tags.
 	Tags []string `json:"tags"`
+	// OnlyIfEmpty keeps the Source back until the others give nothing. Nil keeps the stored choice.
+	OnlyIfEmpty *bool `json:"only_if_empty"`
 	// MultiLanguages are what MULTi means on this Source. Nil keeps the stored list.
 	MultiLanguages []string `json:"multi_languages"`
 	// NoLanguageLanguages are the audio languages a release here carries when
@@ -196,6 +201,7 @@ func Change(ctx context.Context, s *database.Store, v *secrets.Vault, id int64, 
 		src.ProxyURL != "" && src.ProxyURL != old.ProxyURL {
 		return old, ErrKeyAgainProxy
 	}
+	pinBotCheck(&src, (src.SecretRef == nil || key != "" || in.ClearKey) && (src.PathSecretRef == nil || urlSent && !pathKept) && (src.ProxySecretRef == nil || pass != "" || src.ProxyURL == ""))
 	err = s.Write(ctx, func(tx *sql.Tx) error {
 		if err := nameUsed(tx, src.Name, src.ID); err != nil {
 			return err
@@ -305,7 +311,7 @@ func SetPaused(ctx context.Context, s *database.Store, id int64, paused bool, by
 
 // ConfigFor builds the Client settings for a Source and opens its key, passkey and proxy password.
 func ConfigFor(ctx context.Context, src domain.Source, sec SecretReader) (Config, error) {
-	cfg := Config{Site: src.Extra[extraSiteKind], SiteUser: src.Extra[extraSiteUser], SiteLogin: src.Extra[extraSiteLogin], SiteAgent: src.Extra[extraSiteAgent], URL: src.URL, AllowLocal: src.AllowLocal, Protocol: src.Protocol, Format: src.Format,
+	cfg := Config{Site: src.Extra[extraSiteKind], SiteUser: src.Extra[extraSiteUser], SiteLogin: src.Extra[extraSiteLogin], SiteAgent: src.Extra[extraSiteAgent], BotCheckPin: src.Extra[extraBotCheckPin], URL: src.URL, AllowLocal: src.AllowLocal, Protocol: src.Protocol, Format: src.Format,
 		GapMS: src.Limits.GapMS, PerWindow: src.Limits.SearchesPerWindow, ProxyAllowLocal: src.ProxyAllowLocal,
 		Window: time.Duration(src.Limits.WindowSeconds) * time.Second, Timeout: time.Duration(src.Limits.TimeoutMS) * time.Millisecond}
 	open := func(ref *int64) (string, error) {
@@ -318,6 +324,8 @@ func ConfigFor(ctx context.Context, src domain.Source, sec SecretReader) (Config
 	if cfg.APIKey, err = open(src.SecretRef); err != nil {
 		return cfg, fmt.Errorf("reading the Source key: %w", err)
 	}
+	// A key stored by an older version may still carry whitespace around it.
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	if strings.Contains(src.URL, pathMark) {
 		plain, err := open(src.PathSecretRef)
 		if err != nil {
@@ -389,6 +397,11 @@ func CauseAt(err error, rawURL string, dial doctor.Dial) doctor.Cause {
 	if err == nil {
 		return doctor.Unknown
 	}
+	// A slow-down answer came over the scheme that was used: the address is
+	// right, so there is nothing for a second look to find.
+	if se := (*Error)(nil); errors.As(err, &se) && se.Kind == KindRateLimited {
+		return doctor.Unknown
+	}
 	return doctor.At(CauseOf(err), err.Error(), rawURL, dial)
 }
 
@@ -429,93 +442,13 @@ func Explain(err error) string {
 	}
 	switch se.Kind {
 	case KindRateLimited:
-		return "The Source asked HolyArrs to slow down. Try again later."
+		return slowLine(se)
 	case KindBlocked:
 		return "HolyArrs could not look up the Source's name, so it cannot check where it leads; the proxy was not asked."
 	case KindBroken:
 		return "The Source answered, but not with a feed HolyArrs can read (" + se.Msg + ")."
 	}
 	return "HolyArrs could not reach the Source (" + se.Msg + ")."
-}
-
-// ExplainVia is Explain for one Source: when it searches through Prowlarr or
-// Jackett and that app does not answer, it names that app and what to do.
-func ExplainVia(sourceURL string, err error, dial doctor.Dial) string {
-	return explainWith(sourceURL, err, CauseAt(err, sourceURL, dial), dial)
-}
-
-// explainWith is ExplainVia with the cause already worked out.
-func explainWith(sourceURL string, err error, c doctor.Cause, dial doctor.Dial) string {
-	text := Explain(err)
-	if text == metadataLine {
-		return text
-	}
-	if line := doctor.Line(c); line != "" {
-		text = line
-	}
-	if se := (*Error)(nil); errors.As(err, &se) && se.mainApp != "" {
-		return mainAddressWords[se.mainApp]
-	}
-	if c == doctor.WrongApp {
-		if app := mainAddressOf(sourceURL); app != "" {
-			return mainAddressWords[app]
-		}
-	}
-	switch {
-	case c == doctor.Refused, c == doctor.Timeout, c == doctor.DNS:
-	case c == doctor.Unknown && strings.HasPrefix(text, "HolyArrs could not reach the Source"):
-	default:
-		return text
-	}
-	via := bridgeOf(sourceURL)
-	if via == "" {
-		if line := doctor.NameLine(c, sourceURL, dial); line != "" {
-			return line
-		}
-		return text
-	}
-	return via + " isn't answering. Sources brought in from " + via + " search through it, so keep " + via + " running, or change the address."
-}
-
-// mainAddressWords say what to do when a Source address is Prowlarr's or Jackett's main page.
-var mainAddressWords = map[string]string{
-	"Prowlarr": "That is Prowlarr's main address, not one site's feed. Connect Prowlarr under Prowlarr or Jackett on this page to bring in all its sites, or paste one site's Torznab feed address from Prowlarr.",
-	"Jackett":  "That is Jackett's main address, not one site's feed. Connect Jackett under Prowlarr or Jackett on this page to bring in all its sites, or paste one site's Torznab feed address from Jackett.",
-}
-
-// mainAddressOf names Prowlarr or Jackett when a Source address is that app's
-// own main page (no site path) on its usual port; such a page is not a feed.
-func mainAddressOf(sourceURL string) string {
-	u, err := url.Parse(strings.TrimSpace(sourceURL))
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	if p := strings.Trim(u.Path, "/"); p != "" && p != "api" {
-		return ""
-	}
-	switch u.Port() {
-	case findPorts[BridgeKindProwlarr]:
-		return "Prowlarr"
-	case findPorts[BridgeKindJackett]:
-		return "Jackett"
-	}
-	return ""
-}
-
-// bridgeOf names the app a Source's address goes through ("" for a site of its own).
-func bridgeOf(sourceURL string) string {
-	u, err := url.Parse(sourceURL)
-	if err != nil {
-		return ""
-	}
-	p := strings.TrimSuffix(u.Path, "/")
-	switch {
-	case strings.Contains(p, "/api/v2.0/indexers/"):
-		return "Jackett"
-	case prowlarrSitePath.MatchString(strings.TrimSuffix(p, "/api")):
-		return "Prowlarr"
-	}
-	return ""
 }
 
 // splitRSS takes the query out of an rss address, because feeds keep their passkey there.
@@ -537,29 +470,10 @@ func checkURL(raw string) (*url.URL, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return nil, ErrURL
 	}
+	if err := outbound.HostErr(u.Host, ErrURL); err != nil {
+		return nil, err
+	}
 	return u, nil
-}
-
-// parseProxy checks a proxy address and returns it without the password, which comes back apart.
-func parseProxy(raw string) (clean string, pass string, err error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", "", nil
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5") || u.Port() == "" || u.Hostname() == "" ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" {
-		return "", "", ErrProxy
-	}
-	if n, err := strconv.Atoi(u.Port()); err != nil || n < 1 || n > 65535 {
-		return "", "", ErrProxy
-	}
-	out := url.URL{Scheme: u.Scheme, Host: u.Host}
-	if u.User != nil {
-		pass, _ = u.User.Password()
-		out.User = url.User(u.User.Username())
-	}
-	return out.String(), pass, nil
 }
 
 func hostOf(raw string) string {
@@ -607,7 +521,7 @@ func fill(in Input, src *domain.Source, isNew bool) (key, proxyPass string, err 
 			in.Kinds = site.Kinds
 		}
 	}
-	proto := in.Protocol
+	proto := cmp.Or(in.Protocol, addressProto(in, src))
 	if proto == "" && isNew {
 		proto = "torrent"
 		if src.Format == "newznab" {
@@ -615,12 +529,13 @@ func fill(in Input, src *domain.Source, isNew bool) (key, proxyPass string, err 
 		}
 	}
 	if proto != "" {
-		if proto != "torrent" && proto != "usenet" {
+		if proto != "torrent" && proto != "usenet" && !pluginTypeFits(cmp.Or(strings.TrimSpace(in.URL), src.URL), proto) {
 			return "", "", ErrProtocol
 		}
 		src.Protocol = proto
 	}
-	key = in.APIKey
+	// A key pasted with a space around it can come back in an indexer's download links, so a grab would send r=KEY%20 and fail.
+	key = strings.TrimSpace(in.APIKey)
 	if raw := strings.TrimSpace(in.URL); raw != "" || isNew {
 		// A typed address must never hold a real path marker, or a stored passkey would be filled into it.
 		raw = strings.ReplaceAll(raw, pathMark, "HOLYARRS-PATHKEY")
@@ -686,6 +601,16 @@ func fill(in Input, src *domain.Source, isNew bool) (key, proxyPass string, err 
 			l.WindowSeconds < 0 || l.WindowSeconds > 7*86400 || l.GapMS < 0 || l.GapMS > 600000 || l.TimeoutMS < 0 || l.TimeoutMS > 300000 {
 			return "", "", ErrLimits
 		}
+		// A body without seed_goal keeps the stored one; an empty one clears it.
+		if l.SeedGoal == nil {
+			l.SeedGoal = src.Limits.SeedGoal
+		} else if l.SeedGoal = CleanSeedGoal(*l.SeedGoal); l.SeedGoal != nil && !validSeedGoal(*l.SeedGoal) {
+			return "", "", ErrSeedGoal
+		}
+		if l.SeedGoal != nil && src.Protocol != "torrent" {
+			return "", "", ErrSeedGoal
+		}
+		l.FreeleechOnly = l.FreeleechOnly && src.Protocol == "torrent"
 		src.Limits = l
 	}
 	if in.Tags != nil || isNew || src.Tags == nil {
@@ -735,7 +660,7 @@ func fill(in Input, src *domain.Source, isNew bool) (key, proxyPass string, err 
 	}
 	if isNew {
 		src.State = "enabled"
-		src.Extra = map[string]string{}
+		src.Extra = newSourceExtra()
 	}
 	if site.ID != "" {
 		if src.Extra == nil {
@@ -778,6 +703,16 @@ func fill(in Input, src *domain.Source, isNew bool) (key, proxyPass string, err 
 			}
 		}
 	}
+	if in.OnlyIfEmpty != nil {
+		if src.Extra == nil {
+			src.Extra = map[string]string{}
+		}
+		if *in.OnlyIfEmpty {
+			src.Extra[extraOnlyIfEmpty] = "1"
+		} else {
+			delete(src.Extra, extraOnlyIfEmpty)
+		}
+	}
 	return key, proxyPass, nil
 }
 
@@ -797,3 +732,38 @@ func (queryErr) Error() string {
 }
 
 func (queryErr) Is(t error) bool { return t == ErrURL }
+
+// CleanSeedGoal drops unset parts (nil or 0 and below) and returns nil when nothing is left.
+func CleanSeedGoal(g domain.SourceSeedGoal) *domain.SourceSeedGoal {
+	if g.Ratio != nil && *g.Ratio <= 0 {
+		g.Ratio = nil
+	}
+	if g.Minutes != nil && *g.Minutes <= 0 {
+		g.Minutes = nil
+	}
+	if g.PackMinutes != nil && *g.PackMinutes <= 0 {
+		g.PackMinutes = nil
+	}
+	if g.Ratio == nil && g.Minutes == nil && g.PackMinutes == nil {
+		return nil
+	}
+	return &g
+}
+
+func validSeedGoal(g domain.SourceSeedGoal) bool {
+	okMin := func(m *int) bool { return m == nil || *m <= 525600 }
+	return (g.Ratio == nil || *g.Ratio <= 1000) && okMin(g.Minutes) && okMin(g.PackMinutes)
+}
+
+// slowLine is the test line for a slow-down answer: the Source's own reason
+// when it gave one, and how long to wait when it said.
+func slowLine(se *Error) string {
+	line := "The Source asked HolyArrs to slow down"
+	if se.reason != "" {
+		line += ": " + se.reason
+	}
+	if !se.waitSaid {
+		return line + ". Try again later."
+	}
+	return line + ". Try again in " + strconv.Itoa(int(math.Ceil(se.RetryAfter.Minutes()))) + " min."
+}

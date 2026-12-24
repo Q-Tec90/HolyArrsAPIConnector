@@ -5,7 +5,8 @@ Thanks for wanting to help. This page gets you from a fresh clone to a pull requ
 ## How it works
 
 1. Open an issue first, or comment on one that exists. Say what you want to change and why.
-2. Then open your pull request and link it to that issue (write `Refs #123` in the description). You don't need to wait for a reply before opening it.
+2. Small fix or change: open your pull request and link it to that issue (write `Refs #123` in the description). You don't need to wait for a reply before opening it.
+   New feature or big change: wait for the maintainer's OK in the issue before you build it.
 3. Every issue and pull request gets reviewed by hand before anything is merged. Nothing merges on its own.
 4. Keep the pull request small. One fix or one feature per pull request.
 
@@ -13,7 +14,7 @@ Questions and ideas go to the [community forum](https://community.holyarrs.com).
 
 ## Setup
 
-You need Go (version in `go.mod`), Node.js 22 and make.
+You need Go (version in `go.mod`), Node.js 24 and make.
 
     git clone https://github.com/HolyArrs/HolyArrs.git
     cd HolyArrs
@@ -24,7 +25,7 @@ That builds the web app and the program into `bin/holyarrs`. On Windows without 
     cd app/frontend; npm ci; npm run build; cd ../..
     go build -o bin/holyarrs.exe ./app/backend/cmd/holyarrs
 
-Start it with `bin/holyarrs` and open http://localhost:6262. The first person to open a fresh install becomes the owner.
+Start it with `bin/holyarrs` and open http://localhost:6262. The first person to open a fresh install becomes the owner, unless `HOLYARRS_OWNER_NAME` is set.
 
 For live reload while you work on pages, see [docs/dev/setup.md](../docs/dev/setup.md).
 
@@ -55,8 +56,10 @@ Before you open a pull request:
 
     go vet ./...
     go test ./...
+    go test -tags structure ./app/backend/tools/structurecheck
     cd app/frontend
     npm run check
+    npm run lint
     npm test
 
 If you changed a page, also run its browser tests:

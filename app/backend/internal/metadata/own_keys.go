@@ -44,16 +44,22 @@ func directClient(m *Modes, standIn bool) *http.Client { return m.Client(standIn
 // so for the current mode (ErrSourceOff otherwise); public addresses only
 // unless standIn (tests).
 func (m *Modes) Client(standIn bool, allow func(Mode) bool) *http.Client {
-	return &http.Client{Timeout: 20 * time.Second, Transport: m.Guard(publicTransport(standIn), allow)}
+	return &http.Client{Timeout: 20 * time.Second, Transport: m.Guard(newFreshRetry(publicTransport(standIn)), allow)}
 }
+
+// sourceIdle is how long an unused connection to an outside source is kept.
+// Some home routers drop a quiet connection without telling either end, and a
+// request sent down one waits out the whole client timeout.
+const sourceIdle = 10 * time.Second
 
 // publicTransport reaches public addresses only, with no proxy (the policy
 // must see the real address); a stand-in (tests) may be on this machine.
 func publicTransport(standIn bool) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
+	t.IdleConnTimeout = sourceIdle
 	if !standIn {
-		t.DialContext = outbound.PolicyDialer(outbound.PublicOnly).DialContext
+		t.DialContext = outbound.BuiltinDialer(outbound.PublicOnly)
 	}
 	return t
 }
@@ -110,7 +116,8 @@ func (h *Hosted) TestKey(ctx context.Context, key, value, pin string) error {
 // TMDBRoute is where a TMDB request goes now:
 //   - a key from the environment (HOLYARRS_TMDB_KEY or the token file):
 //     TMDB directly, in every mode but off;
-//   - the metadata server: through it, with this install's credential;
+//   - the metadata server: through it, with this install's credential, and
+//     to TMDB with the key from Settings while the server is down;
 //   - Your own keys: TMDB directly with the key from Settings;
 //   - off: nowhere; answers kept from the server still answer.
 func (h *Hosted) TMDBRoute(ctx context.Context) TMDBRoute {
@@ -120,6 +127,7 @@ func (h *Hosted) TMDBRoute(ctx context.Context) TMDBRoute {
 	case h.OwnKey:
 		return TMDBRoute{Base: h.TMDBBase, Access: h.TMDBAccess, Off: mode == ModeOff, Direct: true}
 	case mode == ModeServer:
+		server.Fallback = h.Fallback
 		return server
 	case mode == ModeOwn:
 		return TMDBRoute{Base: h.stand, Access: h.KeyReader(KeyTMDB), HTTP: h.Direct, Direct: true}

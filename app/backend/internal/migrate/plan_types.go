@@ -60,6 +60,10 @@ const (
 type PathRule struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+	// App, when set, is the address of the one app read the rule is for
+	// (two Radarrs that both call their folder /movies); a rule for an app
+	// wins over one for all apps.
+	App string `json:"app,omitempty"`
 }
 
 // Choices are what the owner changes on the move screen.
@@ -82,6 +86,10 @@ type Choices struct {
 	// them": their titles stay behind, whether or not this server can see
 	// the folder.
 	LeaveFolders []string `json:"leave_folders,omitempty"`
+	// Libraries are the Library folders already on this server (Path and
+	// Kind): a title outside every old root folder is placed in one when its
+	// parent folder is one. Set by LoadPlan; never part of the plan.
+	Libraries []FolderPlan `json:"-"`
 	// Names says what happens to the names of files already there and
 	// later imports: NamesKeep ("" too) or NamesRename.
 	Names string `json:"names,omitempty"`
@@ -186,6 +194,9 @@ type FolderPlan struct {
 	Label   string `json:"label"`
 	// Left says the owner left this folder out ("Don't bring them").
 	Left bool `json:"left,omitempty"`
+	// app is the address of the app read a rule for one app placed it
+	// for; only that read's titles go in it (never saved or sent).
+	app string
 	// Unseen says this server cannot see OldPath as it is (set for the
 	// folder step only; the plan hash never covers it).
 	Unseen bool `json:"unseen,omitempty"`
@@ -263,10 +274,15 @@ type TitlePlan struct {
 	// hasFiles says the old app had files for it (so its folder should be
 	// on disk); only the folder step's counts read it.
 	hasFiles bool
-	Kind     string            `json:"kind"` // movie, show, artist
-	ID       string            `json:"id"`   // tmdb:603, tvdb:81189, mbid:<id>
-	IDs      map[string]string `json:"ids"`
-	Year     int               `json:"year,omitempty"`
+	// app and oldRoot are the read's app address and the old folder the
+	// title's folder is in (never saved or sent).
+	app, oldRoot string
+	// seasonsOn are the seasons the app lists as monitored (shows).
+	seasonsOn []int
+	Kind         string            `json:"kind"` // movie, show, artist
+	ID           string            `json:"id"`   // tmdb:603, tvdb:81189, mbid:<id>
+	IDs          map[string]string `json:"ids"`
+	Year         int               `json:"year,omitempty"`
 	// Library is the Library folder's path here; Folder its folder in it.
 	Library      string `json:"library"`
 	Folder       string `json:"folder"`
@@ -284,16 +300,68 @@ type TitlePlan struct {
 	// server's defaults).
 	ReleaseGate   string `json:"release_gate,omitempty"`
 	GateDelayDays *int   `json:"gate_delay_days,omitempty"`
+	// EpisodeOrder and NewSeasons are a show's episode order and new
+	// seasons choice from Sonarr's series type and new items choice (""
+	// is this server's default).
+	EpisodeOrder string `json:"episode_order,omitempty"`
+	NewSeasons   string `json:"new_seasons,omitempty"`
+	// SeasonFolders is the show's season folder choice from Sonarr's
+	// per-series switch (on, off; "": the naming setting).
+	SeasonFolders string `json:"season_folders,omitempty"`
 	// Qualities is the quality the old app recorded for each file, by the
 	// file's base name ("WEBDL-1080p").
 	Qualities map[string]string `json:"qualities,omitempty"`
 	// OldEpisodes are the old app's episodes in each file, by the file's
 	// base name: a show whose seasons differ places a file by them.
 	OldEpisodes map[string][]OldEpisode `json:"old_episodes,omitempty"`
+	// Releases are the release each file came from as the old app recorded
+	// it (scene name and group), by the file's base name.
+	Releases map[string]OldRelease `json:"releases,omitempty"`
 	// History is the old app's past downloads of the title, brought to
 	// its History; App names the old app ("sonarr").
 	History []PastEvent `json:"history,omitempty"`
 	App     string      `json:"app,omitempty"`
+	// FourK is a movie's 4K copy from a second Radarr read: it becomes a
+	// 4K Version of this same title, adopting its folder where it is.
+	FourK *FourKPlan `json:"four_k,omitempty"`
+	// File is the file the old app recorded for a movie, by its path in
+	// the movie's folder with forward slashes (its base name when directly
+	// in it), with or without a quality: a merged movie's main copy adopts it.
+	File string `json:"file,omitempty"`
+}
+
+// FourKPlan is the 4K copy of a merged movie: the second Radarr's folder,
+// Pick rules and monitoring, adopted as a 4K Version where it is.
+type FourKPlan struct {
+	// Library is the Library folder's path here; Folder its folder in it.
+	Library      string `json:"library"`
+	Folder       string `json:"folder"`
+	Preset       string `json:"pick_rules,omitempty"`
+	KeepUpToDate bool   `json:"keep_up_to_date"`
+	// SeasonsOff and EpisodesOff carry the 4K show app's unmonitored seasons
+	// and episodes so the 4K Version's Slots can differ from the main copy's.
+	SeasonsOff  []int                   `json:"seasons_off,omitempty"`
+	EpisodesOff []sources.EpisodeNumber `json:"episodes_off,omitempty"`
+	// Qualities is the quality the 4K app recorded for each file, by the
+	// file's base name.
+	Qualities map[string]string `json:"qualities,omitempty"`
+	// Releases are the release each file came from as the 4K app recorded
+	// it, by the file's base name.
+	Releases map[string]OldRelease `json:"releases,omitempty"`
+	// File is the file the 4K app recorded, as TitlePlan.File names it.
+	File string `json:"file,omitempty"`
+	// Unresolved says why the folder could not be placed ("" when it can).
+	Unresolved string `json:"unresolved,omitempty"`
+	// From says where the copy came from ("radarr titles[3]").
+	From string `json:"from"`
+	// app and oldRoot are the 4K app's address and its root folder the
+	// copy is in, so a 4K folder found elsewhere can be suggested as a
+	// path rule for that app alone (SuggestRules; never saved or sent).
+	app, oldRoot string
+	// seasonsOn are the seasons the app lists as monitored (shows).
+	seasonsOn []int
+	// OldEpisodes are the 4K show app's episodes in each file, by base name.
+	OldEpisodes map[string][]OldEpisode `json:"old_episodes,omitempty"`
 }
 
 // MusicPolicyPlan is the supported part of an artist's Lidarr monitoring
@@ -311,6 +379,16 @@ type MusicAlbumPlan struct {
 	MBID         string `json:"mbid"`
 	KeepUpToDate bool   `json:"keep_up_to_date"`
 	PressingMBID string `json:"pressing_mbid,omitempty"`
+	// Name is the old app's album title, used only to name a skipped choice.
+	Name string `json:"name,omitempty"`
+}
+
+// label names an album in the report: its title, or its id without one.
+func (a MusicAlbumPlan) label() string {
+	if a.Name != "" {
+		return a.Name
+	}
+	return a.MBID
 }
 
 // FileRulesPlan is an old app's "unmonitor deleted" switch: whether a
@@ -319,6 +397,7 @@ type MusicAlbumPlan struct {
 type FileRulesPlan struct {
 	Kind          string `json:"kind"` // movie or show
 	UnkeepDeleted bool   `json:"unkeep_deleted"`
+	LookAgain     bool   `json:"look_again,omitempty"` // only in what undo puts back
 }
 
 // TurnDownPlan is one release on the old app's blocklist, for the Turned
@@ -351,9 +430,24 @@ type SourcePlan struct {
 	MinSeeders *int             `json:"min_seeders,omitempty"`
 	// MultiLanguages are the indexer's "Multi Languages": what MULTi means there.
 	MultiLanguages []string `json:"multi_languages,omitempty"`
-	Priority       int      `json:"priority"`
-	NeedsKey       bool     `json:"needs_key"`
+	Priority       int               `json:"priority"`
+	UseFor         *domain.SourceUse `json:"use_for,omitempty"`
+	NeedsKey       bool              `json:"needs_key"`
 	On             bool     `json:"on"`
+	// SameAs are the other old indexers that are this same Source (the
+	// same site through Prowlarr, or the same feed in another app); they
+	// come over as this one. Through are the Prowlarr per-site addresses
+	// of a Source read from Prowlarr itself, so a Source here at one of
+	// them is the same.
+	SameAs  []SameIndexer `json:"same_as,omitempty"`
+	Through []string      `json:"through,omitempty"`
+}
+
+// SameIndexer is an old app's indexer that came over as another Source.
+type SameIndexer struct {
+	App  string `json:"app"`
+	Name string `json:"name"`
+	URL  string `json:"url,omitempty"`
 }
 
 // DownloaderPlan is a Downloader to add.
@@ -375,10 +469,14 @@ type DownloaderPlan struct {
 // SubtitlePlan is the default subtitle languages or one Subtitle site.
 type SubtitlePlan struct {
 	Languages []SubtitleWant `json:"languages,omitempty"`
-	SiteKind  string         `json:"site_kind,omitempty"`
-	SiteURL   string         `json:"site_url,omitempty"`
+	// Shows says Languages are the default for shows alone.
+	Shows    bool   `json:"shows,omitempty"`
+	SiteKind string `json:"site_kind,omitempty"`
+	SiteURL  string `json:"site_url,omitempty"`
 	// NeedsAccount says the site needs your account before it is used.
 	NeedsAccount bool `json:"needs_account,omitempty"`
+	// SearchOff names the kinds Bazarr does not search for: movies, shows.
+	SearchOff []string `json:"search_off,omitempty"`
 }
 
 // SubtitleWant is one wanted language (hearing impaired: normal, hi, either).
@@ -386,6 +484,7 @@ type SubtitleWant struct {
 	Language        string `json:"language"`
 	HearingImpaired string `json:"hearing_impaired"`
 	Forced          bool   `json:"forced"`
+	Audio           string `json:"audio,omitempty"`
 }
 
 // PersonPlan is one person from Seerr or Overseerr.
@@ -455,7 +554,8 @@ type AlertPlan struct {
 	SMTPFrom     string `json:"smtp_from,omitempty"`
 	SMTPUser     string `json:"smtp_user,omitempty"`
 	StaffTo      string `json:"staff_to,omitempty"`
-	ChatID       string `json:"chat_id,omitempty"` // telegram
+	ChatID       string `json:"chat_id,omitempty"`   // telegram
+	ThreadID     string `json:"thread_id,omitempty"` // telegram topic
 	// ServerURL is an ntfy or Gotify server, scheme and host only.
 	ServerURL string `json:"server_url,omitempty"`
 	// AllowLocal is set when that server is on the local network.

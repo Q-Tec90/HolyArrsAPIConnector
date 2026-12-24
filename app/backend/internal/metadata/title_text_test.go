@@ -6,9 +6,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 )
 
 func TestTextLanguage(t *testing.T) {
@@ -24,12 +27,16 @@ func TestTextLanguage(t *testing.T) {
 		{"no", "", "nb"},
 		{"en", "de-DE,de;q=0.9", "en"},
 		// The header names what the page shows; an odd one falls back to the browser's.
-		{"xx", "fr-CA,fr;q=0.9", "fr"},
-		{"", "eu,es;q=0.9", "es"},
+		{"xx", "fr-CA,fr;q=0.9", "fr-ca"},
+		{"", "gl,es;q=0.9", "gl"},
 		// Every app language has its texts, old tags included.
 		{"ca", "", "ca"},
 		{"fil", "", "fil"},
 		{"tl", "", "fil"},
+		{"es-MX", "", "es-419"},
+		{"es-419", "", "es-419"},
+		{"es-ES", "", "es"},
+		{"eu-ES", "", "eu"},
 		{"iw", "", "he"},
 		{"in", "", "id"},
 		{"sh", "", "sr"},
@@ -56,7 +63,7 @@ func TestTMDBLanguage(t *testing.T) {
 	for lang, want := range map[string]string{"en": "en-US", "es": "es-ES", "pt-br": "pt-BR", "pt-pt": "pt-PT", "zh-cn": "zh-CN", "zh-tw": "zh-TW",
 		"nb": "no-NO", "ar": "ar-SA", "ja": "ja-JP", "uk": "uk-UA", "he": "he-IL", "el": "el-GR", "cs": "cs-CZ", "da": "da-DK", "sv": "sv-SE",
 		"vi": "vi-VN", "hi": "hi-IN", "ko": "ko-KR", "fi": "fi-FI", "de": "de-DE",
-		"fil": "tl-PH", "ca": "ca-ES", "fa": "fa-IR", "bn": "bn-BD", "ta": "ta-IN", "ms": "ms-MY", "sr": "sr-RS", "et": "et-EE", "sk": "sk-SK", "is": "is-IS"} {
+		"fil": "tl-PH", "ca": "ca-ES", "fa": "fa-IR", "bn": "bn-BD", "ta": "ta-IN", "ms": "ms-MY", "sr": "sr-RS", "et": "et-EE", "sk": "sk-SK", "is": "is-IS", "bs": "bs-BA", "sl": "sl-SI", "te": "te-IN", "ml": "ml-IN", "es-419": "es-MX", "eu": "eu-ES", "ur": "ur-PK", "ps": "ps-AF", "mr": "mr-IN", "gu": "gu-IN", "kn": "kn-IN", "pa": "pa-IN", "ne": "ne-NP", "si": "si-LK", "my": "my-MM", "km": "km-KH", "am": "am-ET", "sw": "sw-KE", "zu": "zu-ZA", "af": "af-ZA", "uz": "uz-UZ", "kk": "kk-KZ", "az": "az-AZ", "ka": "ka-GE", "hy": "hy-AM", "mn": "mn-MN", "sq": "sq-AL", "mk": "mk-MK", "gl": "gl-ES", "cy": "cy-GB", "fr-ca": "fr-CA"} {
 		if got := TMDBLanguage(lang); got != want {
 			t.Errorf("%s: %q, want %q", lang, got, want)
 		}
@@ -152,6 +159,68 @@ func TestDetailsKeepTitleTexts(t *testing.T) {
 	}
 }
 
+// Adding, importing or refreshing a movie or show already asks TMDB for
+// translations, so those texts are kept right away without waiting for a
+// title page visit.
+func TestMovieAndShowKeepTitleTexts(t *testing.T) {
+	var hits atomic.Int32
+	var asked atomic.Value
+	s, _ := openTest(t, database.Options{})
+	disk := LookupCache{Store: s}
+	p := newTMDB(textTMDB(t, &hits, &asked), fakeCred)
+	p.Disk = disk
+	ctx := context.Background()
+
+	m, err := p.Movie(ctx, "tmdb:5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Name != "Five" || m.Overview != "English story" {
+		t.Fatalf("movie record not English: %+v", m)
+	}
+	if got, ok := p.KeptText(ctx, "movie", "5", "es"); !ok || got != (TitleText{Name: "Cinco", Overview: "Historia"}) {
+		t.Fatalf("movie kept text: %+v %v", got, ok)
+	}
+	sh, err := p.Show(ctx, "tmdb:8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sh.Name != "Eight" {
+		t.Fatalf("show record not English: %+v", sh)
+	}
+	if got, ok := p.KeptText(ctx, "show", "8", "de"); !ok || got != (TitleText{Name: "Acht", Overview: "Geschichte"}) {
+		t.Fatalf("show kept text: %+v %v", got, ok)
+	}
+
+	// A fresh client reads both back in one batched disk lookup, skipping misses.
+	q := newTMDB(textTMDB(t, &hits, &asked), fakeCred)
+	q.Disk = disk
+	batch := q.KeptTexts(ctx, [][2]string{{"movie", "5"}, {"movie", "5"}, {"show", "8"}, {"movie", "999"}}, "es")
+	if len(batch) != 1 || batch[[2]string{"movie", "5"}] != (TitleText{Name: "Cinco", Overview: "Historia"}) {
+		t.Fatalf("batch es: %+v", batch)
+	}
+	batchDE := q.KeptTexts(ctx, [][2]string{{"movie", "5"}, {"show", "8"}}, "de")
+	if len(batchDE) != 1 || batchDE[[2]string{"show", "8"}] != (TitleText{Name: "Acht", Overview: "Geschichte"}) {
+		t.Fatalf("batch de: %+v", batchDE)
+	}
+	if en := q.KeptTexts(ctx, [][2]string{{"movie", "5"}}, "en"); en != nil {
+		t.Fatalf("English batch: %+v", en)
+	}
+
+	// A Movie answer without a translations object must not mark texts as kept.
+	bare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":9,"title":"Nine"}`))
+	}))
+	t.Cleanup(bare.Close)
+	r := newTMDB(bare, fakeCred)
+	if _, err := r.Movie(ctx, "tmdb:9"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.KeptText(ctx, "movie", "9", "es"); ok {
+		t.Fatal("movie without translations marked texts as kept")
+	}
+}
+
 func TestSeasonText(t *testing.T) {
 	var hits atomic.Int32
 	var asked atomic.Value
@@ -178,15 +247,19 @@ func TestTitleTextApply(t *testing.T) {
 	}
 }
 
-// Every language the app is shown in (a messages folder) has its texts.
+// Every language the app is shown in (its language list) has its texts.
 func TestTextLanguageCoversAppLanguages(t *testing.T) {
-	dirs, err := os.ReadDir(filepath.Join("..", "..", "..", "frontend", "src", "lib", "core", "i18n", "messages"))
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "frontend", "src", "lib", "core", "i18n", "i18n.svelte.ts"))
 	if err != nil {
 		t.Skip("no app words here:", err)
 	}
-	for _, d := range dirs {
-		if d.IsDir() && appLanguage(d.Name()) != d.Name() {
-			t.Errorf("app language %q has no texts (%q)", d.Name(), appLanguage(d.Name()))
+	codes := regexp.MustCompile(`\{ code: '([a-z0-9-]+)', name: `).FindAllStringSubmatch(string(src), -1)
+	if len(codes) < 2 {
+		t.Fatalf("found %d app languages", len(codes))
+	}
+	for _, c := range codes {
+		if appLanguage(c[1]) != c[1] {
+			t.Errorf("app language %q has no texts (%q)", c[1], appLanguage(c[1]))
 		}
 	}
 }

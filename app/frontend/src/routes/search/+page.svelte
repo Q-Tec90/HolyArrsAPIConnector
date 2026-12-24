@@ -1,6 +1,6 @@
 <script module lang="ts">
 	// Back to Search reuses what was on screen: the answers kept when Search was left, for that history entry and address only (a fresh visit loads anew).
-	import { historyIndex, SearchField, BrowseTile, MusicBrowseSections, MosaicReveal, browseCols, browseHref, BROWSE_ROWS, readCategory, readMood, shownCount, tileHue, SHELF_MIN, live, libraryNote, rankTop, readScope, scopeAddress, searchAddress, type SearchScope, describes, found, plainPath, understood, type PlainAnswer } from '#lib/discover/index.ts';
+	import { historyIndex, SearchField, BrowseTile, MusicBrowseSections, MosaicReveal, browseCols, browseHref, BROWSE_ROWS, readCategory, readMood, shownCount, tileHue, SHELF_MIN, live, libraryNote, isIDTerm, rankTop, readScope, scopeAddress, searchAddress, type SearchScope, found, understood } from '#lib/discover/index.ts';
 	let kept: { key: string; data: unknown } | null = null;
 	function entryKey(): string {
 		if (typeof history === 'undefined') return '';
@@ -12,25 +12,22 @@
 <script lang="ts">
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import { serverWords } from '#lib/core/i18n/server-words.ts';
-	import { createSearchEntry } from '#lib/discover/index.ts';
+	import { createSearchEntry, createSearchArtists, createSearchRecent, createSearchBrowse, SearchShowCard, createSearchFiltered, writeFilters, scopeTabs, searchSectionTitle as sectionTitle } from '#lib/discover/index.ts';
 	import { artistCard, inLibrary, movieCard, personCard, showCard, type Card, type LibraryAnswer } from '#lib/discover/index.ts';
-	import { createSearchArtists } from '#lib/discover/index.ts';
-	import { createSearchRecent } from '#lib/discover/index.ts';
-	import { createSearchBrowse } from '#lib/discover/index.ts';
-	import { type IconName } from '#lib/ui/Icon.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import LoadError from '#lib/ui/LoadError.svelte';
 	import SegmentedControl from '#lib/ui/SegmentedControl.svelte';
 	import Shelf from '#lib/ui/Shelf.svelte';
 	import WideCard from '#lib/ui/WideCard.svelte';
 	import Chip from '#lib/ui/Chip.svelte';
+	import SearchTypes from './SearchTypes.svelte'; import SearchRecent from './SearchRecent.svelte';
 	import { Orbit, SkRail, SkGrid } from '#lib/ui/sk/index.ts';
 	import type { PersonSummary } from '#lib/ui/people.ts';
 	import IconButton from '#lib/ui/IconButton.svelte';
 	import { discoverCard, followsByTmdb, ownedMark, type ExploreCard, type ProviderItem } from '#lib/ui/title-cards.ts';
 	import { audienceOf } from '#lib/ui/title-status.ts';
-	import { MusicTileGrid, musicCardHref, musicImage } from '#lib/music/index.ts';
+	import { MusicTileGrid, musicCardHref, musicImage, showWhileFilling, type LookupArtist, type MusicSettings } from '#lib/music/index.ts';
 	import { MetadataNotice, detailPath, metadataDownText, metadataHealth } from '#lib/metadata/index.ts';
-	import type { LookupArtist, MusicSettings } from '#lib/music/index.ts';
 	import { AddArtistDialog, AskArtistDialog, QuickAsk } from '#lib/requests/index.ts';
 	import { createLatestOnly } from '#lib/downloads/index.ts';
 	import { partOn, partsNow, refreshParts, posterStatus } from '#lib/mediafiles/index.ts';
@@ -43,8 +40,7 @@
 	import { session } from '#lib/core/session.svelte.ts';
 	import { reducedMotion } from '#lib/core/motion.ts';
 	import { plainReason } from '#lib/core/plain.ts';
-	import type { Ask, LibraryFolder, LookupMovie, PickRulesView, TitleView } from '#lib/core/types.ts';
-	import type { LookupShow } from '#lib/core/types.ts';
+	import type { Ask, LibraryFolder, LookupMovie, LookupShow, PickRulesView, TitleView } from '#lib/core/types.ts';
 
 	// Search is a page; its one field is the top bar's (on phones, where the top bar is hidden, a copy sits at the page top). The words and the scope live in the address (?q=, ?kind=). Before typing it shows recent searches (this device, per user) and the Browse grid (genres and their moods, per tab); a mood tile opens a mood view here (?mood=&genre=&type=). Results come in as you type. Kid limits are applied by the server on every lookup.
 
@@ -82,27 +78,20 @@
 	let cols = $state(6);
 	const recents = createSearchRecent({ run });
 	const beginSearch = createLatestOnly();
+	// Stops the quiet artist re-asks of a search a newer one replaced, so they never hold a lookup slot.
+	let musicReask: AbortController | undefined;
 	const who = $derived(audienceOf(session.can));
 	const manage = $derived(session.can('manage_library'));
 
-	const scopeOptions = $derived(
-		([
-			{ value: 'all', label: t('discover.search.all'), icon: 'grid' },
-			{ value: 'people', label: t('discover.search.people'), icon: 'people' },
-			{ value: 'movie', label: t('discover.search.movies'), icon: 'film' },
-			{ value: 'show', label: t('discover.search.tvShows'), icon: 'tv' },
-			{ value: 'music', label: t('discover.search.music'), icon: 'music' }
-		] as { value: SearchScope; label: string; icon: IconName }[]).filter((o) => (o.value === 'show' ? partOn('shows') : o.value === 'movie' ? partOn('movies') : o.value === 'music' ? partOn('music') : true))
-	);
-	// The Browse sections' headings come from the server in English; known ones show in the app's language.
-	const SECTION_KEYS: Record<string, string> = { genres: 'discover.searchSections.genres', moods: 'discover.searchSections.moods', stories: 'discover.searchSections.stories', worlds: 'discover.searchSections.worlds', eras: 'discover.searchSections.eras', world: 'discover.searchSections.world', collections: 'discover.searchSections.collections' };
-	const sectionTitle = (s: { id: string; title: string }) => (SECTION_KEYS[s.id] ? t(SECTION_KEYS[s.id]) : s.title);
+	const scopeOptions = $derived(scopeTabs().filter((o) => (o.value === 'show' ? partOn('shows') : o.value === 'movie' ? partOn('movies') : o.value === 'music' ? partOn('music') : true)));
 	const labels = $derived<Record<Card['type'], string>>({ show: t('discover.search.tvShows'), movie: t('discover.search.movies'), music: t('discover.search.music'), people: t('discover.search.people') });
 	const order = $derived(scopeOptions.map((o) => o.value).filter((v): v is Card['type'] => v !== 'all'));
 
 	let lib = $state<LibraryAnswer | null>(null);
 	// Search in plain words: asked only when the words describe a title.
-	let plainAns = $state<PlainAnswer | null>(null);
+	const sf = createSearchFiltered({ here, run: () => void run() });
+	const plainAns = $derived(sf.answer);
+	const filtering = $derived(sf.on && sf.applies(scope) && !searchField.term.trim());
 	const plainShown = $derived(found(plainAns) && plainAns?.query.text === searchField.term.trim());
 	const plainCards = $derived((plainAns?.more ?? []).map((item) => ({ item, c: discoverCard(item, 'plain') })));
 	const ONLY_KEY = 'holyarrs.search.only-library';
@@ -140,7 +129,7 @@
 	const shownGroups = $derived(holding && stale ? stale.groups : groups);
 	const shownLib = $derived(holding && stale ? stale.lib : lib);
 	const libCards = $derived<Card[]>([
-		...(shownLib?.titles ?? []).map((t): Card => ({ key: `lt${t.id}`, type: t.kind === 'show' ? 'show' : t.kind === 'artist' ? 'music' : 'movie', titleId: t.id, name: t.name, year: t.year, image: t.backdrop ?? t.artwork[0], href: to(`/library/${t.id}`), owned: markOf(t), preview: t.ids?.tmdb && t.kind !== 'artist' ? { kind: t.kind === 'show' ? 'show' : 'movie', tmdb: t.ids.tmdb, year: t.year, titleId: t.id } : undefined, subtitle: libraryNote(t, [t.year, posterStatus(t, who)?.label].filter(Boolean).join(' · ')) })),
+		...(shownLib?.titles ?? []).map((t): Card => ({ key: `lt${t.id}`, type: t.kind === 'show' ? 'show' : t.kind === 'artist' ? 'music' : 'movie', titleId: t.id, name: t.name, year: t.year, image: t.backdrop ?? t.artwork[0], logo: t.kind === 'artist' ? undefined : t.logo, href: to(`/library/${t.id}`), owned: markOf(t), preview: t.ids?.tmdb && t.kind !== 'artist' ? { kind: t.kind === 'show' ? 'show' : 'movie', tmdb: t.ids.tmdb, year: t.year, titleId: t.id } : undefined, subtitle: libraryNote(t, [t.year, posterStatus(t, who)?.label].filter(Boolean).join(' · ')) })),
 		...(shownLib?.albums ?? []).map((a): Card => ({ key: `la${a.id}`, type: 'music', name: a.name, image: a.image ? to(a.image) : undefined, href: to(`/library/${a.title_id}`), owned: inLibrary, subtitle: [a.artist, a.year].filter(Boolean).join(' · ') })),
 		...(shownLib?.people ?? []).map((p): Card => ({ key: `lp${p.name}`, type: 'people', name: p.name, href: to(`/library/${p.titles[0]?.id}`), owned: null, subtitle: p.titles.map((x) => x.name).slice(0, 2).join(', ') }))
 	]);
@@ -154,7 +143,7 @@
 	const ownAddresses = new Set<string>();
 	function writeAddress() {
 		const current = here();
-		const url = scopeAddress(current, scope, searchField.term);
+		const url = writeFilters(scopeAddress(current, scope, searchField.term), sf.filters);
 		if (searchField.term.trim() || !(browse.mood || browse.mgenre || browse.cat)) for (const k of ['mood', 'genre', 'type', 'mgenre', 'cat']) url.searchParams.delete(k);
 		if (url.href === current.href) return;
 		ownAddresses.add(url.href);
@@ -183,6 +172,8 @@
 		const q = searchField.term.trim();
 		writeAddress();
 		const isLatest = beginSearch();
+		musicReask?.abort();
+		const reaskSignal = (musicReask = new AbortController()).signal;
 		// Which parts are on decides which groups to ask; wait for the answer once.
 		if (!partsNow.answer) {
 			await refreshParts();
@@ -190,7 +181,8 @@
 		}
 		error = '';
 		noTMDB = false;
-		if (q) browse.mood = browse.mgenre = browse.cat = null;
+		if (q || sf.on) browse.mood = browse.mgenre = browse.cat = null;
+		sf.ask(q, scope, isLatest);
 		if (!q) {
 			lib = null;
 			stale = null;
@@ -202,7 +194,8 @@
 		stale = total > 0 ? { groups: shownGroups, lib: shownLib } : null;
 		busy = true;
 		const holdMusic = !full && live.on !== false;
-		const want = (scope === 'all' ? order : order.filter((t) => t === scope)).filter((t) => !(holdMusic && t === 'music'));
+		const byID = isIDTerm(q); // an id names a movie or show, never an artist or a person
+		const want = (scope === 'all' ? order : order.filter((t) => t === scope)).filter((t) => !(holdMusic && t === 'music') && !(byID && (t === 'music' || t === 'people')));
 		const next: Record<Card['type'], Card[] | null> = { show: null, movie: null, music: null, people: null };
 		for (const t of order) next[t] = want.includes(t) ? null : [];
 		groups = next;
@@ -215,17 +208,17 @@
 			.catch(() => {
 				if (isLatest()) lib = { titles: [], albums: [], people: [] };
 			});
-		plainAns = null;
-		if (describes(q))
-			api.get<PlainAnswer>(plainPath(q))
-				.then((r) => {
-					if (isLatest()) plainAns = r;
-				})
-				.catch(() => {});
-		const jobs: Record<Card['type'], () => Promise<Card[]>> = {
+		const jobs: Record<Card['type'], () => Promise<Card[] | null>> = {
 			movie: () => api.get<{ movies: LookupMovie[] }>(`/titles/lookup?term=${enc}`).then((r) => r.movies.map(movieCard).filter((c): c is Card => !!c)),
 			show: () => api.get<{ shows: LookupShow[] }>(`/shows/lookup?term=${enc}`).then((r) => r.shows.map(showCard)),
-			music: () => api.get<{ artists: LookupArtist[] }>(`/artists/lookup?term=${enc}`).then((r) => r.artists.map(artistCard)),
+			// An unseen name answers "pending" while MusicBrainz is searched behind: the group stays "still looking" (not "nothing found") and fills in by itself.
+			music: async () => {
+				const ask = () => api.get<{ artists: LookupArtist[]; pending?: boolean }>(`/artists/lookup?term=${enc}`, reaskSignal);
+				const shown = showWhileFilling(await ask(), (r) => !r.artists.length, ask, (r) => {
+					if (isLatest()) groups.music = r.artists.map(artistCard);
+				}, reaskSignal);
+				return shown ? shown.artists.map(artistCard) : null;
+			},
 			people: () => api.get<{ people: PersonSummary[] }>(`/people/search?q=${enc}`).then((r) => r.people.map(personCard))
 		};
 		let failures = 0;
@@ -350,7 +343,7 @@
 			api.get<{ pick_rules: PickRulesView[] }>('/pick-rules').then((r) => (artists.rules = r.pick_rules)).catch(() => {});
 			api.get<MusicSettings>('/settings/music').then((r) => (artists.musicDefaults = r)).catch(() => {});
 		}
-		if (searchField.term.trim() && !kept0) void run();
+		if ((searchField.term.trim() || sf.on) && !kept0) void run();
 		searchHooks.submit = () => void run(new SubmitEvent('submit'));
 		searchHooks.blur = blurred;
 		searchHooks.exit = entry.exit;
@@ -376,7 +369,7 @@
 			const back = here();
 			const bq = back.searchParams.get('q') ?? '';
 			const bs = readScope(back.searchParams.get('kind'));
-			if (bq === searchField.term && bs === scope) return;
+			if (!sf.load(back) && bq === searchField.term && bs === scope) return;
 			searchField.term = lastTerm = bq;
 			scope = bs;
 			void run();
@@ -391,7 +384,7 @@
 		browse.cat = readCategory(dest.url.searchParams);
 		browse.mgenre = dest.url.searchParams.get('mgenre')?.trim() || null;
 		void tick().then(() => focusOnOpen());
-		if (q === searchField.term && s === scope) return;
+		if (!sf.load(dest.url) && q === searchField.term && s === scope) return;
 		searchField.term = lastTerm = q;
 		scope = s;
 		void run();
@@ -413,7 +406,6 @@
 	let askArtist: ReturnType<typeof AskArtistDialog> | undefined = $state();
 	/** The + on a movie or show card asks or adds as on Explore. */
 	let flow: ReturnType<typeof QuickAsk> | undefined = $state();
-
 </script>
 
 <svelte:head><title>{searched ? t('discover.search.searchTitle', { searched }) : t('discover.search.search')} · HolyArrs</title></svelte:head>
@@ -432,17 +424,22 @@
 
 {#snippet card(c: Card)}
 	{@const a = c.artist}
-	{#if a && !a.title_id && !a.never_add && (manage || (session.can('ask') && !a.ask?.mine))}
+	{#if c.type === 'people'}
+		<!-- People look the same as in People browse: a tall photo with the name on it. -->
+		<BrowseTile name={c.name} note={c.subtitle} href={c.href} image={c.image ?? ''} hue="#555b66" plain />
+	{:else if a && !a.title_id && !a.never_add && (manage || (session.can('ask') && !a.ask?.mine))}
 		<WideCard cover title={c.name} image={c.image} kind="artist" subtitle={c.subtitle} owned={c.owned} typed={scope === 'all'}>
 			{#snippet action()}
 				{#if manage}<Button variant="primary" icon="plus" onclick={() => addArtist?.open(a)}>{t('discover.search.add')}</Button>
 				{:else}<Button variant="primary" icon="wish" onclick={() => askArtist?.open(a)}>{a.ask ? t('discover.search.askToo') : t('discover.search.ask')}</Button>{/if}
 			{/snippet}
 		</WideCard>
+	{:else if c.show && !c.show.title_id && !c.show.never_add && (manage || (session.can('ask') && !c.show.ask?.mine))}
+		<SearchShowCard {c} show={c.show} list={groups.show} {manage} typed={scope === 'all'} open={(act, done) => flow?.openShow(c.show!, act, done)} />
 	{:else}
 		{@const e = c.ec && flow ? flow.live(c.ec) : c.ec}
 		{@const act = e ? (flow?.action(e) ?? null) : null}
-		<WideCard cover title={c.name} href={c.href || undefined} image={c.image} kind={c.type === 'music' ? 'artist' : c.type === 'people' ? undefined : c.type} subtitle={c.subtitle} owned={e && e !== c.ec ? ownedMark(e, undefined, who) : c.owned} typed={scope === 'all'} preview={c.preview} followTmdb={!!e && followsByTmdb(e)}>
+		<WideCard cover title={c.name} href={c.href || undefined} image={c.type === 'movie' || c.type === 'show' ? c.wide : c.image} poster={c.type === 'movie' || c.type === 'show' ? c.image : null} logo={c.logo} art={c.art} kind={c.type === 'music' ? 'artist' : c.type} subtitle={c.subtitle} owned={e && e !== c.ec ? ownedMark(e, undefined, who) : c.owned} typed={scope === 'all'} preview={c.preview} followTmdb={!!e && followsByTmdb(e)}>
 			{#snippet growAction()}{#if e && act}{@render plus(e, act)}{/if}{/snippet}
 		</WideCard>
 	{/if}
@@ -465,7 +462,7 @@
 	{#if libCards.length}
 		<div data-testid="search-library-row">
 			<Shelf title={t('discover.search.inYourLibrary')} item="var(--title-item)" placeholder="wide" lines={1}>
-				{#each libCards as c (c.key)}<WideCard cover title={c.name} href={c.href} image={c.image} kind={c.type === 'music' ? 'artist' : c.type === 'people' ? undefined : c.type} subtitle={c.subtitle} owned={c.owned} typed={scope === 'all'} preview={c.preview} />{/each}
+				{#each libCards as c (c.key)}<WideCard cover title={c.name} href={c.href} image={c.image} logo={c.logo} kind={c.type === 'music' ? 'artist' : c.type === 'people' ? undefined : c.type} subtitle={c.subtitle} owned={c.owned} typed={scope === 'all'} preview={c.preview} />{/each}
 			</Shelf>
 		</div>
 	{/if}
@@ -477,16 +474,12 @@
 	<div class="phone-field"><SearchField searchKey="" testid="search-box-phone" id="q-phone" closable={false} /></div>
 	<MetadataNotice />
 
-	{#if scopeOptions.length > 2}
-		<div class="types" data-pin-pills>
-			<SegmentedControl options={scopeOptions} value={scope} label={t('discover.search.lookIn')} testid="search-scope" onchange={setScope} />
-		</div>
-	{/if}
+	<SearchTypes options={scopeOptions} {scope} onscope={setScope} filtersApply={sf.applies(scope)} filters={sf.filters} onfilters={(f) => sf.set(f)} />
 
 	{#if searchField.term.trim()}
 		<div class="results-head" data-testid="search-results-head">
 			<p class="muted count" style:visibility={waiting || !searched ? 'hidden' : null}>{t(total === 1 ? 'discover.search.resultCount.one' : 'discover.search.resultCount.other', { n: total })}</p>
-			<SegmentedControl size="sm" options={whereOptions} value={onlyLib ? 'library' : 'everywhere'} label={t('discover.search.showResultsFrom')} testid="search-only-library" onchange={(v) => setOnlyLib(v === 'library')} />
+			<SegmentedControl size="sm" fit options={whereOptions} value={onlyLib ? 'library' : 'everywhere'} label={t('discover.search.showResultsFrom')} testid="search-only-library" onchange={(v) => setOnlyLib(v === 'library')} />
 		</div>
 	{/if}
 
@@ -494,19 +487,19 @@
 		{#if waiting}<p class="sr-only">{t('discover.search.searchingFor', { v: searchField.term.trim() })}</p>{/if}
 		{#if plainShown && plainAns}
 			<section class="plain" aria-labelledby="plain-h" data-testid="search-plain">
-				<h2 id="plain-h" class="h2">{t('discover.search.matchesForYourDescription')}</h2>
+				<h2 id="plain-h" class="h2">{searchField.term.trim() ? t('discover.search.matchesForYourDescription') : t('discover.search.matchesForYourFilters')}</h2>
 				<p class="muted understood">{t('discover.search.understoodAs', { v: understood(plainAns.query) })}</p>
 				{#if plainAns.titles.length}
 					<Shelf title={t('discover.search.inYourLibrary')} item="var(--title-item)" placeholder="wide" lines={1}>
 						{#each plainAns.titles as t (t.id)}
-							<WideCard cover title={t.name} href={to(`/library/${t.id}`)} image={t.backdrop ?? t.artwork[0]} kind={t.kind === 'artist' ? 'artist' : t.kind === 'show' ? 'show' : 'movie'} subtitle={t.year ? String(t.year) : undefined} owned={inLibrary} />
+							<WideCard cover title={t.name} href={to(`/library/${t.id}`)} image={t.backdrop} poster={t.artwork[0]} kind={t.kind === 'artist' ? 'artist' : t.kind === 'show' ? 'show' : 'movie'} subtitle={t.year ? String(t.year) : undefined} owned={inLibrary} />
 						{/each}
 					</Shelf>
 				{/if}
-				{#if plainCards.length}
-					<Shelf title={t('discover.search.moreLikeThat')} item="var(--title-item)" placeholder="wide" lines={1}>
-						{#each plainCards as { item, c } (c.key)}{@render discover(item, c)}{/each}
-					</Shelf>
+				{#if plainCards.length && !searchField.term.trim()}
+					<ul class="grid plain-grid">{#each plainCards as { item, c } (c.key)}<li>{@render discover(item, c)}</li>{/each}</ul>
+				{:else if plainCards.length}
+					<Shelf title={t('discover.search.moreLikeThat')} item="var(--title-item)" placeholder="wide" lines={1}>{#each plainCards as { item, c } (c.key)}{@render discover(item, c)}{/each}</Shelf>
 				{/if}
 			</section>
 		{/if}
@@ -538,6 +531,8 @@
 				</div>
 				{#if browse.catItems === null}
 					<div class="grid-sk" aria-busy="true" aria-label={t('discover.search.loadingTitles')}><SkGrid kind="wide" min="var(--title-item)" count={12} /></div>
+				{:else if browse.catFailed}
+					<LoadError hasData={false} onretry={browse.retryCat} />
 				{:else if browse.catCards.length === 0}
 					<div class="empty"><h2 class="h2">{t('discover.search.nothingHereYet')}</h2><p class="muted">{t('discover.search.noTitlesFitThis')}</p></div>
 				{:else}
@@ -569,18 +564,10 @@
 			</section>
 		{:else if waiting && !stale && slow}
 			{@render resultsSkeleton()}
+		{:else if filtering}
+			{#if sf.busy}{@render resultsSkeleton()}{:else if !plainShown}<div class="empty" data-testid="search-filters-empty"><h2 class="h2">{t('discover.searchFilters.nothing')}</h2><Button variant="secondary" onclick={() => sf.clear()}>{t('discover.searchFilters.clear')}</Button></div>{/if}
 		{:else if !searchField.term.trim() || (waiting && !stale)}
-			{#if recents.recent.length}
-				<section class="recent" aria-labelledby="recent-h">
-					<div class="recent-head">
-						<h2 id="recent-h" class="sec">{t('discover.search.recentSearches')}</h2>
-						<button type="button" class="clear-all" onclick={recents.clearRecent}>{t('discover.search.clear')}<span class="sr-only"> {t('discover.search.recentSearches2')}</span></button>
-					</div>
-					<div class="chips">
-						{#each recents.recent as q (q)}<Chip label={q} icon="clock" onclick={() => recents.pickRecent(q)} />{/each}
-					</div>
-				</section>
-			{/if}
+			{#if recents.recent.length}<SearchRecent recent={recents.recent} onpick={recents.pickRecent} onclear={recents.clearRecent} />{/if}
 			<section class="browse" aria-labelledby="browse-h" data-testid="search-browse">
 				<!-- On the sectioned tabs the section names head the page; "Browse" stays for screen readers only. -->
 				<h2 id="browse-h" class={scope === 'music' ? 'h1' : 'sr-only'}>{scope === 'people' ? t('discover.search.people') : t('discover.search.browse2')}</h2>
@@ -711,7 +698,7 @@
 			{#each order as t (t)}
 				{@const g = wider[t]}
 				{#if g?.length}
-					<Shelf title={labels[t]} item="var(--title-item)" placeholder="wide" lines={1} onseeall={() => setScope(t)}>
+					<Shelf title={labels[t]} item={t === 'people' ? 'calc(var(--title-item) * 0.42 + 34px)' : 'var(--title-item)'} placeholder={t === 'people' ? 'poster' : 'wide'} lines={1} onseeall={() => setScope(t)}>
 						{#each g as c (c.key)}{@render card(c)}{/each}
 					</Shelf>
 				{/if}
@@ -721,17 +708,15 @@
 			{@render libraryRow()}
 			{#if g.length}
 				<h2 class="sec">{labels[scope]}</h2>
-				<ul class="grid">
+				<ul class={scope === 'people' ? 'tiles' : 'grid'}>
 					{#each g as c (c.key)}<li>{@render card(c)}</li>{/each}
 				</ul>
 			{/if}
 		{/if}
 	</div>
 </section>
-
 {#if revealing}<MosaicReveal ondone={() => (revealing = false)} />{/if}
 {#if entry.covering}<MosaicReveal exit ondone={entry.left} />{/if}
-
 <AddArtistDialog bind:this={addArtist} folders={artists.folders} rules={artists.rules} defaults={artists.musicDefaults} onadded={artists.artistAdded} />
 <AskArtistDialog bind:this={askArtist} onasked={artists.artistAsked} onrefused={artists.artistRefused} />
 <QuickAsk bind:this={flow} />
@@ -746,17 +731,10 @@
 	/* Phones only: the top bar (and its field) is hidden under 768 px. */
 	.phone-field { display: none; }
 	@media (max-width: 767px) { .phone-field { position: sticky; top: 8px; z-index: 22; display: flex; justify-content: center; } .phone-field :global(.ui-search) { width: 100%; } }
-	/* The same floating glass pill as Explore's type switch. */
-	.types { display: flex; justify-content: center; pointer-events: none; }
-	.types :global(.ui-seg) { pointer-events: auto; background: color-mix(in srgb, var(--surface-2) 70%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 10px 30px rgb(0 0 0 / 0.28), 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
-	@media (max-width: 767px) { .types :global(.ui-seg) { display: grid; width: 100%; } .types :global(.ui-seg button) { padding: 0 6px; } }
-	/* Narrow phones: the words stay (they say more than the icons), the icons go, so five kinds fit in one row; a long word wraps, never cut. */
-	@media (max-width: 419px) { .types :global(.ui-seg button) { padding: 0 2px; font-size: 12.5px; } .types :global(.ui-seg button .icon), .types :global(.ui-seg button svg) { display: none; } }
 	.results-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; margin-bottom: -12px; }
 	.results-head .count { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.results-head :global(.ui-seg) { flex: none; }
-	.results { display: flex; flex-direction: column; gap: 32px; min-width: 0; transition: opacity var(--dur-fast) var(--ease-out); }
-	.results.holding { opacity: 0.6; }
+	.results { display: flex; flex-direction: column; gap: 32px; min-width: 0; transition: opacity var(--dur-fast) var(--ease-out); } .results.holding { opacity: 0.6; }
 	.h2 { margin: 0; font: var(--t-title3); }
 	.sec { margin: 0; font: var(--t-title2); letter-spacing: var(--t-title2-track); }
 	.h1 { margin: 0; font: var(--t-title1); letter-spacing: -0.02em; }
@@ -768,23 +746,16 @@
 	@media (max-width: 899px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; } }
 	@media (max-width: 599px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; } }
 	.browse-section { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
-	.browse-section:first-of-type { margin-top: 0; }
-	.browse-section h3 { margin: 0; }
+	.browse-section:first-of-type { margin-top: 0; } .browse-section h3 { margin: 0; }
 	/* Ghost tiles use the shared skeleton shimmer (tokens.css .sk), sized like BrowseTile. */
-	.ghost { aspect-ratio: 3 / 4; border-radius: 16px; }
+	.ghost { aspect-ratio: 3 / 4; border-radius: var(--r-panel); }
 	.more .tiles { width: 100%; }
 	.grid-sk { min-width: 0; }
+	.grid.plain-grid { margin-top: 16px; }
 	.results-sk { display: flex; flex-direction: column; gap: 32px; min-width: 0; }
-	.mood-head { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 8px; }
-	.mood-head p { margin: 0; }
+	.mood-head { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 8px; } .mood-head p { margin: 0; }
 	.mood { display: flex; flex-direction: column; gap: 16px; }
 	.muted { color: var(--text-muted); }
-	.recent { display: flex; flex-direction: column; gap: 12px; }
-	/* The same head as a Shelf row: the name at the left, its action at the right edge like See all. */
-	.recent-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-	.clear-all { display: inline-flex; align-items: center; min-height: 44px; flex: none; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--accent-text); font: var(--t-callout); font-weight: 500; cursor: pointer; }
-	.clear-all:hover { text-decoration: underline; text-underline-offset: 3px; }
-	.clear-all:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.chips { display: flex; flex-wrap: wrap; gap: 8px; }
 	.people-chips { margin: 0 0 16px; }
 	.more { min-height: 40px; display: grid; place-items: center; padding: 16px 0; }

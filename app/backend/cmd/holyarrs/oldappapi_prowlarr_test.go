@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
@@ -166,14 +167,14 @@ func TestOldAppProwlarrFlow(t *testing.T) {
 		if c := feed.calls(); len(c) == 0 || c[len(c)-1] != "/0/api" {
 			t.Fatalf("%s: the test did not reach Prowlarr: %v", side.name, c)
 		}
-		// Add: tested first, then kept as a paused Source that may reach
+		// Add: tested first, then kept as a Source that is on that may reach
 		// the local network, with the key in the vault.
 		sent := fillIndexer(t, tmpl, "Lab Tracker (Prowlarr)", feed.URL+"/1/", side.set)
 		sent["priority"], sent["enableRss"], sent["tags"] = 20, true, []any{}
 		added := f.arrOK(side.key, "POST", p+"indexer", jsonOf(sent), 201).(map[string]any)
 		id := num(added["id"])
 		src := f.mustSource(id)
-		if src.State != "disabled" || !src.AllowLocal || src.URL != feed.URL+"/1/api" || !slices.Equal(src.Kinds, []string{side.kind}) ||
+		if src.State != "enabled" || !src.AllowLocal || src.URL != feed.URL+"/1/api" || !slices.Equal(src.Kinds, []string{side.kind}) ||
 			src.Priority != 20 || src.Name != "Lab Tracker (Prowlarr)" || src.SecretRef == nil {
 			t.Fatalf("%s: source %+v", side.name, src)
 		}
@@ -188,6 +189,10 @@ func TestOldAppProwlarrFlow(t *testing.T) {
 			wantCats = []int{5030, 5040, 5070}
 			if src.MinSeeders == nil || *src.MinSeeders != 2 {
 				t.Errorf("seeders: %v", src.MinSeeders)
+			}
+			// Prowlarr's seed goal is kept on the Source.
+			if g := src.Limits.SeedGoal; g == nil || g.Ratio == nil || *g.Ratio != 1.5 || g.Minutes == nil || *g.Minutes != 120 || g.PackMinutes == nil || *g.PackMinutes != 240 {
+				t.Errorf("seed goal: %+v", g)
 			}
 		}
 		if !slices.Equal(src.Categories[side.kind], wantCats) {
@@ -223,15 +228,15 @@ func TestOldAppProwlarrFlow(t *testing.T) {
 		if after := f.mustSource(id); !after.UpdatedAt.Equal(before.UpdatedAt) {
 			t.Fatalf("%s: a read-back update wrote the Source", side.name)
 		}
-		// A changed one is written; it stays paused, its key stays.
+		// A changed one is written; it stays on, its key stays.
 		sent["priority"], sent["name"] = 10, "Lab Tracker 2 (Prowlarr)"
 		f.arrOK(side.key, "PUT", p+"indexer/"+arrItoa(id), jsonOf(sent), 202)
 		src = f.mustSource(id)
-		if src.Priority != 10 || src.Name != "Lab Tracker 2 (Prowlarr)" || src.State != "disabled" || src.SecretRef == nil {
+		if src.Priority != 10 || src.Name != "Lab Tracker 2 (Prowlarr)" || src.State != "enabled" || src.SecretRef == nil {
 			t.Fatalf("%s: changed source %+v", side.name, src)
 		}
 		// Resumed by a person, it stays on through a change of priority,
-		// and is paused again when its address moves.
+		// and stays on when its address moves.
 		if st, b := f.session("POST", "/api/v1/sources/"+arrItoa(id)+"/resume", ""); st != 200 {
 			t.Fatalf("resume: %d %s", st, b)
 		}
@@ -243,7 +248,7 @@ func TestOldAppProwlarrFlow(t *testing.T) {
 		moved := fillIndexer(t, tmpl, "Lab Tracker 2 (Prowlarr)", feed.URL+"/2/", side.set)
 		moved["priority"] = 11
 		f.arrOK(side.key, "PUT", p+"indexer/"+arrItoa(id), jsonOf(moved), 202)
-		if src = f.mustSource(id); src.State != "disabled" || src.URL != feed.URL+"/2/api" {
+		if src = f.mustSource(id); src.State != "enabled" || src.URL != feed.URL+"/2/api" {
 			t.Fatalf("%s: moved source %+v", side.name, src)
 		}
 		if c := feed.calls(); c[len(c)-1] != "/2/api" {
@@ -280,20 +285,75 @@ func TestOldAppProwlarrRules(t *testing.T) {
 		return nil
 	}
 	son := fillIndexer(t, tmpl(f.sonarrKey, "sonarr", "Torznab"), "Both (Prowlarr)", feed.URL+"/5/", nil)
-	rad := fillIndexer(t, tmpl(f.radarrKey, "radarr", "Torznab"), "Both (Prowlarr)", feed.URL+"/5/", nil)
+	// The movies app was set by hand to reach Prowlarr at another address:
+	// the same indexer path and key still join.
+	rad := fillIndexer(t, tmpl(f.radarrKey, "radarr", "Torznab"), "Both (Prowlarr)", strings.Replace(feed.URL, "127.0.0.1", "localhost", 1)+"/5/", nil)
 	sid := num(f.arrOK(f.sonarrKey, "POST", "/sonarr/api/v3/indexer", jsonOf(son), 201).(map[string]any)["id"])
-	// The same indexer on the other side gets its own Source, named with
-	// the side's word, and still reads back with the name sent.
+	// The same indexer on the other side joins that Source (#1748).
 	got := f.arrOK(f.radarrKey, "POST", "/radarr/api/v3/indexer", jsonOf(rad), 201).(map[string]any)
-	rid := num(got["id"])
-	if got["name"] != "Both (Prowlarr)" || f.mustSource(rid).Name != "Both (Prowlarr) (movies)" {
-		t.Errorf("second side: %v %q", got["name"], f.mustSource(rid).Name)
+	if got["name"] != "Both (Prowlarr)" || num(got["id"]) != sid {
+		t.Errorf("second side: %v %v, want Source %d", got["name"], got["id"], sid)
 	}
+	if src := f.mustSource(sid); !slices.Equal(src.Kinds, []string{"movie", "tv"}) || src.Name != "Both (Prowlarr)" || src.URL != feed.URL+"/5/api" {
+		t.Errorf("joined: %v %q", src.Kinds, src.Name)
+	}
+	// The same name again on one side is refused, as the old apps do, never
+	// kept beside the first as "(shows)": Prowlarr sends a site twice when
+	// two of its runs overlap (#1689). Pushes at the same moment too.
+	if st, _, b := f.arr(f.sonarrKey, "POST", "/sonarr/api/v3/indexer?forceSave=true", jsonOf(son)); st != 400 || !strings.Contains(b, "Name") {
+		t.Errorf("same name twice on one side: %d %s", st, b)
+	}
+	twice := fillIndexer(t, tmpl(f.sonarrKey, "sonarr", "Torznab"), "Twice (Prowlarr)", feed.URL+"/6/", nil)
+	var wg sync.WaitGroup
+	var made atomic.Int32
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if st, _, _ := f.arr(f.sonarrKey, "POST", "/sonarr/api/v3/indexer?forceSave=true", jsonOf(twice)); st == 201 {
+				made.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if made.Load() != 1 {
+		t.Errorf("6 pushes of one site at once made %d Sources", made.Load())
+	}
+	for _, x := range arrList(t, "sonarr indexers", f.arrOK(f.sonarrKey, "GET", "/sonarr/api/v3/indexer", "", 200), 2) {
+		if x.(map[string]any)["name"] == "Twice (Prowlarr)" {
+			f.arrOK(f.sonarrKey, "DELETE", "/sonarr/api/v3/indexer/"+arrItoa(num(x.(map[string]any)["id"])), "", 200)
+		}
+	}
+	if st, _, b := f.arr(f.sonarrKey, "DELETE", "/sonarr/api/v3/indexer/"+arrItoa(sid), ""); st != 200 {
+		t.Fatalf("delete: %d %s", st, b)
+	}
+	// A change from the movies app keeps the shows app's address.
+	rad["priority"] = 31
+	f.arrOK(f.radarrKey, "PUT", "/radarr/api/v3/indexer/"+arrItoa(sid), jsonOf(rad), 202)
+	if src := f.mustSource(sid); src.URL != feed.URL+"/5/api" || src.Priority != 31 {
+		t.Errorf("after a movies change: %s %d", src.URL, src.Priority)
+	}
+	// Removing one side keeps the Source for the other.
+	if src := f.mustSource(sid); !slices.Equal(src.Kinds, []string{"movie"}) {
+		t.Errorf("after the shows side left: %v", src.Kinds)
+	}
+	if st, _, _ := f.arr(f.sonarrKey, "GET", "/sonarr/api/v3/indexer/"+arrItoa(sid), ""); st != 404 {
+		t.Errorf("a removed side still reads it: %d", st)
+	}
+	// Once it comes back, it joins again.
+	if back := num(f.arrOK(f.sonarrKey, "POST", "/sonarr/api/v3/indexer", jsonOf(son), 201).(map[string]any)["id"]); back != sid {
+		t.Errorf("came back as Source %d, want %d", back, sid)
+	}
+	rid := sid
+	own := fillIndexer(t, tmpl(f.sonarrKey, "sonarr", "Torznab"), "Shows only (Prowlarr)", feed.URL+"/8/", nil)
+	sid = num(f.arrOK(f.sonarrKey, "POST", "/sonarr/api/v3/indexer", jsonOf(own), 201).(map[string]any)["id"])
+	f.arrOK(f.sonarrKey, "DELETE", "/sonarr/api/v3/indexer/"+arrItoa(rid), "", 200)
 	for _, c := range []struct{ method, path string }{{"GET", "indexer/"}, {"PUT", "indexer/"}, {"DELETE", "indexer/"}} {
 		if st, _, b := f.arr(f.radarrKey, c.method, "/radarr/api/v3/"+c.path+arrItoa(sid), jsonOf(rad)); st != 404 {
 			t.Errorf("radarr %s of a sonarr Source: %d %s", c.method, st, b)
 		}
 	}
+	son = own
 	arrList(t, "radarr indexers", f.arrOK(f.radarrKey, "GET", "/radarr/api/v3/indexer", "", 200), 1)
 	// A Source made by hand is not listed and cannot be changed or deleted
 	// here.
@@ -319,7 +379,7 @@ func TestOldAppProwlarrRules(t *testing.T) {
 		t.Fatalf("dead indexer: %d %s", st, b)
 	}
 	did := num(f.arrOK(f.sonarrKey, "POST", "/sonarr/api/v3/indexer?forceSave=true", jsonOf(dead), 201).(map[string]any)["id"])
-	if src := f.mustSource(did); src.State != "disabled" || src.Format != "newznab" || src.Protocol != "usenet" || src.MinSeeders != nil {
+	if src := f.mustSource(did); src.State != "enabled" || src.Format != "newznab" || src.Protocol != "usenet" || src.MinSeeders != nil {
 		t.Errorf("forced source: %+v", src)
 	}
 	// Another kind of indexer is refused, never pretended.
@@ -334,7 +394,7 @@ func TestOldAppProwlarrRules(t *testing.T) {
 	away := f.arrOK(f.sonarrKey, "GET", "/sonarr/api/v3/indexer/"+arrItoa(sid), "", 200).(map[string]any)
 	for _, x := range away["fields"].([]any) {
 		if x.(map[string]any)["name"] == "baseUrl" {
-			x.(map[string]any)["value"] = feed2.URL + "/5/"
+			x.(map[string]any)["value"] = feed2.URL + "/8/"
 		}
 	}
 	for _, c := range []struct{ method, path string }{{"POST", "indexer/test"}, {"PUT", "indexer/" + arrItoa(sid)}} {
@@ -361,7 +421,7 @@ func TestOldAppProwlarrRules(t *testing.T) {
 	}
 	rad["priority"] = 30
 	f.arrOK(f.radarrKey, "PUT", "/radarr/api/v3/indexer/"+arrItoa(rid), jsonOf(rad), 202)
-	if src := f.mustSource(rid); !src.AllowLocal || src.State != "disabled" {
+	if src := f.mustSource(rid); !src.AllowLocal || src.State != "enabled" {
 		t.Errorf("local network back on: %v %s", src.AllowLocal, src.State)
 	}
 	// A key made by someone who may manage the Library but not change

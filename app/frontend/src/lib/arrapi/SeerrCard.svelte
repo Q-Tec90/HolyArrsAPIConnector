@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { ask } from '#lib/ui/ask.svelte.ts';
+	import { copyText } from '#lib/ui/clipboard.ts';
 	import Words from '#lib/ui/Words.svelte';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
@@ -14,17 +15,18 @@
 	import { pushedRows, type Pushed } from './pushed.ts';
 
 	// Seerr and Overseerr send approved requests to Sonarr and Radarr; this card switches on HolyArrs's small API that answers them in their place. Each side gets its own key, shown once.
-	type Side = 'sonarr' | 'radarr';
+	type Side = 'sonarr' | 'radarr' | 'lidarr';
 	interface Key { side: Side; hint: string; owner: string; owner_active: boolean; created_at: string; last_used_at?: string }
 	interface SideView { side: Side; path: string; url: string; key?: Key }
 	interface Answer { enabled: boolean; delete_files: boolean; sides: SideView[]; pushed?: Pushed }
 
 	const sideWord: Record<Side, { app: string }> = {
 		sonarr: { app: 'Sonarr' },
-		radarr: { app: 'Radarr' }
+		radarr: { app: 'Radarr' },
+		lidarr: { app: 'Lidarr' }
 	};
-	const sideWhat = (side: Side) => t(side === 'sonarr' ? 'arrapi.seerr.shows' : 'arrapi.seerr.movies');
-	const sideWhatLower = (side: Side) => t(side === 'sonarr' ? 'arrapi.seerr.showsLower' : 'arrapi.seerr.moviesLower');
+	const sideWhat = (side: Side) => t(side === 'sonarr' ? 'arrapi.seerr.shows' : side === 'lidarr' ? 'arrapi.seerr.music' : 'arrapi.seerr.movies');
+	const sideWhatLower = (side: Side) => t(side === 'sonarr' ? 'arrapi.seerr.showsLower' : side === 'lidarr' ? 'arrapi.seerr.musicLower' : 'arrapi.seerr.moviesLower');
 
 	let a = $state<Answer | null>(null);
 	const sent = $derived(pushedRows(a?.pushed));
@@ -89,7 +91,7 @@
 
 	async function copy(text: string, done: string) {
 		try {
-			await navigator.clipboard.writeText(text);
+			if (!(await copyText(text))) throw new Error('copy');
 			toasts.push(done, 'ok');
 		} catch {
 			toasts.push(t('arrapi.seerr.copyFail'), 'fail', { body: t('arrapi.seerr.copyFailBody') });

@@ -93,14 +93,15 @@ export const searchSteps: { key: string; label: string; kinds: string[] }[] = [
 	{ key: 'imported', get label() { return W('Imported'); }, kinds: ['import_done', 'import_partly_done', 'adopted', 'media_server_told'] },
 	{ key: 'upgraded', get label() { return W('Upgraded'); }, kinds: ['file_replaced'] },
 	{ key: 'renamed', get label() { return W('Renamed'); }, kinds: ['renamed', 'rename_planned'] },
-	{ key: 'deleted', get label() { return W('Deleted'); }, kinds: ['title_removed', 'episodes_removed', 'file_held', 'holding_cleaned'] },
+	{ key: 'deleted', get label() { return W('Deleted'); }, kinds: ['title_removed', 'episodes_removed', 'movie_file_removed', 'file_held', 'holding_cleaned'] },
 	{ key: 'declined', get label() { return W('Turned down'); }, kinds: ['ask_turned_down', 'release_turned_down', 'ai_ask_turned_down', 'subtitle_turned_down'] },
 	{ key: 'failed', get label() { return W('Failed'); }, kinds: (tabKinds('problems') ?? []).filter((k) => !decideKinds.includes(k)) },
+	{ key: 'stalled', get label() { return W('Stalled'); }, kinds: ['download_stalled'] },
 	{ key: 'asked', get label() { return W('Asked'); }, kinds: ['ask_made', 'ai_ask_made'] },
 	{ key: 'approved', get label() { return W('Approved'); }, kinds: ['ask_approved', 'ai_ask_approved'] },
 	{ key: 'added', get label() { return W('Added'); }, kinds: ['title_added', 'list_synced', 'version_changed', 'gate_opened'] },
 	// Subtitled counts only a subtitle file written beside the video; searches that found nothing keep their own word.
-	{ key: 'subtitles', get label() { return W('Subtitled'); }, kinds: ['subtitle_saved', 'subtitle_upgraded', 'subtitle_synced', 'subtitle_translated', 'subtitle_cleaned'] },
+	{ key: 'subtitles', get label() { return W('Subtitled'); }, kinds: ['subtitle_saved', 'subtitle_upgraded', 'subtitle_synced', 'subtitle_sync_undone', 'subtitle_translated', 'subtitle_cleaned'] },
 	{ key: 'reported', get label() { return W('Reported'); }, kinds: ['report_*'] },
 	{ key: 'decide', get label() { return W('Needs you'); }, kinds: decideKinds },
 	{ key: 'system', get label() { return W('System'); }, kinds: tabKinds('changes', 'system') ?? [] }
@@ -166,7 +167,8 @@ export function toggleStep(steps: string[], key: string): string {
 	return (steps.includes(key) ? steps.filter((s) => s !== key) : [...steps, key]).join(',');
 }
 
-const day = (d: Date) => d.toISOString().slice(0, 10);
+/** A date as the viewer's calendar has it, the way the date inputs write it. */
+const day = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
 /** A span back from now ('' is All time), or Custom (From and To). */
 export const whenSpans: { days: number; label: string }[] = [
@@ -247,17 +249,20 @@ const kindStep: [RegExp, Omit<RowStep, 'failed'>][] = [
 	[/^subtitle_/, { get label() { return W('Subtitles'); }, icon: 'subtitle' }],
 	[/^media_server_told$/, { get label() { return W('In media server'); }, icon: 'tv' }],
 	[/^file_replaced$/, { get label() { return W('Upgraded'); }, icon: 'sparkle' }],
-	[/^(title_removed|episodes_removed|file_held|holding_cleaned|download_removed)$/, { get label() { return W('Deleted'); }, icon: 'trash' }],
-	[/^(signed_in|sign_in_failed|signed_out|api_key_created|api_key_deleted|settings_changed|secrets_imported|account_changed|backup_used)$/, { get label() { return W('System'); }, icon: 'info' }]
+	[/^(title_removed|episodes_removed|movie_file_removed|file_held|holding_cleaned|download_removed)$/, { get label() { return W('Deleted'); }, icon: 'trash' }],
+	[/^(signed_in|sign_in_failed|signed_out|api_key_created|api_key_deleted|settings_changed|secrets_imported|account_changed|backup_used|file_saved)$/, { get label() { return W('System'); }, icon: 'info' }]
 ];
 /** Names a row's newest step; a folded download reads its furthest step. */
 export function rowStep(row: HistoryRow, fallback = ''): RowStep {
 	const kinds = row.events.map((e) => e.Kind);
-	const bad = row.events.find((e) => isProblem(e.Kind) && !fineCheck(e))?.Kind;
-	// Low space and a check's warning stay under the Filter's Failed but never take the fail tone.
+	const imported = row.steps.length ? kinds.indexOf('import_done') : -1;
+	// A successful retry settles earlier download/import failures, which remain in the details.
+	const bad = row.events.find((e, i) => isProblem(e.Kind) && !fineCheck(e) &&
+		(imported < 0 || i < imported || !/^(download_(failed|vanished)|import_(failed|rejected)|file_hold_failed|free_space_low|needs_decision)$/.test(e.Kind)))?.Kind;
+	// Low space and a check's warning stay under the Filter's Failed but read Warning, as on the Health page, never Failed (#1554).
 	// A paused subtitle site waits and comes back on its own.
 	if (bad === 'subtitle_site_paused' && row.steps.length === 0) return { label: W('Paused'), icon: 'alert', failed: false };
-	if (bad && row.steps.length === 0 && (bad === 'free_space_low' || (bad === 'health_broken' && row.head.Data?.state === 'warning'))) return { label: W('Failed'), icon: 'alert', failed: false };
+	if (bad && row.steps.length === 0 && (bad === 'free_space_low' || (bad === 'health_broken' && row.head.Data?.state === 'warning'))) return { label: say('downloads.hl.tag.warning'), icon: 'alert', failed: false };
 	if (bad || row.steps.some((s) => s.state === 'failed')) return { label: bad === 'needs_decision' ? W('Needs you') : W('Failed'), icon: bad === 'needs_decision' ? 'alert' : 'x', failed: true };
 	const pick = row.steps.length ? (kinds.includes('file_replaced') ? 'file_replaced' : kinds.find((k) => /^import_/.test(k)) ?? kinds.find((k) => /^download_(finished|seeding)$/.test(k)) ?? row.head.Kind) : row.head.Kind;
 	const hit = kindStep.find(([re]) => re.test(pick));
@@ -414,7 +419,7 @@ export function rowLinks(row: HistoryRow, titleHref?: string): GoLink[] {
 	}
 	if (titleHref) out.push({ key: 'title', get label() { return W('Title page'); }, href: titleHref });
 	// A copy that was replaced or deleted waits in Recently deleted, shown for its title.
-	const held = row.events.find((e) => e.Kind === 'file_replaced' || e.Kind === 'file_held');
+	const held = row.events.find((e) => (e.Kind === 'file_replaced' || e.Kind === 'file_held') && e.Data?.deleted !== true);
 	if (held) out.push({ key: 'deleted', get label() { return W('Recently deleted'); }, href: held.TitleID ? `/library/deleted?title=${held.TitleID}` : '/library/deleted' });
 	const dl = row.events.map((e) => e.DownloadID ?? (typeof e.Data?.download_id === 'number' ? e.Data.download_id : null)).find((v) => v != null);
 	// Only rows about a release or a download lead to Downloads; a sign-in does not.

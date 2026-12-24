@@ -32,7 +32,7 @@ export interface HistoryRow {
 
 /** The kinds a person can filter by, in the order of the loop. */
 export const kindGroups: KindGroup[] = [
-	{ key: 'add', get label() { return say('downloads.hg.add'); }, kinds: ['title_added', 'adopted', 'list_synced', 'version_changed'] },
+	{ key: 'add', get label() { return say('downloads.hg.add'); }, kinds: ['title_added', 'adopted', 'match_changed', 'list_synced', 'version_changed'] },
 	{ key: 'search', get label() { return say('downloads.hg.search'); }, kinds: ['search_done', 'search_failed', 'feed_checked'] },
 	{ key: 'hold', get label() { return say('downloads.hg.hold'); }, kinds: ['release_held', 'held_removed'] },
 	{ key: 'choose', get label() { return say('downloads.hg.choose'); }, kinds: ['release_chosen', 'release_chosen_by_hand', 'release_turned_down', 'turned_down_removed'] },
@@ -41,7 +41,7 @@ export const kindGroups: KindGroup[] = [
 	{ key: 'fail', get label() { return say('downloads.hg.fail'); }, kinds: ['download_failed', 'download_vanished', 'import_failed', 'import_rejected', 'file_hold_failed'] },
 	{ key: 'import', get label() { return say('downloads.hg.import'); }, kinds: ['import_done', 'import_partly_done', 'file_replaced', 'free_space_low'] },
 	{ key: 'rename', get label() { return say('downloads.hg.rename'); }, kinds: ['renamed', 'rename_planned'] },
-	{ key: 'delete', get label() { return say('downloads.hg.delete'); }, kinds: ['title_removed', 'episodes_removed', 'file_held', 'holding_cleaned', 'download_removed', 'download_not_removed'] },
+	{ key: 'delete', get label() { return say('downloads.hg.delete'); }, kinds: ['title_removed', 'episodes_removed', 'movie_file_removed', 'file_held', 'holding_cleaned', 'download_removed', 'download_not_removed'] },
 	{ key: 'subtitles', get label() { return say('downloads.hg.subtitles'); }, kinds: ['subtitle_*'] },
 	{ key: 'scan', get label() { return say('downloads.hg.scan'); }, kinds: ['library_scanned', 'library_rescanned', 'folder_scanned', 'file_missing', 'file_back', 'library_folder_*', 'title_refreshed', 'episodes_changed', 'details_source_changed'] },
 	{ key: 'decide', get label() { return say('downloads.hg.decide'); }, kinds: ['needs_decision', 'stopped_looking'] },
@@ -109,6 +109,12 @@ export function dateRangeProblem(f: Pick<HistoryFilter, 'from' | 'to'>): string 
 	return f.from && f.to && f.from > f.to ? say('downloads.hd.dateOrder') : '';
 }
 
+/** The start of a picked day in the viewer's time zone, `after` days later. */
+function localMidnight(day: string, after = 0): string {
+	const [y, m, d] = day.split('-').map(Number);
+	return new Date(y, m - 1, d + after).toISOString();
+}
+
 /** Turns the filters into the /events query string. */
 export function historyQuery(f: HistoryFilter): string {
 	const problem = dateRangeProblem(f);
@@ -121,8 +127,9 @@ export function historyQuery(f: HistoryFilter): string {
 	if (f.source) q.set('source', String(f.source));
 	if (f.feed) q.set('feed', '1');
 	else if (f.hideFeed) q.set('feed', '0');
-	if (f.from) q.set('from', f.from);
-	if (f.to) q.set('to', f.to);
+	// The picked days are the viewer's own, as the list groups them; the server reads a bare date as UTC.
+	if (f.from) q.set('from', localMidnight(f.from));
+	if (f.to) q.set('to', localMidnight(f.to, 1));
 	q.set('limit', String(f.limit));
 	if (f.offset) q.set('offset', String(f.offset));
 	return q.toString();

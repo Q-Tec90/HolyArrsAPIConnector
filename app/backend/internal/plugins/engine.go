@@ -13,9 +13,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 )
 
 // Engine refusals.
+
+// ErrOfflineNotStarted: HOLYARRS_OFFLINE=on starts no plugin process.
+var ErrOfflineNotStarted = errors.New("not started: offline mode is on")
 var (
 	ErrNoKey     = errors.New("plugin signing key not set yet")
 	ErrNotLinux  = errors.New("plugins run only on Linux")
@@ -65,6 +70,9 @@ type Engine struct {
 	// NoFileLock is true when this system cannot give plugins the Landlock
 	// file lock. A plugin then starts only when the owner allowed it.
 	NoFileLock bool
+	// NoCaps is true when this system can't apply the memory, process and CPU
+	// caps (no writable, delegated cgroup v2); the Plugins page says so.
+	NoCaps bool
 	// FileLockReason says why: FileLockOldKernel, FileLockBlocked or
 	// FileLockTurnedOff.
 	FileLockReason string
@@ -122,6 +130,8 @@ type Engine struct {
 	statData map[string]Stat
 	statAt   time.Time
 	statBusy bool
+	// statFirst closes when the running stats fetch ends.
+	statFirst chan struct{}
 }
 
 func (e *Engine) init() error {
@@ -155,6 +165,8 @@ type Plugin struct {
 	IconURL     string `json:"icon_url,omitempty"`
 	Details
 	Access *Access `json:"access"`
+	// DownloadTypes are the download types the plugin brings itself.
+	DownloadTypes []string `json:"download_types,omitempty"`
 	// ReachesApp is true when the plugin is handed this server's own address.
 	ReachesApp bool `json:"reaches_app"`
 	// InstallStep is the step of an install under way: downloading,
@@ -174,8 +186,11 @@ type Plugin struct {
 	NeedsApproval []string               `json:"needs_approval,omitempty"`
 	Grants        map[string]FolderGrant `json:"grants,omitempty"`
 	OwnerHosts    []string               `json:"owner_hosts,omitempty"`
-	BlockedCount  int                    `json:"blocked_count,omitempty"`
-	BlockedRecent []BlockedHit           `json:"blocked_recent,omitempty"`
+	// ImportCheckHold: the owner chose to hold downloads in Review when
+	// this import-check plugin cannot answer.
+	ImportCheckHold bool         `json:"import_check_hold,omitempty"`
+	BlockedCount    int          `json:"blocked_count,omitempty"`
+	BlockedRecent   []BlockedHit `json:"blocked_recent,omitempty"`
 	// ScopeGroups are the listed version's API scopes as install lines.
 	ScopeGroups []ScopeGroup `json:"scope_groups,omitempty"`
 	// Resources are the installed version's asked caps; OwnerLimits the
@@ -189,16 +204,17 @@ type Plugin struct {
 	// Test is an installed test version. TestVersion is the newest test
 	// version, when newer than the newest normal one; TestOn is the
 	// owner's choice to get test versions of this plugin.
-	Test        bool   `json:"test,omitempty"`
-	TestVersion string `json:"test_version,omitempty"`
-	TestOn      bool   `json:"test_on,omitempty"`
+	Test          bool     `json:"test,omitempty"`
+	TestVersion   string   `json:"test_version,omitempty"`
+	TestOn        bool     `json:"test_on,omitempty"`
+	ThemeWarnings []string `json:"theme_warnings,omitempty"` // skipped theme files and why (themes.go)
 }
 
 // show copies a manifest's display fields and access onto the row.
 func (p *Plugin) show(m *Manifest) {
 	p.Name, p.Author, p.Description, p.Icon, p.IconURL, p.Details = m.Name, m.Author, m.Description, m.Icon, m.IconURL, m.Details
 	a := m.Access
-	p.Access = &a
+	p.Access, p.DownloadTypes = &a, m.DownloadTypes
 }
 
 // Overview is the answer of the plugin list route.
@@ -223,14 +239,26 @@ type Overview struct {
 	AllowNoNetLock bool   `json:"allow_no_net_lock"`
 	NoNetLockAsked bool   `json:"no_net_lock_asked"`
 	NetLockReason  string `json:"net_lock_reason,omitempty"`
+	// NoCaps is true when this system can't apply the memory, process and
+	// CPU caps (no delegated cgroup v2), so plugins run without them.
+	NoCaps bool `json:"no_caps"`
 	// ListBad is true when the plugin list arrived but failed its signature
 	// check. A list that can't be reached (no address yet, 404) is not bad:
 	// the page just shows no plugins.
 	ListBad bool `json:"list_bad"`
 	// DevMode is on when the owner runs unsigned plugins from DevDir.
-	DevMode bool     `json:"dev_mode"`
-	DevDir  string   `json:"dev_dir,omitempty"`
-	Plugins []Plugin `json:"plugins"`
+	DevMode bool   `json:"dev_mode"`
+	DevDir  string `json:"dev_dir,omitempty"`
+	// AutoUpdates is false when HOLYARRS_ADDON_UPDATES=off or offline mode
+	// stops the automatic list, language and site-card checks.
+	AutoUpdates bool `json:"auto_updates"`
+	// Offline is HOLYARRS_OFFLINE=on: nothing is fetched from HolyArrs, so
+	// Refresh, installs and updates are turned off.
+	Offline bool `json:"offline,omitempty"`
+	// LanguagePacks are the language packs' download numbers, when known;
+	// that card is not a listed plugin.
+	LanguagePacks *Stat    `json:"language_packs,omitempty"`
+	Plugins       []Plugin `json:"plugins"`
 }
 
 // List shows the plugins of the cached signed list (fetched once when none
@@ -243,7 +271,7 @@ func (e *Engine) List(ctx context.Context) (*Overview, error) {
 	if err != nil {
 		return nil, err
 	}
-	ov := &Overview{KeySet: len(e.Keys) > 0, CanRun: e.Runner != nil, NoFileLock: e.Runner != nil && e.NoFileLock, Plugins: []Plugin{}}
+	ov := &Overview{KeySet: len(e.Keys) > 0, CanRun: e.Runner != nil, NoFileLock: e.Runner != nil && e.NoFileLock, NoCaps: e.Runner != nil && e.NoCaps, Plugins: []Plugin{}}
 	if ov.NoFileLock {
 		ov.FileLockReason = e.FileLockReason
 		if ov.FileLockReason == "" {
@@ -255,6 +283,7 @@ func (e *Engine) List(ctx context.Context) (*Overview, error) {
 		ov.DevDir = e.DevDir()
 	}
 	e.showNetLock(ov, st)
+	ov.AutoUpdates, ov.Offline = e.AutoUpdatesOn(), outbound.Offline()
 	if !st.BlockCheckedAt.IsZero() {
 		at := st.BlockCheckedAt
 		ov.BlocklistCheckedAt = &at
@@ -298,7 +327,13 @@ func (e *Engine) List(ctx context.Context) (*Overview, error) {
 	stats := e.stats()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Scopes an installed plugin was granted outside its manifest (the 1.3.0 upgrade's network.forward for an old
+	// Tailscale): they count for the install groups and their red warnings too.
+	kept := map[string][]string{}
 	for id, in := range st.Plugins {
+		if in.Approval != nil {
+			kept[id] = in.Approval.Kept
+		}
 		p, ok := rows[id]
 		if !ok {
 			p = &Plugin{ID: id, Version: in.Version}
@@ -311,6 +346,10 @@ func (e *Engine) List(ctx context.Context) (*Overview, error) {
 			p.Version = in.Version
 		}
 		_, p.Running = e.procs[id]
+		if outbound.Offline() && !p.Running && (in.Enabled || listsReason(in.DisabledReason)) {
+			p.DisabledReason = ErrOfflineNotStarted.Error()
+		}
+		p.ThemeWarnings = e.savedThemes(id).Warnings
 		im := e.readManifest(id)
 		e.showAccess(p, in, im)
 		if m := im; m != nil && m.Version == in.Version {
@@ -323,10 +362,13 @@ func (e *Engine) List(ctx context.Context) (*Overview, error) {
 		}
 	}
 	order = e.showDev(st, rows, order)
+	if s, ok := stats["language-packs"]; ok {
+		ov.LanguagePacks = &s
+	}
 	for _, id := range order {
 		rows[id].InstallStep, rows[id].InstallError = e.steps[id], e.fails[id]
 		rows[id].ReachesApp = e.Forwards != nil && e.Forwards(id)
-		rows[id].ScopeGroups = scopeGroups(rows[id].Access)
+		rows[id].ScopeGroups = scopeGroups(withKept(rows[id].Access, kept[id]))
 		if s, ok := stats[id]; ok {
 			s := s
 			rows[id].Stats = &s
@@ -367,6 +409,9 @@ func (e *Engine) cachedList(ctx context.Context) (raw []byte, bad bool) {
 // none); an update keeps what was approved and is held at start when it
 // asks for more.
 func (e *Engine) Install(ctx context.Context, id string, approve ...ApproveInput) (*Installed, error) {
+	if outbound.Offline() {
+		return nil, outbound.ErrOffline
+	}
 	if err := e.init(); err != nil {
 		return nil, err
 	}
@@ -539,6 +584,7 @@ func (e *Engine) install(ctx context.Context, id string, ap *ApproveInput) (*Ins
 		return nil, err
 	}
 	e.saveManifest(id, manRaw)
+	e.saveThemes(ctx, id, acc.Manifest, func(rel string) ([]byte, error) { return e.fetch(ctx, base+rel) })
 	if fresh {
 		if err := e.firstApproval(id, ap); err != nil {
 			return nil, err
@@ -553,221 +599,6 @@ func (e *Engine) install(ctx context.Context, id string, ap *ApproveInput) (*Ins
 		return nil, err
 	}
 	return e.installed(id)
-}
-
-// Start enables id and starts it after the start checks.
-func (e *Engine) Start(ctx context.Context, id string) error {
-	if err := e.init(); err != nil {
-		return err
-	}
-	if e.Runner == nil {
-		return ErrNotLinux
-	}
-	e.opMu.Lock()
-	defer e.opMu.Unlock()
-	if err := e.store.SetEnabled(id, true, ""); err != nil {
-		return err
-	}
-	return e.start(id)
-}
-
-// start runs id with the cached lists. The process lives with the app, not
-// with the request that started it. A failed start disables the plugin with
-// the reason.
-func (e *Engine) start(id string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if _, ok := e.procs[id]; ok {
-		return nil
-	}
-	var in StartInput
-	if st, _ := e.store.Load(); st == nil || st.Plugins[id] == nil || !st.Plugins[id].Dev {
-		var err error
-		if in, err = e.startInput(); err != nil {
-			_ = e.store.SetEnabled(id, false, err.Error())
-			return err
-		}
-	}
-	e.backfillKey(id, in.PublicKey)
-	var env []string
-	if e.Env != nil {
-		env = e.Env(id)
-	}
-	env = append(env, e.tokenEnv(id, env)...)
-	env = append(env, e.settingsEnv(id)...)
-	acc, err := e.startAccess(id, env)
-	if err != nil {
-		e.revoke(id)
-		_ = e.store.SetEnabled(id, false, err.Error())
-		return err
-	}
-	fd, after, err := e.prepareFeed(id, &acc)
-	if err != nil {
-		for _, f := range acc.Folders {
-			f.File.Close()
-		}
-		if acc.Proxy != nil {
-			acc.Proxy.Close()
-		}
-		return err
-	}
-	p, err := e.store.Start(context.Background(), e.Runner, id, in, nil, env, acc)
-	for _, f := range acc.Folders {
-		f.File.Close() // the plugin has its own copy
-	}
-	if err != nil {
-		e.abandonFeed(fd, acc)
-		if acc.Proxy != nil {
-			acc.Proxy.Close()
-		}
-		e.revoke(id)
-		_ = e.store.SetEnabled(id, false, err.Error())
-		return err
-	}
-	if acc.Proxy != nil && e.NoNetLock {
-		log.Printf("plugins: %s started WITHOUT the network lock (%s): the owner allowed it on the Plugins page; UDP and raw sockets stay blocked", id, e.NetLockReason)
-	}
-	if e.NoFileLock {
-		log.Printf("plugins: %s started WITHOUT the file lock (%s): the owner allowed it on the Plugins page; memory, process and CPU limits stay on", id, e.FileLockReason)
-	}
-	e.procs[id] = p
-	e.attachFeed(id, fd, after)
-	go func() {
-		werr := p.Wait()
-		e.dropFeed(id, fd)
-		if acc.Proxy != nil {
-			acc.Proxy.Close()
-		}
-		e.mu.Lock()
-		own := e.procs[id] == p // still listed: it ended on its own, not by Stop
-		if own {
-			delete(e.procs, id)
-			e.revoke(id)
-		}
-		e.mu.Unlock()
-		if own {
-			e.exited(id, werr)
-		}
-	}()
-	return nil
-}
-
-// exited records a plugin that ended on its own: it is logged and turned
-// off with the reason, so the page shows why and offers Start. It is not
-// restarted, so a crashing plugin never loops.
-func (e *Engine) exited(id string, err error) {
-	why := "stopped on its own"
-	if err != nil {
-		why += " (" + err.Error() + ")"
-	}
-	log.Printf("plugins: %s %s", id, why)
-	e.opMu.Lock()
-	defer e.opMu.Unlock()
-	e.mu.Lock()
-	_, again := e.procs[id] // started again meanwhile
-	e.mu.Unlock()
-	if !again {
-		_ = e.store.SetEnabled(id, false, why)
-	}
-}
-
-// Stop ends id and keeps it disabled until started again.
-func (e *Engine) Stop(id string) error {
-	if err := e.init(); err != nil {
-		return err
-	}
-	e.opMu.Lock()
-	defer e.opMu.Unlock()
-	if err := e.stopProc(id); err != nil {
-		return err
-	}
-	return e.store.SetEnabled(id, false, stoppedByOwner)
-}
-
-// Remove stops id and deletes it with its settings and data.
-func (e *Engine) Remove(id string) error {
-	if err := e.init(); err != nil {
-		return err
-	}
-	e.opMu.Lock()
-	defer e.opMu.Unlock()
-	if _, err := e.installed(id); err != nil {
-		return err
-	}
-	// Stop before Remove takes the store lock: start holds e.mu then the
-	// store lock, so the other order could deadlock.
-	if err := e.stopProc(id); err != nil {
-		return fmt.Errorf("stopping plugin: %w", err)
-	}
-	if err := e.store.Remove(id, RemoveDelete); err != nil {
-		return err
-	}
-	os.Remove(filepath.Join(e.Dir, manifestDir, id+".json"))
-	return nil
-}
-
-// dropKept wipes plugins an earlier build removed but kept the data of, so
-// they show as not installed and can be installed again.
-func (e *Engine) dropKept() {
-	st, err := e.store.Load()
-	if err != nil {
-		return
-	}
-	for id, p := range st.Plugins {
-		if p.Enabled || p.DisabledReason != keptReason {
-			continue
-		}
-		if err := e.store.Remove(id, RemoveDelete); err != nil {
-			log.Printf("plugins: clearing removed %s: %v", id, err)
-			continue
-		}
-		os.Remove(filepath.Join(e.Dir, manifestDir, id+".json"))
-	}
-}
-
-// StartEnabled starts every enabled plugin at app start. A plugin that
-// fails its start checks is disabled by them and logged.
-func (e *Engine) StartEnabled() {
-	if _, err := os.Stat(e.Dir); errors.Is(err, os.ErrNotExist) {
-		return // nothing installed yet
-	}
-	if err := e.init(); err != nil {
-		log.Printf("plugins: %v", err)
-		return
-	}
-	st, err := e.store.Load()
-	if err != nil {
-		log.Printf("plugins: %v", err)
-		return
-	}
-	for id, p := range st.Plugins {
-		if !p.Enabled {
-			continue
-		}
-		if e.Runner == nil {
-			log.Printf("plugins: %s not started: %v", id, ErrNotLinux)
-			continue
-		}
-		if err := e.start(id); err != nil {
-			log.Printf("plugins: %s not started, disabled: %v", id, err)
-		}
-	}
-}
-
-// StopAll ends every running plugin (app shutdown).
-func (e *Engine) StopAll() {
-	if e.init() != nil {
-		return
-	}
-	e.mu.Lock()
-	ids := make([]string, 0, len(e.procs))
-	for id := range e.procs {
-		ids = append(ids, id)
-	}
-	e.mu.Unlock()
-	for _, id := range ids {
-		_ = e.stopProc(id)
-	}
 }
 
 func (e *Engine) installed(id string) (*Installed, error) {

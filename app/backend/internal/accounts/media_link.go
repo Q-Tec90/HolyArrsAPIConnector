@@ -28,6 +28,9 @@ type LinkServer struct {
 	Name string
 	Kind string
 	URL  string
+	// WebURL is the address people open to watch; empty when unset.
+	// Unlike URL it is meant to be shown.
+	WebURL string
 }
 
 // ServerAccount is one account on a media server.
@@ -49,6 +52,37 @@ type MediaLinks struct {
 	Linked   func()
 	// Forget deletes the saved media servers of one kind (unlink during first-run setup).
 	Forget func(ctx context.Context, kind string) error
+	// Libraries, Make and Unmake let an invite make the new person's account
+	// on a Jellyfin or Emby server: Libraries lists the libraries a
+	// new account can be given, Make makes one (nil libraries: every one)
+	// and returns its id there, Unmake deletes one again. Make answers
+	// ErrMediaNameTaken when the server has that name already.
+	Libraries func(ctx context.Context, serverID int64) ([]AccountLibrary, error)
+	// A copyFrom account id starts the new account with that account's
+	// settings in place of libraries; Template says whether it may.
+	Make     func(ctx context.Context, serverID int64, name, password string, libraries []string, copyFrom string) (string, error)
+	Unmake   func(ctx context.Context, serverID int64, id string) error
+	Template func(ctx context.Context, serverID int64, id string) error
+	// TurnOff disables an account an invite made, keeping it.
+	TurnOff func(ctx context.Context, serverID int64, id string) error
+	// Plex lists the switched-on Plex servers and PlexMachine gives one's
+	// machine identifier, so an invite can share its libraries.
+	Plex        func(ctx context.Context) ([]LinkServer, error)
+	PlexMachine func(ctx context.Context, serverID int64) (string, error)
+	// Owners lists the switched-on servers with one account that always
+	// counts for the owner (Kodi), so the picker can show them unpickable.
+	Owners func(ctx context.Context) ([]OwnerServer, error)
+}
+
+// OwnerServer is a media server with a single account that counts for the
+// owner without a link: Kodi keeps one watch state for the profile in use.
+// Account is that profile's name; Error says why it could not be read.
+type OwnerServer struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Account string `json:"account"`
+	Error   string `json:"error,omitempty"`
 }
 
 // SetMediaLinks wires the media servers in; call it before serving.
@@ -59,6 +93,8 @@ func (a *Auth) mediaLinkRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/v1/auth/media-link/{server}", a.myMediaLink)
 	m.HandleFunc("DELETE /api/v1/auth/media-link/{kind}", a.myMediaUnlink)
 	m.HandleFunc("GET /api/v1/users/media-accounts", a.serverAccounts)
+	m.HandleFunc("GET /api/v1/users/invite-media", a.inviteMediaServers)
+	m.HandleFunc("GET /api/v1/users/{id}/invite-accounts", a.userInviteAccounts)
 	m.HandleFunc("PUT /api/v1/users/{id}/media-link", a.userMediaLink)
 	m.HandleFunc("DELETE /api/v1/users/{id}/media-link/{kind}", a.userMediaUnlink)
 }
@@ -71,7 +107,7 @@ func (a *Auth) linkServers(ctx context.Context) ([]LinkServer, error) {
 	ms, err := a.media.Servers(ctx)
 	out := ms[:0:0]
 	for _, m := range ms {
-		if m.Kind == ProviderJellyfin || m.Kind == ProviderEmby {
+		if serverWay(m.Kind) || pluginLink(m.Kind) {
 			out = append(out, m)
 		}
 	}
@@ -99,6 +135,25 @@ type mediaServerView struct {
 	Kind string `json:"kind"`
 }
 
+// mayListServer says whether a person is shown a server of this kind. The
+// owner and admins see every one. Anyone else who came in through a media
+// server (a Plex, Jellyfin or Emby link) sees only the kinds they are linked
+// to, so a Jellyfin person is not told the owner also runs Emby, and a Plex
+// person sees neither; the owner can still link them in Settings > Users.
+// A person with a HolyArrs password only and no link sees every one, since
+// linking it themselves is their only way to their watched marks.
+func mayListServer(role string, links []LinkView, plex bool, kind string) bool {
+	if role == webserver.RoleOwner || role == webserver.RoleAdmin || (len(links) == 0 && !plex) {
+		return true
+	}
+	for _, l := range links {
+		if l.Provider == kind {
+			return true
+		}
+	}
+	return false
+}
+
 // myMediaLinks lists the servers I may link to and my Jellyfin and Emby links.
 func (a *Auth) myMediaLinks(w http.ResponseWriter, r *http.Request) {
 	who, ok := webserver.From(r.Context())
@@ -111,14 +166,28 @@ func (a *Auth) myMediaLinks(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "media link", err)
 		return
 	}
-	servers := []mediaServerView{}
-	for _, m := range ms {
-		servers = append(servers, mediaServerView{m.ID, m.Name, m.Kind})
+	// web_url is the address people open to watch, so the home page can offer it.
+	type serverView struct {
+		mediaServerView
+		WebURL string `json:"web_url,omitempty"`
 	}
 	links, err := mediaLinksOf(r.Context(), a.s.Read(), who.UserID)
 	if err != nil {
 		serverError(w, "media link", err)
 		return
+	}
+	_, perr := plexExternalID(r.Context(), a.s.Read(), who.UserID)
+	if perr != nil && !errors.Is(perr, sql.ErrNoRows) {
+		serverError(w, "media link", perr)
+		return
+	}
+	plex := perr == nil
+	servers := []serverView{}
+	for _, m := range ms {
+		if pluginLink(m.Kind) || !mayListServer(who.Role, links, plex, m.Kind) {
+			continue
+		}
+		servers = append(servers, serverView{mediaServerView{m.ID, m.Name, m.Kind}, m.WebURL})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"servers": servers, "links": links})
 }
@@ -136,7 +205,7 @@ func (a *Auth) myMediaLink(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "media link", err)
 		return
 	}
-	if !found {
+	if !found || pluginLink(m.Kind) { // only the owner links people on a plugin server
 		fail(w, http.StatusNotFound, "no such media server")
 		return
 	}
@@ -170,7 +239,7 @@ func (a *Auth) myMediaLink(w http.ResponseWriter, r *http.Request) {
 func (a *Auth) mediaLinkDone(w http.ResponseWriter, r *http.Request, userID int64, kind, name string, err error) bool {
 	switch {
 	case errors.Is(err, errTaken):
-		what := "this " + kind + " account"
+		what := "this " + a.linkWord(r.Context(), kind) + " account"
 		fail(w, http.StatusConflict, what+" is already linked to another HolyArrs user")
 		return false
 	case errors.Is(err, errNotAllowed):
@@ -187,7 +256,7 @@ func (a *Auth) mediaLinkDone(w http.ResponseWriter, r *http.Request, userID int6
 		serverError(w, "media link", err)
 		return false
 	}
-	a.accountEvent(r, userID, "sign_in_linked", byName(r)+" linked the "+kind+" account "+outsideName(name)+" to "+a.userName(r.Context(), userID), map[string]any{"provider": kind})
+	a.accountEvent(r, userID, "sign_in_linked", byName(r)+" linked the "+a.linkWord(r.Context(), kind)+" account "+outsideName(name)+" to "+a.userName(r.Context(), userID), map[string]any{"provider": kind})
 	if a.media.Linked != nil {
 		a.media.Linked()
 	}
@@ -228,6 +297,9 @@ func (a *Auth) linkMediaTx(ctx context.Context, tx *sql.Tx, userID int64, m Link
 // relinkKeepsWayIn refuses replacing a link that is the person's only way
 // in, unless the new server is the one people sign in with.
 func (a *Auth) relinkKeepsWayIn(ctx context.Context, tx *sql.Tx, userID int64, m LinkServer) error {
+	if pluginLink(m.Kind) {
+		return nil // a plugin link was never a way in
+	}
 	if sameServer(a.way(ctx, m.Kind).URL, m.URL) {
 		return nil
 	}
@@ -273,7 +345,9 @@ func (a *Auth) myMediaUnlink(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64, kind string, self bool) {
-	if kind != ProviderJellyfin && kind != ProviderEmby {
+	plugin := pluginLink(kind)
+	// Only the owner removes a plugin link, as only the owner makes one.
+	if (!serverWay(kind) && !plugin) || (plugin && self) {
 		fail(w, http.StatusNotFound, "no such linked sign-in")
 		return
 	}
@@ -288,7 +362,7 @@ func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64,
 		if err != nil {
 			return err
 		}
-		if hash == "" && others == 0 {
+		if hash == "" && others == 0 && !plugin {
 			return errNoWayIn
 		}
 		n, err := deleteMediaLink(ctx, tx, userID, kind)
@@ -297,6 +371,9 @@ func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64,
 		}
 		if n == 0 {
 			return sql.ErrNoRows
+		}
+		if plugin {
+			return nil // no sign-in way or session hangs on it
 		}
 		// During first-run setup the link turned this sign-in way on (linkSetupServerTx); unlinking it there turns it off again.
 		inSetup = database.SettingOr(ctx, tx, settingsGroup, settingFirstRunDone, "") != "1"
@@ -332,7 +409,7 @@ func (a *Auth) unlinkMedia(w http.ResponseWriter, r *http.Request, userID int64,
 		a.forgetSetupServer(ctx, kind)
 	}
 	a.dropTickets(func(t *ticket) bool { return t.userID == userID && t.method == kind })
-	a.accountEvent(r, userID, "sign_in_unlinked", byName(r)+" unlinked the "+kind+" account of "+a.userName(ctx, userID), map[string]any{"provider": kind})
+	a.accountEvent(r, userID, "sign_in_unlinked", byName(r)+" unlinked the "+a.linkWord(r.Context(), kind)+" account of "+a.userName(ctx, userID), map[string]any{"provider": kind})
 	if a.media.Linked != nil {
 		a.media.Linked()
 	}
@@ -352,7 +429,8 @@ func (a *Auth) forgetSetupServer(ctx context.Context, kind string) {
 
 // serverAccounts lists every connected Jellyfin and Emby server with its
 // accounts, for the owner picking one in Settings > Users. A server that
-// does not answer comes with an empty list and its error.
+// does not answer comes with an empty list and its error. Kodi comes apart,
+// in owner_servers: its one account always counts for the owner.
 func (a *Auth) serverAccounts(w http.ResponseWriter, r *http.Request) {
 	if !ownerOnly(w, r) {
 		return
@@ -389,7 +467,16 @@ func (a *Auth) serverAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, v)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
+	owners := []OwnerServer{}
+	if a.media.Owners != nil {
+		got, err := a.media.Owners(r.Context())
+		if err != nil {
+			serverError(w, "media accounts", err)
+			return
+		}
+		owners = append(owners, got...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "owner_servers": owners})
 }
 
 // userMediaLink links a person to an account the owner picked on a server.

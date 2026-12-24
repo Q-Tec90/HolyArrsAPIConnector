@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +16,6 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/secrets"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/migrate/secretsfile"
-	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 )
 
 // KindMove is the Job that runs an approved move; KindUndo undoes one.
@@ -26,9 +24,8 @@ const (
 	KindUndo = "migrate_undo"
 )
 
-// Results a report line can have. The dry run says what would happen
-// (create, adopt, change); the move says what did (created, adopted,
-// changed).
+// Results a report line can have. The dry run says what would happen (create,
+// adopt, change); the move says what did (created, adopted, changed).
 const (
 	ResCreate   = "create"
 	ResCreated  = "created"
@@ -182,6 +179,7 @@ func LoadPlan(ctx context.Context, st *database.Store, ids []int64, ch Choices) 
 		}
 		in = append(in, Input{ID: id, Snap: s})
 	}
+	ch.Libraries = append(ch.Libraries, libraryFolders(ctx, st)...)
 	return BuildPlan(in, ch), nil
 }
 
@@ -190,6 +188,11 @@ func LoadPlan(ctx context.Context, st *database.Store, ids []int64, ch Choices) 
 // name, or else to the only Library folder here of the same kind (an old
 // Sonarr "/data/TV Shows" goes to the one shows folder).
 func SuggestRules(ctx context.Context, st *database.Store, p *Plan) []PathRule {
+	return append(suggestUnseen(ctx, st, p), fourKRules(p, HereFolders(ctx, st))...)
+}
+
+// suggestUnseen is SuggestRules for old folders this server cannot see.
+func suggestUnseen(ctx context.Context, st *database.Store, p *Plan) []PathRule {
 	var here []string
 	kindOf := map[string]string{}
 	rows, err := st.Read().QueryContext(ctx, "SELECT path, kind FROM library_folders ORDER BY id")
@@ -259,9 +262,8 @@ func holdsTitles(p *Plan, old, here string) bool {
 	seen := false
 	for _, g := range p.Groups {
 		for _, it := range g.Items {
-			if t := it.Title; t != nil && t.Folder != "" && libs[t.Library] {
-				seen = true
-				if isDir(filepath.Join(here, t.Folder)) {
+			for _, pl := range titlePlaces(it.Title) {
+				if seen = seen || libs[pl[0]]; libs[pl[0]] && isDir(filepath.Join(here, pl[1])) {
 					return true
 				}
 			}
@@ -321,19 +323,27 @@ type run struct {
 	// check has no overall time limit, only one per lookup (dryCallLimit).
 	watch     func(done, total int, name, result string)
 	unchecked []TitlePlan
-	// foldersOff says the Library folders group was left out; coming lists,
-	// per kind, the planned Library folders on this server that this run adds.
+	// foldersOff says the Library folders group was left out; coming lists the
+	// planned Library folders here this run adds, by kind (comingAll: in order).
 	foldersOff bool
 	coming     map[string][]string
+	comingAll  []string
 	// left names the planned Library folders set to "Don't bring them";
 	// unseen, by the folder here a path rule points at, an old folder this
 	// server cannot see whose titles are not in that folder.
 	left   map[string]bool
 	unseen map[string]string
+	// claimed is the dry run's record of the folders this import's titles
+	// take here, by claimKey: claimMain for a title's own folder, claimFourK
+	// for a merged movie's 4K copy. The real run reads the Library instead.
+	claimed map[string]string
 	// movieFolders counts the movies of this import by folder name, any case.
 	movieFolders map[string]int
 	// prowlarr is the kept Prowlarr address and key, read once.
 	prowlarr *secretsfile.MoveCredential
+	// noWait: titles the metadata server keeps out fail at once (deferred is set)
+	// and are tried again, waiting, after the rest of the import.
+	noWait, deferred bool
 }
 
 // referenceTime returns the persisted start of this move. Source timestamps
@@ -363,9 +373,9 @@ func (r *run) sourceOrMoveTime(source string) (time.Time, error) {
 }
 
 // folderGroup reads the Library folders group: whether it was left out,
-// and the folders on this server it adds.
+// and the folders on this server it adds (none whose part is off).
 func (r *run) folderGroup(p *Plan) {
-	r.coming, r.left, r.unseen, r.movieFolders = map[string][]string{}, map[string]bool{}, map[string]string{}, map[string]int{}
+	r.coming, r.comingAll, r.left, r.unseen, r.movieFolders = map[string][]string{}, nil, map[string]bool{}, map[string]string{}, map[string]int{}
 	for _, g := range p.Groups {
 		for _, it := range g.Items {
 			if t := it.Title; t != nil && t.Kind == "movie" {
@@ -383,8 +393,9 @@ func (r *run) folderGroup(p *Plan) {
 			if f := it.Folder; f != nil && f.Path != f.OldPath && !isDir(filepath.FromSlash(f.OldPath)) && !holdsTitles(p, f.OldPath, f.Path) {
 				r.unseen[filepath.Clean(filepath.FromSlash(f.Path))] = f.OldPath
 			}
-			if f := it.Folder; f != nil && !g.Skipped && !f.Left && isDir(filepath.FromSlash(f.Path)) {
+			if f := it.Folder; f != nil && !g.Skipped && !f.Left && r.m.partOn(partOf(it)) && isDir(filepath.FromSlash(f.Path)) {
 				r.coming[f.Kind] = append(r.coming[f.Kind], filepath.Clean(filepath.FromSlash(f.Path)))
+				r.comingAll = append(r.comingAll, filepath.Clean(filepath.FromSlash(f.Path)))
 			}
 		}
 	}
@@ -460,54 +471,76 @@ func (m *Mover) run(ctx context.Context, moveID int64, p *Plan, dry bool, by dom
 		total += len(g.Items)
 	}
 	done := 0
-	for _, g := range p.Groups {
-		for _, it := range g.Items {
-			if ctx.Err() != nil {
+	type later struct {
+		it   Item
+		line int
+	}
+	var again []later
+	r.noWait = !dry && library.HasAdoptWait(ctx)
+	// handle brings in one item and writes its line; a retry puts the line
+	// where the first try left it (at, or -1 for a new line).
+	handle := func(g *Group, it Item, at int) {
+		if ctx.Err() != nil {
+			if at < 0 {
 				r.line(g.Name, it, ResFailed, "the import was stopped before this", "")
-				continue
 			}
-			var res, detail string
-			r.choose = ""
-			r.attn, r.attnFolder, r.found, r.attnTitle, r.here, r.missing = "", "", "", 0, "", ""
-			switch {
-			case g.Skipped && !strings.HasPrefix(it.Key, "names:"):
-				res, detail = ResSkipped, "you left "+strings.ToLower(GroupLabels[g.Name])+" out"
-			case partOf(it) != "" && !m.partOn(partOf(it)):
-				res, detail = ResSkipped, "its part is off"
-			default:
-				res, detail = r.one(g.Name, it)
+			return
+		}
+		var res, detail string
+		r.choose, r.deferred = "", false
+		r.attn, r.attnFolder, r.found, r.attnTitle, r.here, r.missing = "", "", "", 0, "", ""
+		switch {
+		case g.Skipped && !strings.HasPrefix(it.Key, "names:"):
+			res, detail = ResSkipped, "you left "+strings.ToLower(GroupLabels[g.Name])+" out"
+		case partOf(it) != "" && !m.partOn(partOf(it)):
+			res, detail = ResSkipped, "its part is off"
+		default:
+			res, detail = r.one(g.Name, it)
+		}
+		if r.deferred && at < 0 && res == ResFailed {
+			again = append(again, later{it, len(r.rep.Lines)})
+		}
+		// The old app's past downloads come to the title's History,
+		// also for a title moved before.
+		if !r.dry && it.Title != nil && len(it.Title.History) > 0 && (res == ResAlready || res == ResAdopted || res == ResCreated || res == ResChanged) {
+			if id := r.titleHere(it.Title); id != 0 {
+				r.bringPast(id, it.Title)
 			}
-			// The old app's past downloads come to the title's History,
-			// also for a title moved before.
-			if !r.dry && it.Title != nil && len(it.Title.History) > 0 && (res == ResAlready || res == ResAdopted || res == ResCreated || res == ResChanged) {
-				if id := r.titleHere(it.Title); id != 0 {
-					r.bringPast(id, it.Title)
-				}
-			}
-			needs := ""
-			if res == ResCreated || res == ResCreate {
-				needs = it.Needs
-			}
-			r.line(g.Name, it, res, detail, needs)
-			if r.found != "" {
-				r.rep.Lines[len(r.rep.Lines)-1].Name = r.found
-			}
-			if res == ResNotFound && r.missing != "" {
-				r.rep.Lines[len(r.rep.Lines)-1].missing = r.missing
-			}
-			if r.attn != "" {
-				l := &r.rep.Lines[len(r.rep.Lines)-1]
-				l.Attention, l.Folder, l.TitleID = r.attn, r.attnFolder, r.attnTitle
-			}
-			if r.here != "" {
-				l := &r.rep.Lines[len(r.rep.Lines)-1]
-				l.Here, l.TitleID = r.here, r.attnTitle
-			}
-			if r.choose != "" {
-				l := &r.rep.Lines[len(r.rep.Lines)-1]
-				l.Choose = r.choose
-				l.open = res == ResSkipped && it.Person != nil && it.Person.Choice != PersonSkip
-			}
+		}
+		needs := ""
+		if res == ResCreated || res == ResCreate {
+			needs = it.Needs
+		}
+		if at >= 0 {
+			r.rep.Counts[r.rep.Lines[at].Result]--
+		}
+		r.line(g.Name, it, res, detail, needs)
+		if at >= 0 {
+			last := len(r.rep.Lines) - 1
+			r.rep.Lines[at] = r.rep.Lines[last]
+			r.rep.Lines = r.rep.Lines[:last]
+		}
+		l := &r.rep.Lines[len(r.rep.Lines)-1]
+		if at >= 0 {
+			l = &r.rep.Lines[at]
+		}
+		if r.found != "" {
+			l.Name = r.found
+		}
+		if res == ResNotFound && r.missing != "" {
+			l.missing = r.missing
+		}
+		if r.attn != "" {
+			l.Attention, l.Folder, l.TitleID = r.attn, r.attnFolder, r.attnTitle
+		}
+		if r.here != "" {
+			l.Here, l.TitleID = r.here, r.attnTitle
+		}
+		if r.choose != "" {
+			l.Choose = r.choose
+			l.open = res == ResSkipped && it.Person != nil && it.Person.Choice != PersonSkip
+		}
+		if at < 0 {
 			done++
 			if watch != nil {
 				watch(done, total, it.Name, res)
@@ -517,6 +550,37 @@ func (m *Mover) run(ctx context.Context, moveID int64, p *Plan, dry bool, by dom
 			}
 		}
 	}
+	for gi := range p.Groups {
+		g := &p.Groups[gi]
+		for _, it := range g.Items {
+			handle(g, it, -1)
+		}
+		// Titles the metadata server kept out are tried again together once
+		// the rest of their group is in, one wait per round (not one per
+		// title), so one stuck title never holds the others back. It runs
+		// before the later groups, whose items (turned-down releases, asks)
+		// need their title in the Library. A title that comes in starts the
+		// waits over.
+		got := false
+		for len(again) > 0 && library.AdoptWaitRound(ctx, len(again), got) {
+			got = false
+			var still []later
+			for _, a := range again {
+				if ctx.Err() != nil {
+					break
+				}
+				handle(g, a.it, a.line)
+				if r.deferred && r.rep.Lines[a.line].Result == ResFailed {
+					still = append(still, a)
+				} else if r.rep.Lines[a.line].Result != ResFailed {
+					got = true
+				}
+			}
+			again = still
+		}
+		again = nil
+	}
+	r.noWait = false
 	r.rep.Next = next(r.rep)
 	if r.rep.Checking = len(r.unchecked); dry {
 		r.warm(r.unchecked)
@@ -530,66 +594,6 @@ func (r *run) line(group string, it Item, res, detail, needs string) {
 	if needs != "" {
 		r.rep.NeedsInput = append(r.rep.NeedsInput, GroupLabels[group]+" \""+it.Name+"\": "+needs)
 	}
-}
-
-func next(rep *Report) []string {
-	var out []string
-	missing, all := missingFolders(rep)
-	if missing != "" {
-		out = append(out, "These old app folders are not on this server, so nothing from them came over: "+missing+". Add path rules or make the folders reachable here, then import again (nothing is added twice).")
-	}
-	if rep.Counts[ResNotFound] > 0 && !all {
-		out = append(out, "Some folders were not found on this server: add path rules and import again (nothing is added twice).")
-	}
-	if folders := unreachableFolders(rep); folders != "" {
-		out = append(out, "These old app folders are not reachable from this server, so their titles came over without files: "+folders+". Add path rules or make the folders reachable here, then import again (nothing is added twice).")
-	}
-	if len(rep.NeedsInput) > 0 {
-		out = append(out, "Type the keys and passwords listed under \"needs your input\": Sources, Downloaders, Alerts and subtitle sites stay paused until then.")
-	}
-	links, people, linked, same, outside, trakt := false, false, false, false, false, false
-	for _, l := range rep.Lines {
-		made := l.Result == ResCreated || l.Result == ResCreate
-		switch {
-		case l.Group == GroupLists && made:
-			outside = true
-			trakt = trakt || strings.HasPrefix(l.Key, "outside_list:"+requests.ListTrakt+":")
-		case (l.Group == GroupSources || l.Group == GroupDownloaders) && made:
-			links = true
-		case l.Group == GroupPeople && made && l.Needs != "":
-			people = true
-		case l.Group == GroupPeople && (made || l.Result == ResChanged || l.Result == ResChange):
-			linked = true
-		case l.Group == GroupPeople && l.Choose != "" && l.open:
-			same = true
-		}
-	}
-	if links {
-		out = append(out, "Imported Sources and Downloaders are always added paused and cannot reach your home network. Check each one under Settings > Sources and Settings > Downloaders, turn on \"May reach the local network\" only for one that lives on your network, then resume it.")
-	}
-	if outside {
-		out = append(out, "Outside lists come over paused; turn each on under Settings > Outside lists after checking its folder and Pick rules.")
-	}
-	if trakt {
-		out = append(out, "Add your Trakt key under Settings > Outside lists before you turn a Trakt list on; a private list also needs Sign in with Trakt there.")
-	}
-	if people {
-		out = append(out, "People came over turned off, as members (admin or owner only where you confirmed it): invite them from Settings > Users and roles.")
-	}
-	if linked {
-		out = append(out, "People who signed in to the old app with Plex, Jellyfin or Emby turn on at their first sign-in that way, once it is on under Settings > Sign-in and security.")
-	}
-	if same {
-		out = append(out, "Some people need a choice: pick Same person or Leave out for each, then try and import again.")
-	}
-	if rep.Counts[ResFailed] > 0 {
-		out = append(out, "Some items failed; their reason is on their line. Fix it and import again: the old apps' keys are kept until an import finishes with nothing failed.")
-	}
-	if len(rep.NotMoved) > 0 {
-		out = append(out, "Look over the not-imported list: those settings have no HolyArrs match and stay in the old apps.")
-	}
-	out = append(out, "Keep the old apps until HolyArrs runs the way you want; this import changed nothing in them.")
-	return out
 }
 
 // made says whether a live (not undone) move already made key, and its row.
@@ -748,10 +752,8 @@ func (r *run) one(group string, it Item) (string, string) {
 		}
 		// A title moved before still takes the quality the old app recorded
 		// for each file, so moving again after reading the old app updates it.
-		if it.Title != nil && it.Title.Music == nil && len(it.Title.Qualities) > 0 && !r.dry {
-			if n, err := r.m.Library.SetRecordedQualities(r.ctx, id, it.Title.Qualities, r.by); err == nil && n > 0 {
-				return ResAlready, "imported before; the quality of " + strconv.Itoa(n) + " files was updated"
-			}
+		if it.Title != nil && it.Title.Music == nil && (!r.dry || it.Title.FourK != nil) {
+			return ResAlready, "imported before" + r.finishMovedTitle(id, it.Key, it.Title)
 		}
 		if it.Downloader != nil {
 			if added := r.downloaderAgain(it, id); added != "" {

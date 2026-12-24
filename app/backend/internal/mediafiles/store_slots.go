@@ -108,3 +108,99 @@ func SlotDownloadTx(tx *sql.Tx, slotID int64) (state string, active, file sql.Nu
 	err = tx.QueryRow("SELECT state, active_download_id, file_id FROM slots WHERE id = ?", slotID).Scan(&state, &active, &file)
 	return state, active, file, err
 }
+
+// SlotFileGoodTx says whether a Slot has a present File and whether it is
+// good enough, inside a write.
+func SlotFileGoodTx(tx *sql.Tx, slotID int64) (hasFile, goodEnough bool, err error) {
+	err = tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM files f WHERE f.id = s.file_id AND f.state = 'present'), s.good_enough
+		FROM slots s WHERE s.id = ?`, slotID).Scan(&hasFile, &goodEnough)
+	return hasFile, goodEnough, err
+}
+
+// SlotsOnDownload lists the Slots in a state that still wait on a download,
+// as Slot id to download id.
+func SlotsOnDownload(ctx context.Context, db *sql.DB, state SlotState) (map[int64]int64, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, active_download_id FROM slots WHERE state = ? AND active_download_id IS NOT NULL`, string(state))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var sid, did int64
+		if rows.Scan(&sid, &did) == nil {
+			out[sid] = did
+		}
+	}
+	return out, rows.Err()
+}
+
+// ShowVersions lists the Versions of the shows in the Library.
+func ShowVersions(ctx context.Context, q database.Lister) ([]Version, error) {
+	return database.Select[Version](ctx, q, "versions",
+		"title_id IN (SELECT id FROM titles WHERE kind = 'show' AND state != 'removed') ORDER BY title_id")
+}
+
+// ShareFileTx puts the File that from holds on the empty Slot slotID, in
+// the same state: one file holding both episodes.
+func ShareFileTx(tx *sql.Tx, slotID int64, from Slot) error {
+	state := SlotInLibrary
+	if from.State == SlotBetterWanted {
+		state = SlotBetterWanted
+	}
+	_, err := tx.Exec(`UPDATE slots SET file_id = ?, good_enough = ?, state = ?, last_reason = ?, held_release_id = NULL, active_download_id = NULL WHERE id = ?`,
+		from.FileID, from.GoodEnough, string(state), from.LastReason, slotID)
+	return err
+}
+
+// NotSentSlot is a wanted Slot whose Release never reached a Downloader, with
+// the reason and the Download it is still tied to, if any.
+type NotSentSlot struct {
+	ID         int64
+	Reason     string
+	DownloadID sql.NullInt64
+}
+
+// NotSentSlots lists the wanted Slots whose last reason says the send failed,
+// lowest id first.
+func NotSentSlots(ctx context.Context, q database.Lister) ([]NotSentSlot, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, last_reason, active_download_id FROM slots
+		WHERE state = 'wanted' AND last_reason LIKE 'not sent:%' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NotSentSlot
+	for rows.Next() {
+		var s NotSentSlot
+		if err := rows.Scan(&s.ID, &s.Reason, &s.DownloadID); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// SlotNotSent says the Slot is still wanted after a lost send: its last reason
+// starts with "not sent:".
+func SlotNotSent(ctx context.Context, q database.Querier, slotID int64) bool {
+	var n int
+	return q.QueryRowContext(ctx, "SELECT COUNT(*) FROM slots WHERE id = ? AND state = 'wanted' AND last_reason LIKE 'not sent:%'", slotID).Scan(&n) == nil && n > 0
+}
+
+// SlotActiveDownload is the Download a Slot is downloading or importing
+// through, if any.
+func SlotActiveDownload(ctx context.Context, q database.Querier, slotID int64) (int64, bool) {
+	var id sql.NullInt64
+	if q.QueryRowContext(ctx, `SELECT active_download_id FROM slots WHERE id = ? AND state IN ('downloading', 'importing')`, slotID).Scan(&id) != nil || !id.Valid {
+		return 0, false
+	}
+	return id.Int64, true
+}
+
+// ChosenForRelease says a Slot, as created at createdAt, is chosen for the Release.
+func ChosenForRelease(ctx context.Context, q database.Querier, slotID, releaseID int64, createdAt any) bool {
+	var n int
+	return q.QueryRowContext(ctx, `SELECT count(*) FROM slots WHERE id = ? AND state = 'chosen' AND chosen_release_id = ? AND created_at = ?`,
+		slotID, releaseID, createdAt).Scan(&n) == nil && n > 0
+}

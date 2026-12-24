@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/accounts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/backups"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/files"
@@ -91,11 +92,37 @@ func keyHeldHandler(err error, configDir string) http.Handler {
 	return m
 }
 
+// holdForKey keeps the key page up until the key file can be read (a late
+// share mount, an owner fixed on the host), then returns err so the
+// restart policy starts the app with it.
+func holdForKey(ctx context.Context, swap *swapHandler, c config, named string, err error) error {
+	log.Printf("holyarrs: not started: %v", err)
+	swap.set(webserver.UnderURLBase(c.URLBase, keyHeldHandler(err, c.ConfigDir)))
+	p := named
+	if p == "" {
+		p = filepath.Join(c.ConfigDir, secrets.KeyFile)
+	}
+	t := time.NewTicker(keyRecheck)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-t.C:
+			if _, rerr := secrets.LoadKey("", p); rerr == nil {
+				log.Printf("holyarrs: the master key file %s can be read now; exiting so the app starts again with it", p)
+				return err
+			}
+		}
+	}
+}
+
 // publicReason says what went wrong without paths or other details, since
 // the page is open to anyone; the log keeps the full error.
 func publicReason(err error) string {
 	var nd *database.NewerDataError
 	var ns *database.NetShareError
+	var es *accounts.EnvSetupError
 	switch {
 	case errors.As(err, &nd):
 		return "this data is from a newer HolyArrs. Run that version again, or restore a backup." + goBack
@@ -125,6 +152,8 @@ func publicReason(err error) string {
 		return "the master key file cannot be read by HolyArrs: its owner or mode is wrong. On the host, give it to your PUID and PGID and make it private: chown PUID:PGID " + secrets.KeyFile + " and chmod 600 " + secrets.KeyFile + " (use your own numbers and the file's real path), then restart. Nothing was changed."
 	case errors.Is(err, secrets.ErrKeyUnreadable):
 		return "the master key file cannot be read: it does not hold a key. Put back a good copy of " + secrets.KeyFile + " (or your key kit renamed to " + secrets.KeyFile + "), then restart. Nothing was changed."
+	case errors.As(err, &es):
+		return "the owner or API key from the environment could not be set up: " + es.Public + ". Fix it, then restart. Nothing was changed."
 	case errors.Is(err, database.ErrCheckFailed):
 		return "the data check after updating failed. You can run the version you had before again (change the image tag back); its page offers to put back the data from before the update." + goBack
 	}

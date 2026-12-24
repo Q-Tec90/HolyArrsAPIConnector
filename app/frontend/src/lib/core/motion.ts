@@ -6,7 +6,7 @@ type MediaWindow = { matchMedia?: (q: string) => { matches: boolean } };
 
 export type PressKind = 'button' | 'round' | 'card' | 'row';
 
-type TransitionDoc = { startViewTransition?: (cb: () => Promise<void> | void) => unknown };
+type TransitionDoc = { startViewTransition?: (cb: () => Promise<void> | void) => unknown; documentElement?: { dataset: DOMStringMap } };
 
 type PageChange = { complete: Promise<void>; from?: { url: URL } | null; to?: { url: URL } | null };
 
@@ -44,8 +44,9 @@ export const MS = {
 } as const;
 
 // Reads the reduced-motion setting, safe where no window exists.
-export function reducedMotion(win: MediaWindow | undefined = typeof window === 'undefined' ? undefined : window): boolean {
+export function reducedMotion(win: MediaWindow | undefined = typeof window === 'undefined' ? (globalThis as MediaWindow) : window): boolean {
 	try {
+		if (typeof document !== 'undefined' && document.documentElement?.dataset?.motion === 'reduce') return true;
 		return !!win?.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 	} catch {
 		return false;
@@ -80,7 +81,7 @@ export function watchFocusDrops(doc: Document): void {
 	}, true);
 	doc.addEventListener('focusin', () => (dropped = null), true);
 }
-if (typeof document !== 'undefined') watchFocusDrops(document);
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') watchFocusDrops(document);
 
 // askInView as an action, once the prompt is on the page; `false` keeps it still (a prompt that is part of the page as it loads).
 // When the prompt closes (confirmed or cancelled) the cursor goes back to the control that had it as the prompt opened, if that is still on the page and nothing else took the cursor.
@@ -191,22 +192,58 @@ export const viewTransitionName: Action<HTMLElement, string | undefined | null> 
 	return { update: set, destroy: () => set(null) };
 };
 
-export function canViewTransition(doc: TransitionDoc | undefined = defaultDoc(), reduce = reducedMotion()): boolean {
-	return !reduce && typeof doc?.startViewTransition === 'function';
+// Firefox on Windows draws the page-change snapshots far too large for a moment, so it changes pages without the fade.
+const firefoxUA = () => typeof navigator !== 'undefined' && /\bFirefox\//.test(navigator.userAgent);
+
+export function canViewTransition(doc: TransitionDoc | undefined = defaultDoc(), reduce = reducedMotion(), firefox = firefoxUA()): boolean {
+	return !reduce && !firefox && typeof doc?.startViewTransition === 'function';
 }
 
+// Safari captures a named element whole for the fade, so the fade on <main> costs
+// time in step with the page's length: seconds on a large Library list. The
+// screen-sized root capture does not grow, so on a page longer than three screens
+// the fade moves to the root for that change; poster-to-title art still grows.
+export function pageLong(doc: { documentElement?: { scrollHeight: number } } | undefined = typeof document === 'undefined' ? undefined : document, screen = typeof innerHeight === 'number' ? innerHeight : 0): boolean {
+	return !!doc?.documentElement && screen > 0 && doc.documentElement.scrollHeight > screen * 3;
+}
+let rootFades = 0;
+
+// Explore and New & Popular are long pages of rows that switch back and forth from the sidebar; holding the old page for a fade between them cost about 200 ms before anything moved, so they swap at once.
+const swapAtOnce = (u?: { url: URL } | null) => !!u && /\/(explore|popular)\/?$/.test(u.url.pathname);
+const swapsAtOnce = (a?: { url: URL } | null, b?: { url: URL } | null) => swapAtOnce(a) && swapAtOnce(b);
+
 // Skips same-page and settings tab moves, where a page-wide transition would feel wrong.
-export function navigateWithTransition(navigation: PageChange, doc: TransitionDoc | undefined = defaultDoc()): Promise<void> | undefined {
+export function navigateWithTransition(navigation: PageChange, doc: TransitionDoc | undefined = defaultDoc(), long = pageLong()): Promise<void> | undefined {
 	if (!canViewTransition(doc)) return;
 	if (navigation.from && navigation.to && navigation.from.url.pathname === navigation.to.url.pathname) return;
 	const inSettings = (u?: { url: URL } | null) => !!u && /\/settings(?:\/|$)/.test(u.url.pathname);
 	if (inSettings(navigation.from) && inSettings(navigation.to)) return;
+	if (swapsAtOnce(navigation.from, navigation.to)) return;
 	const start = doc!.startViewTransition!;
+	const html = doc!.documentElement;
+	const mine = ++rootFades;
+	if (html) {
+		if (long) html.dataset.vtRoot = '';
+		else delete html.dataset.vtRoot;
+	}
+	// Only the newest page change clears the mark, long or not.
+	const done = () => {
+		if (html && mine === rootFades) delete html.dataset.vtRoot;
+	};
 	return new Promise((resolve) => {
-		start.call(doc, async () => {
+		let vt: { finished?: Promise<unknown> } | undefined;
+		try {
+			vt = start.call(doc, async () => {
+				resolve();
+				await navigation.complete;
+			}) as typeof vt;
+		} catch {
+			done();
 			resolve();
-			await navigation.complete;
-		});
+			return;
+		}
+		if (vt?.finished) vt.finished.then(done, done);
+		else done();
 	});
 }
 
@@ -276,7 +313,7 @@ export function shift(from: Box, to: Box): string {
 }
 
 export function reduced(): boolean {
-	return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+	return reducedMotion();
 }
 
 // Under 768 px counts as a phone.

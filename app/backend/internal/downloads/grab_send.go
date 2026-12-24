@@ -32,6 +32,11 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 			if err == nil || settled {
 				return // Grab resolves it atomically with the Download row; a settled one is closed.
 			}
+			if errors.Is(err, errPausedRetry) && !errors.Is(err, ErrUncertain) {
+				// Close this exact attempt in the same write as the decision.
+				err = &pausedAttempt{id: a.ID}
+				return
+			}
 			if !a.created || errors.Is(err, ErrUncertain) {
 				err = errors.Join(ErrUncertain, err)
 				return
@@ -78,6 +83,16 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 		if ext == "" {
 			return "", false, ErrUncertain
 		}
+		// Recovery confirms identity, but a retained job may still be paused.
+		if d.Adapter == "qbittorrent" {
+			j, err := e.Get(ctx, ext)
+			if err != nil {
+				return "", false, errors.Join(ErrUncertain, err)
+			}
+			if err := m.pausedRetry(ctx, d, rel, slotID, j); err != nil {
+				return "", false, err
+			}
+		}
 		m.downloaderOK(ctx, d)
 		return ext, true, nil
 	}
@@ -92,12 +107,16 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 			if hiddenItem(d, j) {
 				return "", false, ErrOutsideTorrent
 			}
+			if err := m.pausedRetry(ctx, d, rel, slotID, j); err != nil {
+				return "", false, err
+			}
 			if j.ID != "" {
 				hash = j.ID
 			}
 			return hash, d.Category != "" && sameCategory(j.Category, d.Category), nil
 		}
 	}
+	hadHash := hash != ""
 	link := rel.LinkRef
 	if m.Link != nil {
 		if link, err = m.Link(ctx, rel); err != nil {
@@ -136,7 +155,10 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 	// download can be followed.
 	var file []byte
 	noHash := d.Adapter == "qbittorrent" && hash == "" && linkHash(link) == ""
-	if (d.Adapter == "qbittorrent" || d.Adapter == "sabnzbd") && (!allowLocal || noHash || hdr != nil) && !strings.HasPrefix(link, "magnet:") ||
+	// With local network access only the Source's own address may be on the
+	// home network, so a link elsewhere is read here too, under that rule.
+	otherHost := allowLocal && sourceLocalHost(link, true) != sourceLocalHost(src.URL, true)
+	if (d.Adapter == "qbittorrent" || d.Adapter == "sabnzbd") && (!allowLocal || noHash || hdr != nil || otherHost) && !strings.HasPrefix(link, "magnet:") ||
 		(PluginAdapter(d.Adapter) || fromPlugin) && !strings.HasPrefix(link, "magnet:") {
 		// A plugin download client gets the file, never the Source's link.
 		var rt http.RoundTripper
@@ -160,6 +182,22 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 		if err != nil {
 			return "", false, err
 		}
+		if d.Adapter == "sabnzbd" && file != nil {
+			file = gunzipNZB(file, limit)
+			warn, err := checkNZB(file)
+			if err != nil {
+				log.Printf("downloads: warning: %s answered %q with %d bytes that are not an NZB: %s", src.Name, rel.Name, len(file), nzbSnippet(file))
+				return "", false, err
+			}
+			if warn != "" {
+				if fixed, ok := repairNZB(file); ok {
+					file = fixed
+					log.Printf("downloads: %q from %s had a bare \"&\" (%s); sending it with that mended", rel.Name, src.Name, warn)
+				} else {
+					log.Printf("downloads: warning: %q from %s: %s; sending it to SABnzbd anyway", rel.Name, src.Name, warn)
+				}
+			}
+		}
 	}
 	// Prowlarr and Jackett answer magnet-only sites with a redirect to a magnet,
 	// which Transmission, Deluge, rTorrent, aria2 and some qBittorrent stand-ins cannot follow. A
@@ -167,7 +205,9 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 	// here and the magnet or file is sent; if that fails the link is sent as before.
 	torrentAdapter := d.Adapter == "transmission" || d.Adapter == "deluge" || d.Adapter == "rtorrent" || d.Adapter == "aria2" || d.Adapter == "qbittorrent" && src.ProxyURL == ""
 	if torrentAdapter && file == nil && !strings.HasPrefix(link, "magnet:") {
-		link, file = prefetchTorrentHeader(ctx, link, allowLocal, sourceLocalHost(src.URL, allowLocal), hdr)
+		if link, file, err = prefetchTorrentHeader(ctx, link, allowLocal, sourceLocalHost(src.URL, allowLocal), hdr); err != nil {
+			return "", false, err
+		}
 		if hdr != nil && file == nil && !strings.HasPrefix(link, "magnet:") {
 			// The Downloader has no cookie, so the bare link would fail there.
 			return "", false, errors.New("the Release file could not be read from its Source")
@@ -175,6 +215,10 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 		if hash == "" {
 			hash = linkHash(link)
 		}
+	}
+	if file != nil && d.Protocol == "torrent" && packedOnly(torrentFileNames(file)) && m.neverPacked(ctx, []int64{slotID}) {
+		// Known from the .torrent before anything downloads.
+		return "", false, releaseRefused{PackedReason}
 	}
 	if d.Adapter == "qbittorrent" && file != nil {
 		// Some trackers print a newline after the file; qBittorrent reads past it.
@@ -197,22 +241,6 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 		if hash != "" && !strings.EqualFold(hash, h) {
 			return "", false, releaseRefused{"the torrent file does not match its info hash"}
 		}
-		if hash == "" {
-			// The hash came from the file, so the earlier look for it in qBittorrent did
-			// not run, and adding a torrent it already has would fail.
-			if j, err := e.Get(ctx, h); err == nil {
-				if skip[j.ID] {
-					return "", false, errors.New("the torrent belongs to another download or category")
-				}
-				if hiddenItem(d, j) {
-					return "", false, ErrOutsideTorrent
-				}
-				if j.ID != "" {
-					h = j.ID
-				}
-				return h, d.Category != "" && j.Category == d.Category, nil
-			}
-		}
 		hash = h
 	}
 	// qBittorrent answers an add without an id, so HolyArrs follows the torrent by
@@ -223,14 +251,40 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 			return "", false, releaseRefused{"the Release has no info hash, so " + d.Name + "'s download of it could not be followed"}
 		}
 	}
+	// A file, a magnet, or a redirect can supply a previously unknown
+	// hash. Check it before attempting a duplicate add.
+	if d.Adapter == "qbittorrent" && !hadHash {
+		if skip[hash] {
+			return "", false, errors.New("the torrent belongs to another download or category")
+		}
+		if j, err := e.Get(ctx, hash); err == nil {
+			if skip[j.ID] {
+				return "", false, errors.New("the torrent belongs to another download or category")
+			}
+			if hiddenItem(d, j) {
+				return "", false, ErrOutsideTorrent
+			}
+			if err := m.pausedRetry(ctx, d, rel, slotID, j); err != nil {
+				return "", false, err
+			}
+			if j.ID != "" {
+				hash = j.ID
+			}
+			return hash, d.Category != "" && sameCategory(j.Category, d.Category), nil
+		}
+	}
 	done, err := m.space(ctx, d.URL)
 	if err != nil {
 		return "", false, err
 	}
 	req := AddRequest{URL: link, File: file, Name: rel.Name, Category: d.Category, SavePath: m.SavePath, InfoHash: hash, Skip: skip,
-		AllowLocal: allowLocal, SourceURL: src.URL, OperationKey: fmt.Sprintf("%d:%d:%d", d.ID, rel.ID, slotID), Stopped: stopped}
+		AllowLocal: allowLocal, SourceURL: src.URL, OperationKey: fmt.Sprintf("%d:%d:%d", d.ID, rel.ID, slotID), Stopped: stopped,
+		SeedGoal: goalOf(src.Limits.SeedGoal, releaseIsPack(rel))}
 	if a != nil {
 		req.AttemptMarker, req.ReconcileOnly = a.marker, !a.created
+	}
+	if d.Adapter == "qbittorrent" {
+		req.confirmed = new(Job)
 	}
 	ext, err = e.Add(ctx, req)
 	done()
@@ -249,6 +303,15 @@ func (m *Manager) send(ctx context.Context, d domain.Downloader, rel domain.Rele
 			return "", false, ErrUncertain
 		}
 		return "", false, fmt.Errorf("%s gave no id for the Release (no info hash)", d.Name)
+	}
+	if j := req.confirmed; j != nil && j.ID != "" {
+		if err := m.pausedRetry(ctx, d, rel, slotID, *j); err != nil {
+			if !errors.Is(err, errPausedRetry) {
+				// An add may have succeeded. Keep the claim until the check can finish.
+				return "", false, errors.Join(ErrUncertain, err)
+			}
+			return "", false, err
+		}
 	}
 	m.downloaderOK(ctx, d)
 	return ext, true, nil

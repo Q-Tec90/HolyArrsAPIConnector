@@ -3,20 +3,17 @@ package subtitles
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
@@ -36,12 +33,15 @@ type SearchOptions struct {
 	// NoTranslate never queues a translation; the search a failed translation
 	// falls back to sets it.
 	NoTranslate bool
+	// NoMake never queues a plugin site's subtitle; the search a failed one
+	// falls back to sets it.
+	NoMake bool
 }
 
 // Outcome is what a search did for one wanted language.
 type Outcome struct {
 	Want    Want     `json:"want"`
-	Result  string   `json:"result"` // saved, upgraded, none_good_enough, failed, kept or translating
+	Result  string   `json:"result"` // saved, upgraded, none_good_enough, failed, kept, translating, making or waiting
 	Path    string   `json:"path,omitempty"`
 	Score   int      `json:"score,omitempty"`
 	Site    string   `json:"site,omitempty"`
@@ -108,7 +108,12 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 			if !opt.Show && !stop && (*sv.Score >= 99 || (opt.BetterDays > 0 && sv.SavedAt != nil && sv.SavedAt.Before(now().AddDate(0, 0, -opt.BetterDays)))) {
 				continue
 			}
-			for _, w := range st.Wish.Wants {
+			// A timed search does not improve a subtitle this File's audio rules out.
+			wants := st.Wish.Wants
+			if !opt.Show {
+				wants = judged(fc.video(), fc.file.MediaInfo, wants).wanted(wants)
+			}
+			for _, w := range wants {
 				if meets(w, Have{Language: sv.Language, Forced: sv.Forced, HearingImpaired: sv.HearingImpaired}) {
 					if opt.Show && hasTarget(targets, w) {
 						break // a second saved file for the same want would list the same results twice
@@ -138,7 +143,7 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 	set := ReadSettings(ctx, s.Store.Read())
 	pass := set.PassMark(fc.item.Kind)
 	v := fc.videoFacts()
-	q := sites.Query{Kind: fc.item.Kind, Title: v.Title, Year: v.Year, Season: v.Season, Episode: v.Episode, ReleaseName: v.ReleaseName,
+	q := sites.Query{FileID: fc.file.ID, Kind: fc.item.Kind, Title: v.Title, Year: v.Year, Season: v.Season, Episode: v.Episode, ReleaseName: v.ReleaseName,
 		IMDb: fc.title.SourceIDs["imdb"], TMDB: fc.title.SourceIDs["tmdb"], TVDB: fc.title.SourceIDs["tvdb"]}
 	if _, err := os.Stat(fc.video()); err == nil {
 		q.File = fc.video() // for sites that hash the file their own way
@@ -177,6 +182,7 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 		return res, err
 	}
 	var all []Scored
+	answered := false // a site with files made by a person was searched
 	bySite := sc.bySite
 	for order, r := range rows {
 		k, _ := sites.KindOf(r.Kind)
@@ -197,8 +203,14 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 			continue
 		}
 		s.recovered(ctx, r)
+		answered = answered || r.Kind != "plugin"
 		bySite[r.Name] = r
 		for _, c := range cands[:min(len(cands), MaxCandidatesPerSite)] {
+			if r.Kind == "plugin" {
+				// A plugin site never offers a file made by a person, and it
+				// writes its file from this very File.
+				c = fromThisFile(c, v)
+			}
 			if c.MachineMade != "" && !r.MachineMade {
 				continue // the site's machine-made switch is off
 			}
@@ -215,6 +227,10 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 				continue
 			}
 			c.Score = ScoreCandidate(v, t.want, c.Candidate)
+			if c.MachineMade == sites.Transcribed {
+				// Listed and ranked at the score it is saved with; its parts stay.
+				c.Score.Total = stopgapScore(c.MachineMade, c.Score.Total)
+			}
 			choices = append(choices, c)
 		}
 		Rank(choices)
@@ -234,6 +250,9 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 			if c.MachineMade != "" {
 				continue // used only when nothing made by a person passes
 			}
+			if t.old != nil && t.old.SiteName != nil && t.old.SiteKey != nil && *t.old.SiteName == c.Site && *t.old.SiteKey == c.Key {
+				continue // the saved file itself, perhaps scored higher by a newer version
+			}
 			if c.Score.Refused != "" || c.Score.Total < pass || c.Score.Total <= t.beat {
 				break // the list is ranked, so nothing after this is better
 			}
@@ -251,20 +270,53 @@ func (s *Service) Search(ctx context.Context, fileID int64, opt SearchOptions, b
 		if t.isNew && out.Result == "none_good_enough" {
 			s.stopgap(ctx, sc, t, choices, &out)
 		}
+		var wait time.Time
+		if out.Result == "none_good_enough" {
+			// A site at its limit, or no site to ask at all, is not a search
+			// that found nothing.
+			wait = s.waitUntil(ctx, fc.item.Kind, answered)
+			if !wait.IsZero() && t.old == nil {
+				out.Result = "waiting"
+			}
+		}
 		if t.old != nil && out.Result == "none_good_enough" {
 			out.Result = "kept"
-			if t.old.Made != nil {
+			if t.old.Made != nil && wait.IsZero() {
 				s.touchStopgap(ctx, t.old.ID)
 			}
 		}
-		s.afterTarget(ctx, fc, t, &out, set, by)
+		s.afterTarget(ctx, fc, t, &out, wait, set, by)
 		res.Outcomes = append(res.Outcomes, out)
 	}
 	return res, nil
 }
 
-// afterTarget records how a target ended: its wish row state and an Event.
-func (s *Service) afterTarget(ctx context.Context, fc *fileCtx, t target, out *Outcome, set Settings, by domain.Actor) {
+// waitUntil says when to look again for a title of this kind that a resting
+// site has not had its turn on: a site at its rate or download limit, or, when
+// no site was searched, a site resting for any reason. Zero means the search
+// that just ran counts.
+func (s *Service) waitUntil(ctx context.Context, itemKind string, answered bool) time.Time {
+	rows, err := database.Select[SiteRow](ctx, s.Store.Read(), "subtitle_sites",
+		"state = 'paused' AND paused_until > ? ORDER BY paused_until", database.FormatTime(now()))
+	if err != nil {
+		return time.Time{}
+	}
+	for _, r := range rows {
+		k, _ := sites.KindOf(r.Kind)
+		if (itemKind == "movie" && !k.Movies) || (itemKind == "episode" && !k.Shows) || r.PausedUntil == nil {
+			continue
+		}
+		limited := r.PauseReason != nil && (*r.PauseReason == sites.KindRateLimited || *r.PauseReason == sites.KindDownloadLimit)
+		if limited || !answered {
+			return *r.PausedUntil
+		}
+	}
+	return time.Time{}
+}
+
+// afterTarget records how a target ended: its wish row state and an Event. A
+// waiting target only gets its retry time.
+func (s *Service) afterTarget(ctx context.Context, fc *fileCtx, t target, out *Outcome, wait time.Time, set Settings, by domain.Actor) {
 	titleID, fileID := fc.title.ID, fc.file.ID
 	slotID := fc.file.SlotIDs[0]
 	switch out.Result {
@@ -276,7 +328,13 @@ func (s *Service) afterTarget(ctx context.Context, fc *fileCtx, t target, out *O
 		s.event(ctx, &domain.Event{Actor: by, Kind: kind, TitleID: &titleID, SlotID: &slotID,
 			Summary: fmt.Sprintf("%s %s subtitle from %s (score %d)", verb, fmtWant(t.want), out.Site, out.Score),
 			Data:    map[string]any{"file_id": fileID, "language": t.want.Language, "path": out.Path, "score": out.Score, "site": out.Site}, GroupKey: "subtitles:" + itoa(fileID)})
-	case "none_good_enough", "translating":
+	case "waiting":
+		_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "UPDATE subtitles SET next_try_at = ?, updated_at = ? WHERE file_id = ? AND place = 'wish' AND language = ? AND forced = ?",
+				database.FormatTime(wait), database.FormatTime(now()), fileID, t.want.Language, t.want.Forced)
+			return err
+		})
+	case "none_good_enough", "translating", "making":
 		next := now().Add(time.Duration(set.SearchHours) * time.Hour)
 		_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
 			var first sql.NullString
@@ -292,8 +350,8 @@ func (s *Service) afterTarget(ctx context.Context, fc *fileCtx, t target, out *O
 				database.FormatTime(now()), database.FormatTime(now()), database.FormatTime(next), database.FormatTime(now()), fileID, t.want.Language, t.want.Forced)
 			return err
 		})
-		if out.Result == "translating" {
-			return // the translation Job writes its own Event
+		if out.Result == "translating" || out.Result == "making" {
+			return // the translation or make Job writes its own Event
 		}
 		s.event(ctx, &domain.Event{Actor: by, Kind: EventNoneGood, TitleID: &titleID, SlotID: &slotID,
 			Summary: fmt.Sprintf("No %s subtitle reached the Pass mark", fmtWant(t.want)),
@@ -316,6 +374,12 @@ func (s *Service) fetchAndSave(ctx context.Context, fc *fileCtx, t target, c Sco
 		s.pause(ctx, r, err)
 		return "", err
 	}
+	return s.saveDownloaded(ctx, fc, t, c, r, data, set, by)
+}
+
+// saveDownloaded checks a downloaded candidate and saves it beside the
+// video, holding any replaced subtitle aside. It returns the saved path.
+func (s *Service) saveDownloaded(ctx context.Context, fc *fileCtx, t target, c Scored, r SiteRow, data []byte, set Settings, by domain.Actor) (string, error) {
 	entries, err := subtext.Unpack(data, c.Key+"."+c.Format)
 	if err != nil {
 		s.failed(ctx, fc, t.want, c.Site, err, by)
@@ -405,22 +469,9 @@ func (s *Service) save(ctx context.Context, fc *fileCtx, row *Subtitle, text, fo
 	return s.saveClean(ctx, fc, row, text, format, rel, set, old, by)
 }
 
-type heldSubtitle struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-}
-
-// saveNote adds the exact held-aside files to the saved subtitle row, so an
-// interrupted save can be undone. Notes without them still decode.
-type saveNote struct {
-	Subtitle
-	Held     []heldSubtitle `json:"_held,omitempty"`
-	NewProof string         `json:"_new_proof,omitempty"`
-}
-
-// writeAt is save at a path relative to the Library folder. A file already at
-// rel must belong to old or be one the app saved, and it is held aside.
-func (s *Service) writeAt(ctx context.Context, fc *fileCtx, row *Subtitle, text, rel string, old *Subtitle, by domain.Actor) (string, error) {
+// writeHeld is writeAt that tells onHeld where each replaced file will be
+// held, before row is recorded, so row can note it.
+func (s *Service) writeHeld(ctx context.Context, fc *fileCtx, row *Subtitle, text, rel string, old *Subtitle, by domain.Actor, onHeld func([]heldSubtitle)) (string, error) {
 	full := filepath.Join(fc.lib, filepath.FromSlash(rel))
 	dir := filepath.Dir(full)
 	if !strings.HasPrefix(full, filepath.Clean(fc.lib)+string(filepath.Separator)) || !importer.InsideReal(fc.lib, dir) {
@@ -498,6 +549,9 @@ func (s *Service) writeAt(ctx context.Context, fc *fileCtx, row *Subtitle, text,
 			return "", err
 		}
 		held = append(held, heldSubtitle{From: from, To: to})
+	}
+	if onHeld != nil {
+		onHeld(held)
 	}
 	rowJSON, err := json.Marshal(saveNote{Subtitle: *row, Held: held, NewProof: bytesProof([]byte(text))})
 	if err != nil {
@@ -658,97 +712,6 @@ func (s *Service) finishSaves(ctx context.Context, tx *sql.Tx, fc *fileCtx) erro
 		note.ID = 0
 		if err := s.recordSave(ctx, tx, &note.Subtitle, ids, v.id, domain.System); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-func bytesProof(b []byte) string {
-	sum := sha256.Sum256(b)
-	return fmt.Sprintf("%d:%s", len(b), hex.EncodeToString(sum[:]))
-}
-
-func fileMatchesProof(name, proof string) bool {
-	sizeText, wantHash, ok := strings.Cut(proof, ":")
-	if !ok {
-		return false
-	}
-	wantSize, err := strconv.ParseInt(sizeText, 10, 64)
-	if err != nil || wantSize < 0 || wantSize > subtext.MaxEntryText {
-		return false
-	}
-	st, err := os.Lstat(name)
-	if err != nil || !st.Mode().IsRegular() || st.Size() != wantSize {
-		return false
-	}
-	f, err := os.Open(name)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, wantSize+1))
-	return err == nil && n == wantSize && hex.EncodeToString(h.Sum(nil)) == wantHash
-}
-
-func savedSubtitleInstalled(lib, target string, note saveNote) (bool, error) {
-	if err := validateHeldSubtitles(lib, note.Held); err != nil {
-		return false, err
-	}
-	if !fileMatchesProof(target, note.NewProof) {
-		return false, nil
-	}
-	for _, h := range note.Held {
-		_, fromErr := os.Lstat(h.From)
-		_, toErr := os.Lstat(h.To)
-		if filepath.Clean(h.From) == filepath.Clean(target) {
-			if fromErr == nil && toErr == nil {
-				continue
-			}
-			return false, nil
-		}
-		if errors.Is(fromErr, os.ErrNotExist) && toErr == nil {
-			continue
-		}
-		return false, nil
-	}
-	return true, nil
-}
-
-func validateHeldSubtitles(lib string, held []heldSubtitle) error {
-	lib = filepath.Clean(lib)
-	holding := filepath.Join(lib, importer.HoldingDir)
-	for _, h := range held {
-		if !strings.HasPrefix(filepath.Clean(h.From), lib+string(filepath.Separator)) ||
-			!strings.HasPrefix(filepath.Clean(h.To), holding+string(filepath.Separator)) ||
-			!importer.InsideReal(lib, filepath.Dir(h.From)) || !importer.InsideReal(lib, filepath.Dir(h.To)) {
-			return errors.New("a held subtitle path leaves the Library folder")
-		}
-	}
-	return nil
-}
-
-func restoreHeldSubtitles(lib string, held []heldSubtitle) error {
-	if err := validateHeldSubtitles(lib, held); err != nil {
-		return err
-	}
-	for i := len(held) - 1; i >= 0; i-- {
-		h := held[i]
-		_, fromErr := os.Lstat(h.From)
-		_, toErr := os.Lstat(h.To)
-		switch {
-		case fromErr == nil && errors.Is(toErr, os.ErrNotExist):
-			continue // already put back
-		case errors.Is(fromErr, os.ErrNotExist) && errors.Is(toErr, os.ErrNotExist):
-			continue // the file vanished before it could be held
-		case errors.Is(fromErr, os.ErrNotExist) && toErr == nil:
-			if err := os.Rename(h.To, h.From); err != nil {
-				return err
-			}
-		case fromErr == nil && toErr == nil:
-			return fmt.Errorf("both the subtitle and its held copy exist at %s", filepath.Base(h.From))
-		default:
-			return errors.Join(fromErr, toErr)
 		}
 	}
 	return nil

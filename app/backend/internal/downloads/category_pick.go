@@ -35,9 +35,18 @@ func foldCategory(s string) string {
 // PickCategory returns the category in have that fits kind (show, movie,
 // artist) by name, as written in have, or "" when none does.
 func PickCategory(kind string, have []string) string {
+	return PickFreeCategory(kind, have, nil)
+}
+
+// PickFreeCategory is PickCategory for a category another Downloader on the
+// same client must keep to itself: a fitting one in taken is passed over, and
+// the next fit is used, or "" when every fit is taken. Two Downloaders on one
+// client that are kept apart by tag, disk or category must not be handed the
+// same category, or the jobs in it show on both.
+func PickFreeCategory(kind string, have, taken []string) string {
 	for _, want := range fitNames[kind] {
 		for _, c := range have {
-			if foldCategory(c) == want {
+			if foldCategory(c) == want && !hasCategory(taken, c) {
 				return c
 			}
 		}
@@ -74,13 +83,11 @@ func (s *Sabnzbd) ListCategories(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var c struct {
-		Categories []string `json:"categories"`
+	cats, err := sabCategories(b)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
-		return nil, fmt.Errorf("sabnzbd get_cats: %w", err)
-	}
-	return slices.DeleteFunc(c.Categories, func(x string) bool { return x == "*" || strings.TrimSpace(x) == "" }), nil
+	return slices.DeleteFunc(cats, func(x string) bool { return x == "*" || strings.TrimSpace(x) == "" }), nil
 }
 
 // ListCategories returns NZBGet's categories (Category1.Name and on).

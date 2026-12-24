@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
+	"sync"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
@@ -63,6 +65,11 @@ type Summary struct {
 	Calls       int     `json:"calls_24h"`
 	Failures    int     `json:"failures_24h"`
 	AvgMS       int     `json:"avg_ms_24h"`
+	// LastResult is when the Source last gave back a Release, LastGrab when one of its Releases was last picked.
+	LastResult *string `json:"last_result"`
+	LastGrab   *string `json:"last_grab"`
+	// Grabs counts its Releases picked in the last 30 days, as picksSince counts them.
+	Grabs int `json:"grabs_30d"`
 }
 
 // Day is one day of a Source's calls and grabs, in UTC.
@@ -135,14 +142,35 @@ func HealthOf(src domain.Source) Health {
 // It drops calls older than the keep time and the oldest ones past maxCallsPerSource.
 func Record(ctx context.Context, s *database.Store, sourceID int64, op string, took time.Duration, err error) {
 	kind := ""
-	if err != nil {
+	if err == nil {
+		lastLogged.Delete(sourceID)
+	} else {
 		kind = KindDown
 		var se *Error
 		if errors.As(err, &se) {
 			kind = se.Kind
+		} else {
+			// Other errors may carry the address and its key: log the kind only.
+			se = &Error{Kind: kind, Msg: "no details"}
 		}
+		logFailedCall(ctx, s, sourceID, op, se)
 	}
 	storeCall(ctx, s, sourceID, op, took, err == nil, kind, time.Now().UTC())
+}
+
+// lastLogged holds, per Source id, the last failure put in the log.
+var lastLogged sync.Map
+
+// logFailedCall puts why a call failed in the log, so a person can see it
+// and paste it. Msg never holds the address or a key; the Source's own words
+// may be in it, so it is quoted and cut. A Source that keeps failing the same way is logged once, until a call
+// works or the reason changes, so a down site does not fill the log.
+func logFailedCall(ctx context.Context, s *database.Store, sourceID int64, op string, se *Error) {
+	why := se.Kind + ": " + se.Msg
+	if old, ok := lastLogged.Swap(sourceID, why); ok && old == why {
+		return
+	}
+	log.Printf("sources: %s: %s failed (%s): %q", SourceName(ctx, s.Read(), sourceID), op, se.Kind, clip(se.Msg, 300))
 }
 
 // Summarise reads the last day of calls for every Source, by id.
@@ -150,7 +178,7 @@ func Record(ctx context.Context, s *database.Store, sourceID int64, op string, t
 // The last success and failure are searched within the kept record only.
 func Summarise(ctx context.Context, db *sql.DB, now time.Time) (map[int64]Summary, error) {
 	day, kept := since(now, 1), database.FormatTime(now.Add(-keepCalls))
-	return callSummaries(ctx, db, kept, day)
+	return callSummaries(ctx, db, kept, day, since(now, 30))
 }
 
 // StatsFor reads a Source's last days, oldest first with every day listed, and its last 20 calls.

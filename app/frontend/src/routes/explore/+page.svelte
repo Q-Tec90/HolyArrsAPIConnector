@@ -11,10 +11,10 @@
 	import { createExploreStrip } from '#lib/discover/index.ts';
 	import { createExploreBanner } from '#lib/discover/index.ts';
 	import { createExploreServices } from '#lib/discover/index.ts';
+	import { CatalogButton, CatalogGrid, createCatalog } from '#lib/discover/index.ts';
 	import { cardAction, followsByTmdb, cardTmdb, discoverCard, matchOwned, ownedIndex, ownedMark, ownedTitle, cardIdentity, type ExploreCard, type ExploreRow } from '#lib/ui/title-cards.ts';
 	import { contextLine } from '#lib/ui/grow-lines.ts';
 	import { audienceOf } from '#lib/ui/title-status.ts';
-	import Popover from '#lib/ui/Popover.svelte';
 	import Shelf from '#lib/ui/Shelf.svelte';
 	import PosterCard from '#lib/ui/PosterCard.svelte';
 	import WideCard from '#lib/ui/WideCard.svelte';
@@ -28,11 +28,11 @@
 	import { EAGER_ROWS, stableRows } from '#lib/ui/row-window.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { artistSheets } from '#lib/requests/index.ts';
-	import { libraryTitles, ownedLibrary, partOff, partOn } from '#lib/mediafiles/index.ts';
-	import { anchorDelta, canReturn, putOffsets, readAnchor, readOffsets, type ExploreReturn, headPath, serverRow, tailPath, type HeadAnswer, type TailAnswer, markTransitions, dedupeTop, filterRows, parseType, typeHref, enoughCards, genreRowPath, genreCardHref, genreRowAfter, GENRE_ROW_MAX, ROW_MIN, type GenreRowCard, type ExploreType, TopServicesRow, ExploreHero, heroFallback, CategoryStrip, GenreBanner, leaveOut, newHref, newServicesPath, type NewServicesAnswer, whyShown } from '#lib/discover/index.ts';
+	import { libraryTitles, ownedLibrary, partOff, partOn, partsNow } from '#lib/mediafiles/index.ts';
+	import { anchorDelta, canReturn, putOffsets, readAnchor, readOffsets, type ExploreReturn, headPath, serverRow, tailPath, type HeadAnswer, type TailAnswer, markTransitions, dedupeTop, filterRows, parseType, searchAddress, typeHref, enoughCards, genreRowPath, genreCardHref, genreRowAfter, GENRE_ROW_MAX, ROW_MIN, type GenreRowCard, type ExploreType, TopServicesRow, ExploreHero, heroFallback, CategoryStrip, GenreBanner, leaveOut, newHref, newServicesPath, type NewServicesAnswer, whyShown } from '#lib/discover/index.ts';
 	import { detailPath, remember, MetadataNotice } from '#lib/metadata/index.ts';
 	import { QuickAsk } from '#lib/requests/index.ts';
-	import { MusicTrendingRows, musicCardHref, MusicGenreTiles } from '#lib/music/index.ts';
+	import { MusicTrendingRows, musicCardHref } from '#lib/music/index.ts';
 	import { onMount, tick } from 'svelte';
 	import { page } from '$app/state';
 	import { goto, snapshot } from '$app/navigation';
@@ -81,18 +81,20 @@
 	// The tab waits for the parts answer; a saved Music pick is kept until Music is known off.
 	const musicOn = $derived(partOn('music'));
 	const musicKept = $derived(!partOff('music'));
-	let type = $state<ExploreType>(parseType(page.url.searchParams.get('type')));
+	// Back can restore a shallow address with the tab or genre picked after Explore opened.
+	const here = () => searchAddress(page.url, page.shallow?.url, typeof location === 'undefined' ? undefined : location.href);
+	let type = $state<ExploreType>(parseType(here().searchParams.get('type')));
 	const typeOptions = $derived(
 		([
 			{ value: 'all', label: t('discover.explore.all'), icon: 'grid' },
 			{ value: 'movies', label: t('discover.explore.movies'), icon: 'film' },
 			{ value: 'shows', label: t('discover.explore.tvShows'), icon: 'tv' },
 			{ value: 'music', label: t('discover.explore.music'), icon: 'music' }
-		] as { value: ExploreType; label: string; icon: IconName }[]).filter((o) => o.value !== 'music' || musicOn)
+		] as { value: ExploreType; label: string; icon: IconName }[]).filter((o) => (o.value === 'music' ? musicOn : o.value === 'all' || !partOff(o.value)))
 	);
-	// Music turned off while picked falls back to All.
+	// A part turned off while its tab is picked falls back to All.
 	$effect(() => {
-		if (type === 'music' && !musicKept) setType('all');
+		if ((type === 'music' && !musicKept) || ((type === 'movies' || type === 'shows') && partOff(type))) setType('all');
 	});
 
 	function setType(t: ExploreType) {
@@ -102,10 +104,11 @@
 		} catch {
 			/* The choice is a convenience. */
 		}
-		const url = new URL((page.shallow?.url ?? page.url).href);
+		const url = new URL(here().href);
 		if (t === 'all') url.searchParams.delete('type');
 		else url.searchParams.set('type', t);
 		url.searchParams.delete('genre');
+		catalog.switchTab(url, t);
 		void goto(url, { replace: true, shallow: true, reset: false });
 		// A new tab starts at its top, never at the last tab's scroll.
 		settleCancel?.();
@@ -154,7 +157,7 @@
 	$effect(() => () => settleCancel?.());
 	$effect(() => {
 		const v = back;
-		if (!v || !headLoaded) return;
+		if (!v || !headLoaded || catalog.on) return;
 		void rows.length;
 		void tick().then(() => {
 			if (back !== v) return;
@@ -208,28 +211,12 @@
 		},
 	};
 	const genreView = createExploreGenre(genreViewCtx);
-	// The picker spans from the left edge of the type pills to the Genres button's right edge.
-	let typesBox = $state<HTMLElement>();
-	let pickW = $state(340);
-	function measurePick() {
-		// The left edge of the first pill (All), the right edge of the Genres button.
-		const first = typesBox?.querySelector('.ui-seg button');
-		const pick = typesBox?.querySelector('.genre-pick .trigger');
-		if (!first || !pick) return;
-		// The pill row shrinks (scale .9) once it floats; the panel sits inside that scale, so undo it.
-		const box = typesBox!.querySelector<HTMLElement>('.genre-pick')!;
-		const k = box.getBoundingClientRect().width / (box.offsetWidth || 1) || 1;
-		pickW = Math.round((pick.getBoundingClientRect().right - first.getBoundingClientRect().left) / k);
-	}
-	$effect(() => {
-		if (!typesBox) return;
-		measurePick();
-		const ro = new ResizeObserver(measurePick);
-		ro.observe(typesBox);
-		addEventListener('resize', measurePick);
-		return () => { ro.disconnect(); removeEventListener('resize', measurePick); };
+	const catalog = createCatalog({
+		get type() { return type; },
+		get genre() { return genreView.genreOn ? genreView.genre : null; }, get services() { return { ids: servicesView.picked ?? [], region: servicesView.region }; },
+		here,
+		changed: () => { settleCancel?.(); back = null; scrollTo({ top: 0, behavior: 'instant' }); }
 	});
-
 	// The category strip under the hero: the household's top Browse categories, from the Browse answers the server keeps warm. Hidden until they are ready (no ghosts).
 	const stripViewCtx = {
 		get head() {
@@ -449,7 +436,7 @@
 		return to(`/search?q=${encodeURIComponent(c.name)}${kind}`);
 	}
 
-	// Ask is one tap (no sheet); Add opens its sheet (folder and Pick rules).
+	// Ask is one tap (no sheet) unless the person may pick a quality; Add opens its sheet (folder and Pick rules).
 	const quick = (c: ExploreCard, act: 'add' | 'ask') => void (act === 'ask' ? flow?.askNow(c) : flow?.open(c, act));
 
 	/** Movies and shows draw wide title cards; artists keep their square cards. */
@@ -481,7 +468,8 @@
 	const servicesView = createExploreServices(servicesViewCtx);
 	const gone = new AbortController();
 	onMount(() => {
-		if (!page.url.searchParams.has('type')) {
+		const current = here();
+		if (!current.searchParams.has('type') && !current.searchParams.has('genre')) {
 			try {
 				const saved = parseType(localStorage.getItem(TYPE_KEY), musicKept);
 				if (saved !== 'all') setType(saved);
@@ -512,7 +500,7 @@
 				{@const c = live(raw)}
 				{@const act = cardAction(c, { manage, ask: mayAsk })}
 				{@const mark = ownedMark(c, ownedTitle(c, owned), who)}
-				<WideCard cover title={c.name} href={cardHref(c)} image={c.wide ?? c.image} art={c.art} kind={c.kind} badges={c.badges} badgesAt="bottom" vtName={c.vtName} fresh={c.fresh} owned={mark} typed row={row.type} preview={cardTmdb(c) ? { kind: c.kind as 'movie' | 'show', tmdb: cardTmdb(c), year: c.year, titleId: c.titleId } : undefined}
+				<WideCard cover title={c.name} href={cardHref(c)} image={c.wide} poster={c.image} art={c.art} kind={c.kind} badges={c.badges} badgesAt="bottom" vtName={c.vtName} fresh={c.fresh} owned={mark} typed row={row.type} preview={cardTmdb(c) ? { kind: c.kind as 'movie' | 'show', tmdb: cardTmdb(c), year: c.year, titleId: c.titleId } : undefined}
 					growService={c.streaming ? { name: c.streaming.name, logo: servicesView.services.find((s) => s.id === c.streaming?.service)?.logo } : null}
 					growContext={contextLine({ state: mark?.state, label: mark?.label, mine: c.mine, fresh: c.fresh }, { rowType: row.type, rowTitle: row.title, fresh: c.fresh, streaming: c.streaming })}
 					followTmdb={!c.titleId && c.kind === 'show'}>
@@ -543,30 +531,11 @@
 	<!-- The sidebar and the pills say where you are; the page opens straight on its pills and hero. -->
 	<h1 class="sr-only">{t('discover.explore.explore')}</h1>
 	<div class="types-mark" bind:this={typesMark} aria-hidden="true"></div>
-	<div class="types" class:stuck={typesStuck} data-pin-pills bind:this={typesBox} onpointerdowncapture={measurePick} onkeydowncapture={measurePick}>
-		<SegmentedControl options={typeOptions} value={type} label={t('discover.explore.show')} testid="explore-type" announce={(l) => t('discover.explore.showing', { label: l })} onchange={setType} />
-		{#if type === 'music' && genreView.musicGenres.length}
-			<!-- Music: the same Genres button; a genre opens its page. -->
-			<div class="genre-pick" data-testid="genre-picker">
-				<Popover label={t('discover.explore.genres')} text={t('discover.explore.genres')} variant="button" align="end" width={pickW}>
-					{#snippet children(close)}
-						<div class="genre-tiles" role="group" aria-label={t('discover.explore.genres')}>
-							<MusicGenreTiles genres={genreView.musicGenres} allHref={to('/search?kind=music')} compact all={false} onopen={close} />
-						</div>
-					{/snippet}
-				</Popover>
-			</div>
-		{:else if genreView.genres.length}
-			<div class="genre-pick" data-testid="genre-picker">
-				<Popover label={t('discover.explore.genres')} text={genreView.genre ? genreView.genre.name : t('discover.explore.genresWord')} variant="button" align="end" width={pickW} onopen={() => void genreView.loadBrowseArt(type)}>
-					{#snippet children(close)}
-						<div class="genre-tiles" role="group" aria-label={t('discover.explore.genres')}>
-							<MusicGenreTiles genres={genreView.genreTiles} allHref="" compact all={false} selected={genreView.genre ? String(genreView.genre.id) : ''} onpick={(k) => genreView.pickGenre(k === null ? null : Number(k), close)} />
-						</div>
-					{/snippet}
-				</Popover>
-			</div>
-		{/if}
+	<div class="types" class:stuck={typesStuck} class:wait={!partsNow.answer && !partsNow.failed} data-pin-pills>
+		<div class="pillbox">
+			<SegmentedControl options={typeOptions} value={type} fit label={t('discover.explore.show')} testid="explore-type" announce={(l) => t('discover.explore.showing', { label: l })} onchange={setType} />
+			<div class="filter-seg"><CatalogButton {catalog} musicGenres={genreView.musicGenres} /></div>
+		</div>
 	</div>
 	<MetadataNotice />
 	{#if bannerView.musicBannerHold}
@@ -595,6 +564,8 @@
 
 	{#if type === 'music'}
 		<!-- Music: the music rows above only. -->
+	{:else if catalog.on}
+		<CatalogGrid {type} filter={catalog.filter} genres={catalog.genres} services={catalog.services} onchange={catalog.set} restore={back?.y} onrestored={() => (back = null)} page={{ live, href: cardHref, may: { manage, ask: mayAsk }, owned, who, busy: (c) => !!flow?.busy(c), quick: (c, act) => void quick(c, act) }} />
 	{:else if failed && !okOnce}
 		<LoadError hasData={false} message={t('discover.explore.couldNotLoadExplore')} onretry={load} {busy} />
 	{:else}
@@ -661,7 +632,7 @@
 						{@const act = cardAction(c, { manage, ask: mayAsk })}
 						{@const mark = ownedMark(c, ownedTitle(c, owned), who)}
 						{#if row.wide || wideKind(c.kind)}
-							<WideCard cover title={c.name} href={cardHref(c)} image={c.wide ?? c.image} art={c.art} kind={c.kind} subtitle={c.subtitle} badges={c.badges} badgesAt="bottom" vtName={c.vtName} fresh={c.fresh} owned={mark} typed row={row.type} preview={cardTmdb(c) && (c.kind === 'movie' || c.kind === 'show') ? { kind: c.kind, tmdb: cardTmdb(c), year: c.year, titleId: c.titleId } : undefined}
+							<WideCard cover title={c.name} href={cardHref(c)} image={c.wide} poster={c.image} art={c.art} kind={c.kind} subtitle={c.subtitle} badges={c.badges} badgesAt="bottom" vtName={c.vtName} fresh={c.fresh} owned={mark} typed row={row.type} preview={cardTmdb(c) && (c.kind === 'movie' || c.kind === 'show') ? { kind: c.kind, tmdb: cardTmdb(c), year: c.year, titleId: c.titleId } : undefined}
 									growService={c.streaming ? { name: c.streaming.name, logo: servicesView.services.find((s) => s.id === c.streaming?.service)?.logo } : null}
 									growContext={contextLine({ state: mark?.state, label: mark?.label, mine: c.mine, fresh: c.fresh }, { rowType: row.type, rowTitle: row.title, fresh: c.fresh, streaming: c.streaming })}
 									followTmdb={followsByTmdb(c)}>
@@ -721,7 +692,7 @@
 <QuickAsk bind:this={flow} onadded={() => void load()} />
 
 <style>
-	.hero-wait { margin: 8px 0 0; border-radius: 24px; overflow: hidden; min-height: max(380px, min(77svh, calc((100vw - var(--gutter) * 2) / 2.18))); display: grid; }
+	.hero-wait { margin: 8px 0 0; border-radius: calc(24px * var(--radius-scale, 1)); overflow: hidden; min-height: max(380px, min(77svh, calc((100vw - var(--gutter) * 2) / 2.18))); display: grid; }
 	.hero-wait :global(.ui-sk) { height: auto; border-radius: 0; }
 	.explore { container: explore / inline-size; /* One size for every title row: 279px cards at a 1536px window, sized from the window (the page has no sidebar), never under 200px. */
 		--title-item: max(200px, calc((100vw - 96px) / 5.16)); --explore-item: 168px; display: flex; flex-direction: column; gap: 32px; padding-bottom: 48px; }
@@ -729,20 +700,25 @@
 	/* The held banner keeps the real one's words for its height, unseen until the real one comes. */
 	.music-banner.hold :global(.name) { visibility: hidden; }
 	/* The type switch sits in the page under the title; once scrolled past it floats as a glass pill under the top bar. */
-	.types-mark { height: 0; margin-top: -32px; }
+	/* The mark sits on the pills' own spot (65px bar, 77px pills): at the top of the page they are never counted as floating. */
+	.types-mark { height: 0; margin-top: -12px; }
+	/* The tab set is not final until the parts answer is in: the pills wait, hidden, so they never change size on load. */
+	.types.wait { visibility: hidden; }
 	.types { position: sticky; top: calc(var(--topbar) + 10px); z-index: 20; display: flex; justify-content: center; margin-top: -12px; pointer-events: none; }
 	.types :global(.ui-seg) { pointer-events: auto; transition: transform var(--bar-glide), box-shadow var(--bar-glide), background-color var(--bar-glide); transform-origin: top center; }
-	.types.stuck :global(.ui-seg) { transform: scale(0.9); background: color-mix(in srgb, var(--surface-2) 70%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 10px 30px rgb(0 0 0 / 0.28), 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
+	.types.stuck :global(.ui-seg) { transform: scale(0.9); background: color-mix(in srgb, var(--surface-2) 70%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 10px 30px color-mix(in srgb, var(--shade, #000) 28%, transparent), 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
+	/* Phones keep the part tabs full size when stuck, so they stay a comfortable tap (scaled they were 29px). */
+	@media (max-width: 767px) { .types.stuck :global(.ui-seg), .types.stuck.stuck .genre-pick :global(.trigger) { transform: none; } }
 	/* Scaled to 0.9 while stuck: the segments' hit area grows to stay 44px on touch phones. */
 	.types.stuck { --seg-hit: 49px; }
 	/* Reduced motion: the same compact size, without the animation. */
 	@media (prefers-reduced-motion: reduce) { .types :global(.ui-seg), .types :global(.ui-seg .thumb), .genre-pick :global(.trigger) { transition: none; } }
 	/* Phones have no top bar: the pills sit at the top of the page above the hero, not 56px down over it. */
 	@media (max-width: 767px) { .types { top: max(16px, env(safe-area-inset-top)); } }
-	@media (max-width: 767px) { .types :global(.ui-seg) { display: grid; width: 100%; } .types :global(.ui-seg button) { padding: 0 8px; } .music-banner { margin-top: 28px; } }
+	@media (max-width: 767px) { .types :global(.ui-seg) { display: flex; width: 100%; } .types :global(.ui-seg button) { padding: 4px 8px; } .music-banner { margin-top: 28px; } }
 	/* Phones: the pills share the row with Genres (never wider than the screen); a long genre name ends in an ellipsis. */
 	@media (max-width: 767px) { .types { max-width: 100%; } .types :global(.ui-seg) { flex: 1 1 auto; width: auto; min-width: 0; } .genre-pick { flex: none; min-width: 0; } .genre-pick :global(.trigger) { max-width: 36vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
-	@media (max-width: 479px) { .types :global(.ui-seg button) { padding: 0 6px; font-size: 13px; min-width: 0; } .genre-pick { margin-left: 6px; } .genre-pick :global(.trigger) { padding: 0 12px; font-size: 13px; } }
+	@media (max-width: 479px) { .types :global(.ui-seg button) { padding: 4px 6px; font-size: 13px; min-width: max-content; white-space: nowrap; } .genre-pick { flex: 0 1 auto; margin-left: 6px; } .genre-pick :global(.trigger) { padding: 0 12px; font-size: 13px; } }
 	/* Phones: the words win, the glyphs step aside, so no label is clipped. */
 	@media (min-width: 360px) and (max-width: 479px) { .types :global(.ui-seg button svg) { display: none; } }
 	@media (max-width: 359px) {
@@ -751,23 +727,23 @@
 	.pick-sk { --poster-ratio: 1; }
 	.genre-pick { pointer-events: auto; margin-left: 8px; display: flex; align-items: center; }
 	/* Genres matches the tab pill: same height, type and glass. */
-	.genre-pick :global(.trigger) { min-height: 36px; border-radius: 10px; padding: 0 14px; font: 600 14px/1 var(--font-ui); background: var(--surface-2); color: var(--text); }
+	.genre-pick :global(.trigger) { min-height: 36px; border-radius: var(--r-btn); padding: 0 14px; font: 600 14px/1 var(--font-ui); background: var(--surface-2); color: var(--text); }
 	.genre-pick :global(.trigger) { transition: transform var(--bar-glide); transform-origin: top center; }
 	@media (pointer: coarse) { .genre-pick :global(.trigger) { min-height: 44px; } }
 	.types.stuck .genre-pick :global(.trigger) { transform: scale(0.9); }
-	.types.stuck .genre-pick :global(.trigger) { background: color-mix(in srgb, var(--surface-2) 70%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 10px 30px rgb(0 0 0 / 0.28), 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
+	.types.stuck .genre-pick :global(.trigger) { background: color-mix(in srgb, var(--surface-2) 70%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 10px 30px color-mix(in srgb, var(--shade, #000) 28%, transparent), 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
 	/* Minimal look: the floating pills are solid, with no blur and only a hairline edge. */
 	:global(html[data-look='minimal']) .types.stuck :global(.ui-seg), :global(html[data-look='minimal']) .types.stuck .genre-pick :global(.trigger) { background: var(--surface-2); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
 	/* The picker panel is the one scroll: a thin themed bar, never taller than the screen allows. */
 	.genre-pick :global(.panel) { max-height: min(calc(100dvh - var(--topbar, 64px) - 96px), 560px); padding: 0; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text) 28%, transparent) transparent; }
 	.genre-pick :global(.panel::-webkit-scrollbar) { width: 8px; }
-	.genre-pick :global(.panel::-webkit-scrollbar-thumb) { border-radius: 8px; background: color-mix(in srgb, var(--text) 28%, transparent); }
+	.genre-pick :global(.panel::-webkit-scrollbar-thumb) { border-radius: calc(8px * var(--radius-scale, 1)); background: color-mix(in srgb, var(--text) 28%, transparent); }
 	.genre-tiles { padding: 14px; }
 	@media (max-width: 767px) { .genre-pick :global(.panel) { max-width: calc(100vw - 16px); } .genre-tiles { padding: 10px; } }
 	.sentinel { height: 1px; }
 	/* Hero badges, next to the facts line: small glass pills. */
 	.why { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
-	.why li { font: 600 12px/1 var(--font-ui); letter-spacing: .02em; padding: 6px 10px; border-radius: 999px; color: #fff; background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 22%); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
+	.why li { font: 600 12px/1 var(--font-ui); letter-spacing: .02em; padding: 6px 10px; border-radius: var(--r-pill); color: #fff; background: rgb(255 255 255 / 14%); border: 1px solid rgb(255 255 255 / 22%); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
 	:global(html[data-look='minimal']) .why li { -webkit-backdrop-filter: none; backdrop-filter: none; }
 	.row-wrap { display: contents; }
 	/* Wide title rows sit almost edge to edge: about 279px cards at a 1536px window with a 5px gap. */
@@ -775,4 +751,14 @@
 	.loading { display: flex; flex-direction: column; gap: 32px; min-width: 0; }
 	@media (min-width: 768px) { .loading { --shelf-gap: 5px; } }
 	@media (max-width: 767px) { .explore { --explore-item: 54vw; --title-item: calc((100cqi - var(--shelf-gap)) / 1.6 / .78); gap: 26px; } }
+	/* J1: Filters is the last segment of the same pill, after a thin divider. */
+	.pillbox { pointer-events: auto; display: flex; align-items: stretch; flex: 0 1 auto; min-width: 0; max-width: 100%; background: var(--surface-2); border-radius: var(--r-btn); transition: transform var(--bar-glide), box-shadow var(--bar-glide), background-color var(--bar-glide); transform-origin: top center; }
+	.pillbox :global(.ui-seg) { flex: 1 1 auto; min-width: 0; overflow: auto hidden; scrollbar-width: none; background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; transform: none !important; }
+	.pillbox :global(.ui-seg::-webkit-scrollbar) { display: none; }
+	.types.stuck .pillbox { transform: scale(0.9); background: color-mix(in srgb, var(--surface-2) 70%, transparent); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); box-shadow: 0 10px 30px color-mix(in srgb, var(--shade, #000) 28%, transparent), 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
+	:global(html[data-look='minimal']) .types.stuck .pillbox { background: var(--surface-2); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--text) 14%, transparent); }
+	@media (max-width: 767px) { .pillbox { flex: 1 1 auto; } .types.stuck .pillbox { transform: none; } }
+	@media (prefers-reduced-motion: reduce) { .pillbox { transition: none; } }
+	.filter-seg { position: relative; display: flex; align-items: center; flex: none; padding-block: 3px; padding-inline: 6px 3px; margin-inline-start: 2px; }
+	.filter-seg::before { content: ''; position: absolute; inset-inline-start: 0; top: 50%; width: 1px; height: 18px; transform: translateY(-50%); background: color-mix(in srgb, var(--text) 18%, transparent); }
 </style>

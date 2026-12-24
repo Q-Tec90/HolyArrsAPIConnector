@@ -10,6 +10,7 @@ type Bits = Pick<DownloadRow, 'phase' | 'state' | 'progress' | 'text'> &
 
 /** The message key that shows each problem's words in the picked language. */
 export const PROBLEM_KEY: Record<string, string> = {
+	'waiting for files': 'downloads.problem.waitingForFiles',
 	'import blocked': 'downloads.problem.importBlocked',
 	'missing articles': 'downloads.problem.missingArticles',
 	'no full copy': 'downloads.problem.noFullCopy',
@@ -22,10 +23,17 @@ export const PROBLEM_KEY: Record<string, string> = {
 	'no tracker reply': 'downloads.tracker.announce'
 };
 
+/** A finished download whose files are still on their way: the server holds its decision while the importer tries again on its own. */
+export function waitingForFiles(r: Pick<DownloadRow, 'phase' | 'text'>): boolean {
+	return r.phase === 'waiting_to_import' && !!r.text?.startsWith('Waiting for the files to arrive;');
+}
+
 /** The row's visible reason, or null when nothing is wrong. */
 export function problem(r: Bits): Problem | null {
 	const stage = stageOf(r);
 	if (stage === 'done' || stage === 'paused') return null;
+	// The importer retries automatically while a finished download's files arrive.
+	if (waitingForFiles(r)) return { text: 'waiting for files', tone: 'wait' };
 	const failed = stage === 'failed';
 	if (protocolOf(r) === 'usenet') {
 		// SABnzbd and NZBGet fail or warning lines, already in plain words.

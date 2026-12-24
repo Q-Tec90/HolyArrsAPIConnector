@@ -88,13 +88,22 @@ func TestServiceFreshnessSchemaBoundsAndCancellation(t *testing.T) {
 			t.Fatalf("invalid response: %v", err)
 		}
 	}
-	s := testService(t, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": 1, "source": "tmdb", "source_id": "1", "fetched_at": time.Now().Add(-2 * time.Hour), "expires_at": time.Now().Add(-time.Hour), "stale": false, "completeness": "complete", "data": map[string]any{}})
-	})
-	if _, err := s.detail(context.Background(), "tmdb", "movie", "1"); !errors.Is(err, ErrServiceInvalid) {
-		t.Fatalf("expired: %v", err)
+	// Still refused: no stale flag, no expiry, fetched in the future, or
+	// expiring before it was fetched.
+	for _, env := range []map[string]any{
+		{"fetched_at": time.Now().Add(-time.Hour), "expires_at": time.Now().Add(time.Hour)},
+		{"fetched_at": time.Now().Add(-time.Hour), "stale": true},
+		{"fetched_at": time.Now().Add(time.Hour), "expires_at": time.Now().Add(2 * time.Hour), "stale": false},
+		{"fetched_at": time.Now().Add(-time.Hour), "expires_at": time.Now().Add(-2 * time.Hour), "stale": true},
+	} {
+		env["schema_version"], env["source"], env["source_id"], env["completeness"] = 1, "tmdb", "1", "complete"
+		env["data"] = map[string]any{"source": "tmdb", "source_id": "1", "kind": "movie", "source_data": map[string]any{"id": 1, "title": "Fixture"}}
+		s := testService(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(env) })
+		if _, err := s.detail(context.Background(), "tmdb", "movie", "1"); !errors.Is(err, ErrServiceInvalid) {
+			t.Fatalf("malformed freshness %v: %v", env, err)
+		}
 	}
-	s = testService(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	s := testService(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if _, err := s.detail(ctx, "tmdb", "movie", "1"); !errors.Is(err, context.DeadlineExceeded) {
@@ -136,7 +145,7 @@ func TestServiceOtherAvailabilityFailuresDoNotRetry(t *testing.T) {
 }
 
 func TestServiceRejectsNonSearchCursorAndInvalidTimestamps(t *testing.T) {
-	for _, change := range []string{"cursor", "zero", "future", "stale"} {
+	for _, change := range []string{"cursor", "zero", "future"} {
 		for _, season := range []bool{false, true} {
 			s := testService(t, func(w http.ResponseWriter, r *http.Request) {
 				fetched := time.Now().Add(-time.Second)
@@ -248,7 +257,7 @@ func TestServiceShowReleaseNumbers(t *testing.T) {
 			var asked atomic.Int32
 			s := testService(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/v1/anime/map":
+				case "/metadata/v1/anime/map":
 					asked.Add(1)
 					if r.URL.Query().Get("tmdb") != "42" {
 						t.Errorf("map query %s", r.URL.RawQuery)
@@ -258,12 +267,12 @@ func TestServiceShowReleaseNumbers(t *testing.T) {
 						return
 					}
 					_, _ = w.Write([]byte(`{"entries":[{"tmdb_tv":42,"tmdb_season":1,"tvdb_season":1},{"tmdb_tv":42,"tmdb_season":1,"tmdb_offset":12,"tvdb_season":2}]}`))
-				case "/v1/shows/tmdb/42":
+				case "/metadata/v1/shows/tmdb/42":
 					serviceReply(w, "tmdb", "42", normalizedItem("tmdb", "42", "show", map[string]any{
 						"id": 42, "name": "Series", "original_language": tc.lang, "number_of_seasons": 1, "number_of_episodes": 24,
 						"seasons": []any{map[string]any{"id": 421, "season_number": 1, "episode_count": 24}},
 					}))
-				case "/v1/shows/tmdb/42/seasons/1":
+				case "/metadata/v1/shows/tmdb/42/seasons/1":
 					eps := []any{}
 					for i := 1; i <= 24; i++ {
 						eps = append(eps, map[string]any{"id": 1000 + i, "season_number": 1, "episode_number": i})
@@ -315,14 +324,14 @@ func TestServiceShowReleaseNumbersFromTVMaze(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := testService(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/v1/anime/map":
+				case "/metadata/v1/anime/map":
 					if tc.animeMap == "" {
 						http.NotFound(w, r)
 						return
 					}
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(tc.animeMap))
-				case "/v1/search":
+				case "/metadata/v1/search":
 					if tc.animeMap != "" {
 						t.Error("TVMaze searched although the anime map knows the show")
 					}
@@ -336,19 +345,19 @@ func TestServiceShowReleaseNumbersFromTVMaze(t *testing.T) {
 					serviceReply(w, "tvmaze", "", map[string]any{"items": []any{
 						normalizedItem("tvmaze", "77", "show", map[string]any{"id": 77, "name": "Series", "externals": map[string]any{"thetvdb": tc.tvdb}}),
 					}, "pagination": map[string]any{"page": 1, "total_pages": 1, "total_results": 1}})
-				case "/v1/shows/tvmaze/77":
+				case "/metadata/v1/shows/tvmaze/77":
 					eps := []any{}
 					for i := 1; i <= 24; i++ {
 						eps = append(eps, map[string]any{"id": 5000 + i, "season": 1 + (i-1)/12, "number": 1 + (i-1)%12, "airdate": "2023-04-01"})
 					}
 					serviceReply(w, "tvmaze", "77", normalizedItem("tvmaze", "77", "show", map[string]any{"id": 77, "name": "Series", "_embedded": map[string]any{"episodes": eps}}))
-				case "/v1/shows/tmdb/42":
+				case "/metadata/v1/shows/tmdb/42":
 					serviceReply(w, "tmdb", "42", normalizedItem("tmdb", "42", "show", map[string]any{
 						"id": 42, "name": "Series", "original_language": "ja", "number_of_seasons": 1, "number_of_episodes": 24,
 						"genres": []any{map[string]any{"id": 16, "name": "Animation"}}, "external_ids": map[string]any{"tvdb_id": 999},
 						"seasons": []any{map[string]any{"id": 421, "season_number": 1, "episode_count": 24}},
 					}))
-				case "/v1/shows/tmdb/42/seasons/1":
+				case "/metadata/v1/shows/tmdb/42/seasons/1":
 					eps := []any{}
 					for i := 1; i <= 24; i++ {
 						eps = append(eps, map[string]any{"id": 1000 + i, "season_number": 1, "episode_number": i, "air_date": "2023-04-01"})
@@ -378,7 +387,7 @@ func (f fakeShowSource) Show(context.Context, string) (Show, error) {
 	return f.show, nil
 }
 
-// The live TMDB source reads TMDB itself (through /v1/tmdb), not the
+// The live TMDB source reads TMDB itself (through /metadata/v1/tmdb), not the
 // server's show detail, so release numbers are added around it. Mashle's
 // live shape: TMDB season 1 holds 25 episodes (the last undated), the map
 // names TMDB seasons 2 and 3 that TMDB no longer has, TVMaze lists 12 + 12.
@@ -386,13 +395,13 @@ func TestAnimeShowsNumbersTheTMDBSource(t *testing.T) {
 	s := testService(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/anime/map":
+		case "/metadata/v1/anime/map":
 			_, _ = w.Write([]byte(`{"entries":[{"tmdb_tv":204832,"tmdb_season":1,"tvdb_season":1,"tvdb":421737},{"tmdb_tv":204832,"tmdb_season":2,"tvdb_season":2,"tvdb":421737},{"tmdb_tv":204832,"tmdb_season":3,"tvdb_season":3,"tvdb":421737}]}`))
-		case "/v1/search":
+		case "/metadata/v1/search":
 			serviceReply(w, "tvmaze", "", map[string]any{"items": []any{
 				normalizedItem("tvmaze", "67396", "show", map[string]any{"id": 67396, "name": "Mashle: Magic and Muscles", "externals": map[string]any{"thetvdb": 421737}}),
 			}, "pagination": map[string]any{"page": 1, "total_pages": 1, "total_results": 1}})
-		case "/v1/shows/tvmaze/67396":
+		case "/metadata/v1/shows/tvmaze/67396":
 			eps := []any{}
 			for i := 1; i <= 24; i++ {
 				eps = append(eps, map[string]any{"id": 5000 + i, "season": 1 + (i-1)/12, "number": 1 + (i-1)%12, "airdate": "2023-04-08"})
@@ -418,6 +427,50 @@ func TestAnimeShowsNumbersTheTMDBSource(t *testing.T) {
 	for _, c := range []struct{ i, season, number int }{{11, 0, 0}, {16, 2, 5}, {24, 2, 13}} {
 		if e := got.Episodes[c.i]; e.AltSeason != c.season || e.AltEpisode != c.number {
 			t.Errorf("E%d: %+v", c.i+1, e)
+		}
+	}
+}
+
+// Movies, shows and seasons use a stored copy the server marks stale or that
+// expired a week ago (also how a fast local clock sees every answer): one
+// call, no wait.
+func TestServiceStaleCopyUsedForEveryKind(t *testing.T) {
+	item := func(kind string) map[string]any {
+		return map[string]any{"source": "tmdb", "source_id": "1", "kind": kind, "source_data": map[string]any{"id": 1, "title": "Fixture", "name": "Fixture"}}
+	}
+	for _, c := range []struct {
+		name string
+		data map[string]any
+		call func(*Service) error
+	}{
+		{"movie", item("movie"), func(s *Service) error { _, err := s.detail(context.Background(), "tmdb", "movie", "1"); return err }},
+		{"show", item("show"), func(s *Service) error { _, err := s.detail(context.Background(), "tmdb", "show", "1"); return err }},
+		{"season", item("show"), func(s *Service) error { _, err := s.season(context.Background(), "1", 1); return err }},
+		{"search", map[string]any{"items": []any{item("movie")}, "pagination": map[string]any{"page": 1, "total_pages": 1, "total_results": 1}},
+			func(s *Service) error {
+				_, err := s.search(context.Background(), "tmdb", "movie", "Fixture", 1, 20)
+				return err
+			}},
+	} {
+		for _, expired := range []bool{false, true} {
+			var calls atomic.Int32
+			s := testService(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				expires := time.Now().Add(time.Hour)
+				if expired {
+					expires = time.Now().Add(-7 * 24 * time.Hour)
+				}
+				src := ""
+				if c.name != "search" {
+					src = "1"
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"schema_version": 1, "source": "tmdb", "source_id": src,
+					"fetched_at": time.Now().Add(-30 * 24 * time.Hour), "expires_at": expires, "stale": true, "completeness": "complete", "data": c.data})
+			})
+			start := time.Now()
+			if err := c.call(s); err != nil || calls.Load() != 1 || time.Since(start) > time.Second {
+				t.Fatalf("%s expired=%v: %v, calls %d, took %v", c.name, expired, err, calls.Load(), time.Since(start))
+			}
 		}
 	}
 }

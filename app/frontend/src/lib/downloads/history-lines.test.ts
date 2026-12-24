@@ -1,9 +1,9 @@
 import { dayWord, episodeBits, eventText, fakeEpisodeName, plainWhy, resolutionOf, rowText } from './history-lines.ts';
 import { groupDownloads } from './history.ts';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { lang } from '../core/i18n/i18n.svelte.ts';
 import { serverWords } from '../core/i18n/server-words.ts';
-import de from '../core/i18n/messages/de/server-lines.json';
+import de from '../core/i18n/test-words/de/server-lines.json';
 import en from '../core/i18n/messages/en/server-lines.json';
 import type { EventRecord } from '../core/types.ts';
 
@@ -67,6 +67,17 @@ describe('line 2', () => {
 		expect(eventText(ev('import_done', { Data: { release: 'Dune.2021.1080p.WEB', moved_from: 'Sonarr' } }), ctx).line).toBe('1080p · From Sonarr');
 		expect(eventText(ev('needs_decision', { Data: { reason: 'nothing could be placed; look at the import plan' } }), ctx).line).toBe('Nothing could be placed');
 		expect(eventText(ev('needs_decision', { Data: { reason: 'no file in the download matched an episode; match the files by hand' } }), ctx).line).toBe('No file in the download matched an episode');
+	});
+	it('says why a search failed when only the Summary has the reason', () => {
+		// The server writes the reason into the Summary and lists the Sources in Data.
+		const sources = [{ id: 1, name: 'Toloka', why: 'its tags (toloka) are not on this title' }];
+		const failed = ev('search_failed', { Summary: "no Source takes this title's tags: Toloka: its tags (toloka) are not on this title", Data: { sources } });
+		const line = eventText(failed, ctx).line;
+		expect(line).toMatch(/^Search failed · /);
+		expect(line).toContain('Toloka');
+		expect(line).toContain('toloka');
+		// A reason in Data still wins over the Summary.
+		expect(eventText(ev('search_failed', { Summary: 'something else', Data: { reason: 'no Source answered: A: not reachable' } }), ctx).line).not.toContain('something else');
 	});
 	it('says when a search passed over the folder tags', () => {
 		const note = "No Source this search can use has this folder's tags, so Sources without tags were asked too.";
@@ -253,5 +264,54 @@ describe('partly imported (#521)', () => {
 		const held = eventText(ev('import_partly_done', { TitleID: 2, Data: { cleanup_wait: ['S02E01', 'S02E02'] } }), ctx).line;
 		expect(held).toContain('removal on hold: S02E01, S02E02 still to import');
 		expect(eventText(ev('import_partly_done', { TitleID: 2, Data: {} }), ctx).line).toContain('some files need a look');
+	});
+});
+
+describe('a newer release (#1554)', () => {
+	it('says which one is out, without repeating this version (#1554)', () => {
+		const msg = 'HolyArrs 1.3.27 is out (this is 1.3.23)';
+		expect(eventText(ev('health_broken', { TitleID: undefined, title_name: undefined, Summary: msg, Data: { check: 'update', state: 'warning', subject: 'HolyArrs 1.3.23', message: msg } }), ctx).line).toBe('HolyArrs 1.3.27 is out');
+	});
+});
+
+describe('another language (#2637)', () => {
+	const start = { value: lang.value, words: lang.words };
+	const spanish = () => {
+		lang.value = 'es';
+		lang.words = Object.fromEntries(Object.entries(en as Record<string, string>).map(([k, v]) => [k, `es:${v}`]));
+	};
+	const broken = (check: string, subject: string, message: string) => eventText(ev('health_broken', { TitleID: undefined, title_name: subject, Summary: message, Data: { check, state: 'warning', subject, message } }), ctx).line;
+	const resting = 'Source Nyaa: No answer in time. Check the address, and that no firewall is in the way. HolyArrs tries again on its own.';
+	afterEach(() => {
+		lang.value = start.value;
+		lang.words = start.words;
+	});
+
+	it('keeps the name where English says "it"', () => {
+		expect(broken('media_server:1', 'Plex', 'HolyArrs could not connect to Plex.')).toBe('HolyArrs could not connect to it');
+		spanish();
+		expect(broken('media_server:1', 'Plex', 'HolyArrs could not connect to Plex.')).toBe('HolyArrs could not connect to Plex');
+	});
+
+	it('words your own add and ask as whole lines, and stands you alone as You', () => {
+		const own = (Kind: string, Data: Record<string, unknown> = {}) => eventText(ev(Kind, { Actor: { kind: 'user', id: 1 } as EventRecord['Actor'], Data }), { ...ctx, people: undefined }).line;
+		expect(own('title_added')).toBe('Added to the Library by you');
+		expect(own('title_added', { why_added: 'ask' })).toBe('Added after an ask by you');
+		expect(own('ask_made', { seasons: 'S01' })).toBe('You · S01');
+	});
+
+	it('translates a resting Source and the update line, each without what the row name says', () => {
+		expect(broken('source:1', 'Nyaa', resting)).toBe(resting.replace('Source Nyaa: ', '').slice(0, -1));
+		expect(broken('update', 'HolyArrs 1.4.3', 'HolyArrs 1.4.5 is out (this is 1.4.3)')).toBe('HolyArrs 1.4.5 is out');
+		spanish();
+		expect(broken('source:1', 'Nyaa', resting)).toBe(`Es:es:${resting.replace('Source Nyaa: ', '')}`);
+		expect(broken('update', 'HolyArrs 1.4.3', 'HolyArrs 1.4.5 is out (this is 1.4.3)')).toBe('Es:HolyArrs 1.4.5 is out');
+	});
+});
+
+describe('a title shown in another language (#2053)', () => {
+	it('takes the English title off the stored summary', () => {
+		const e = ev('episodes_removed', { title_name: 'La casa', title_original: 'The House', Summary: 'The House: removed 2 episodes' });
+		expect(eventText(e, {}).line).toBe('Removed 2 episodes');
 	});
 });

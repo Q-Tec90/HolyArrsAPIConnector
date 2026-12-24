@@ -733,7 +733,8 @@ func TestHandleSeason_AsksReleaseSeasons(t *testing.T) {
 			}
 			continue
 		}
-		if !slices.Equal(seasons, []string{"1", "1", "3"}) {
+		// Season 3's id answer is topped up by words: a person's search.
+		if !slices.Equal(seasons, []string{"1", "1", "3", "3"}) {
 			t.Fatalf("seasons asked %v", seasons)
 		}
 		r := relByName(t, f.fixture, "Copper.Valley.S03.1080p.WEB-DL.H.264-QUILL")
@@ -853,5 +854,133 @@ func TestHandleSeason_UndatedStillBlocks(t *testing.T) {
 		if _, skipped := j.Result["skipped"]; !queued && !skipped || slices.ContainsFunc(ts.queries, func(q url.Values) bool { return !q.Has("ep") }) {
 			t.Fatalf("%s: searched as a whole: %+v %v", name, j.Result, ts.queries)
 		}
+	}
+}
+
+func TestPilotOnlyRejectsPacksAndMultipleEpisodes(t *testing.T) {
+	ts := &tvServer{answer: func(url.Values) []string {
+		return []string{
+			"Copper.Valley.S01.1080p.WEB-DL.H.264-QUILL",
+			"Copper.Valley.S01E01E02.1080p.WEB-DL.H.264-QUILL",
+			"Copper.Valley.S01E01.1080p.WEB-DL.H.264-QUILL",
+		}
+	}}
+	f := seedShow(t, ts.start(t), nil)
+	if err := f.s.Write(context.Background(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE titles SET season_choice = 'pilot', new_parts_policy = 'none' WHERE id = ?", f.titleID); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE items SET keep_up_to_date = (id = ?) WHERE title_id = ?", f.items["S01E01"], f.titleID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setSetting(t, f.fixture, SettingPackUpgrade, "any")
+	setSetting(t, f.fixture, SettingPackPrefer, "always")
+	runKind(t, f.fixture, &Searcher{Store: f.s}, jobs.KindFeedCheck, nil, nil)
+	for _, name := range []string{"Copper.Valley.S01.1080p.WEB-DL.H.264-QUILL", "Copper.Valley.S01E01E02.1080p.WEB-DL.H.264-QUILL"} {
+		if r := relByName(t, f.fixture, name); !hasCode(r, "match.pilot_only") {
+			t.Errorf("%s: %s %v", name, r.State, reasonCodes(r))
+		}
+	}
+	if st := f.state(t, "S01E01"); st != mediafiles.SlotChosen {
+		t.Fatalf("pilot: %s", st)
+	}
+	if st := f.state(t, "S01E02"); st == mediafiles.SlotChosen {
+		t.Fatal("second episode chosen")
+	}
+
+	if err := f.s.Write(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE items SET keep_up_to_date = 1 WHERE title_id = ? AND id = ?", f.titleID, f.items["S01E02"])
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runKind(t, f.fixture, &Searcher{Store: f.s}, jobs.KindFeedCheck, nil, nil)
+	if r := relByName(t, f.fixture, "Copper.Valley.S01E01E02.1080p.WEB-DL.H.264-QUILL"); hasCode(r, "match.pilot_only") {
+		t.Errorf("double episode still refused after S01E02 was turned on: %v", reasonCodes(r))
+	}
+}
+
+// A show named by one short word is also asked for with its year, by name
+// only (#1500: "You S01" found only other shows).
+func TestYearQueryShortName(t *testing.T) {
+	y := 2018
+	q := showQuery(mediafiles.Title{Name: "You", Year: &y, SourceIDs: map[string]string{"tvdb": "349256"}}, 1, nil)
+	yq, ok := yearQuery(mediafiles.Title{Name: "You", Year: &y}, q)
+	if !ok || yq.Title != "You 2018" || yq.Words != "S01" || yq.Season != 1 || yq.TVDB != 0 {
+		t.Fatalf("yearQuery(You) = %+v, %v", yq, ok)
+	}
+	for _, name := range []string{"Breaking Bad", "Severance", "M*A*S*H"} {
+		if _, ok := yearQuery(mediafiles.Title{Name: name, Year: &y}, q); ok {
+			t.Fatalf("yearQuery(%q) asked again", name)
+		}
+	}
+	if _, ok := yearQuery(mediafiles.Title{Name: "You"}, q); ok {
+		t.Fatal("yearQuery without a year asked")
+	}
+}
+
+// An anime batch with its running numbers in round brackets fills the season
+// with one Download, as the same batch written "- 01-03" does.
+func TestHandleSeason_TakesRoundBracketBatch(t *testing.T) {
+	for _, name := range []string{"[SubGrp] Copper Valley (01-03) (1080p) [Batch]", "[SubGrp] Copper Valley - 01-03 (1080p) [Batch]"} {
+		ts := &tvServer{answer: func(url.Values) []string { return []string{name + "|3600"} }}
+		f := seedShow(t, ts.start(t), nil)
+		setOrder(t, f, "absolute")
+		var grabs int
+		sr := &Searcher{Store: f.s, OnChosen: func(context.Context, int64, int64) { grabs++ }}
+		j := runKind(t, f.fixture, sr, jobs.KindSearchSeason, &domain.Subject{Type: "part", ID: f.parts[1]}, map[string]any{"version_id": f.verID})
+		if j.State != "done" {
+			t.Fatalf("%s: job %s %+v", name, j.State, j.Error)
+		}
+		pack := relByName(t, f.fixture, name)
+		for _, l := range []string{"S01E01", "S01E02", "S01E03"} {
+			if st := f.state(t, l); st != mediafiles.SlotChosen {
+				t.Fatalf("%s: %s is %s (%s %v)", name, l, st, pack.State, reasonCodes(pack))
+			}
+		}
+		if pack.State != "chosen" || len(PickSlots(pack)) != 3 || grabs != 1 {
+			t.Fatalf("%s: pack %s %v, grabs %d", name, pack.State, PickSlots(pack), grabs)
+		}
+	}
+}
+
+// A library_folder_id keeps a bulk search to the Versions in that Library
+// folder, as the Library's folder filter shows them.
+func TestMissingSearch_OneLibraryFolder(t *testing.T) {
+	ts := &tvServer{answer: func(url.Values) []string { return nil }}
+	f := seedShow(t, ts.start(t), nil)
+	var movieFolder, showFolder float64
+	_ = f.s.Read().QueryRow("SELECT v.library_folder_id FROM slots s JOIN versions v ON v.id = s.version_id WHERE s.id = ?", f.slotID).Scan(&movieFolder)
+	_ = f.s.Read().QueryRow("SELECT library_folder_id FROM versions WHERE title_id = ?", f.titleID).Scan(&showFolder)
+	if movieFolder == showFolder {
+		err := f.s.Write(context.Background(), func(tx *sql.Tx) error {
+			res, err := tx.Exec("INSERT INTO library_folders (path, kind, label, health, same_disk_as, created_at, updated_at, created_by, updated_by) VALUES ('/other-shows', 'show', '', 'ok', '', ?, ?, 'test', 'test')", time.Now().UTC(), time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			id, _ := res.LastInsertId()
+			showFolder = float64(id)
+			_, err = tx.Exec("UPDATE versions SET library_folder_id = ? WHERE title_id = ?", id, f.titleID)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sr := &Searcher{Store: f.s}
+	j := runKind(t, f.fixture, sr, jobs.KindSearchMissing, nil, map[string]any{"which": "missing", "library_folder_id": showFolder})
+	if n, _ := j.Result["slots"].(float64); j.State != "done" || n != 4 {
+		t.Fatalf("show folder: %s %+v", j.State, j.Result)
+	}
+	var movie int
+	_ = f.s.Read().QueryRow("SELECT count(*) FROM jobs WHERE kind = ? AND json_extract(subject, '$.id') = ?", jobs.KindSearchSlot, f.slotID).Scan(&movie)
+	if movie != 0 {
+		t.Fatalf("the movie in another folder was searched too (%d)", movie)
+	}
+	j = runKind(t, f.fixture, sr, jobs.KindSearchMissing, nil, map[string]any{"which": "missing", "library_folder_id": float64(987654)})
+	if n, _ := j.Result["slots"].(float64); j.State != "done" || n != 0 {
+		t.Fatalf("unknown folder: %s %+v", j.State, j.Result)
 	}
 }

@@ -81,9 +81,9 @@
 	const proxyProblems = $derived(checkLines(proxies, 'proxy'));
 	const problems = $derived(netProblems.length + proxyProblems.length);
 	const seen = $derived(settings.seen_address ?? '');
-	const onBridge = $derived(seen !== '' && gatewayLike(seen) && !settings.seen_gateway);
-	// The container's own gateway: LAN visits by IP arrive as it and count as home.
-	const ownGateway = $derived(seen !== '' && settings.seen_gateway === true);
+	// Docker's bridge (or the container's own gateway): every visitor arrives
+	// as this one address, so it never counts as home.
+	const onBridge = $derived(seen !== '' && (gatewayLike(seen) || settings.seen_gateway === true));
 	const covered = $derived(seen ? covers(seen, lines(nets)) : null);
 	const cgnat = $derived(settings.cgnat_range ?? '100.64.0.0/10');
 	const hasCgnat = $derived(lines(nets).includes(cgnat));
@@ -174,15 +174,7 @@
 	{:else if skip && settings.local_skip_off === 'kid'}
 		<p class="notice bad" role="status" data-testid="skip-off"><Icon name="info" size={18} /><span>{t('settings.signIn.offKid')}</span></p>
 	{/if}
-	{#if ownGateway}
-		<div class="notice" role="status" data-testid="bridge-ok">
-			<Icon name="info" size={18} />
-			<div>
-				<p class="strong">{t('settings.signIn.bridgeOkTitle', { ip: seen })}</p>
-				<p>{t('settings.signIn.bridgeOkBody')}</p>
-			</div>
-		</div>
-	{:else if onBridge}
+	{#if onBridge}
 		<div class="notice warn" role="status" data-testid="bridge-warn">
 			<Icon name="info" size={18} />
 			<div>
@@ -226,8 +218,8 @@
 				{@render problemList(netProblems, 'nets-fixes')}
 				{#if seen}
 					<p class="you xs" data-testid="seen-address">
-						<span class="dot" class:ok={ownGateway || (covered === true && !onBridge)}></span>
-						{ownGateway ? t('settings.signIn.youBridgeOk', { ip: seen }) : onBridge ? t('settings.signIn.youBridge', { ip: seen }) : covered === true ? t('settings.signIn.youCovered', { ip: seen }) : t('settings.signIn.youNot', { ip: seen })}
+						<span class="dot" class:ok={covered === true && !onBridge}></span>
+						{onBridge ? t('settings.signIn.youBridge', { ip: seen }) : covered === true ? t('settings.signIn.youCovered', { ip: seen }) : t('settings.signIn.youNot', { ip: seen })}
 					</p>
 				{/if}
 				<div><Button type="button" onclick={addHome}>{t('settings.signIn.addHome')}</Button></div>
@@ -272,7 +264,7 @@
 	.tile.on { border-color: var(--ha-red); background: color-mix(in srgb, var(--ha-red) 14%, var(--surface-2)); }
 	/* The red tint drops grey text under 4.5:1; pull it toward the main text colour. */
 	.tile.on .muted { color: color-mix(in srgb, var(--text-muted) 70%, var(--text)); }
-	.tile:has(input:focus-visible) { outline: 2px solid var(--focus, var(--ha-red)); outline-offset: 2px; }
+	.tile:has(input:focus-visible) { outline: 2px solid color-mix(in srgb, var(--text, #fff) 35%, transparent); outline-offset: 2px; }
 	.who { display: grid; min-width: 0; flex: 1; }
 	.who > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.name { font-weight: var(--weight-semibold); }

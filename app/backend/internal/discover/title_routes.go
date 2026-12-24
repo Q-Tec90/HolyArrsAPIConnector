@@ -16,6 +16,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/shows"
@@ -36,16 +37,19 @@ type TitleHandlers struct {
 	// Fail answers a library refusal; ShowError a show edit's refusal.
 	Fail            func(http.ResponseWriter, error)
 	ShowError       func(http.ResponseWriter, error)
+	MusicError      func(http.ResponseWriter, error) // answers an artist's refusal
 	KindDefaultsFor func(ctx context.Context, kind string, sent map[string]json.RawMessage,
 		folder, rules *int64, keep **bool, search *bool) error
 	TitleID          func(http.ResponseWriter, *http.Request) (mediafiles.Title, bool)
 	TitleView        func(ctx context.Context, t mediafiles.Title) (TitleView, error)
 	PublishTitleView func(v TitleView)
-	KidMax           func(*http.Request) string
+	KidMax           func(*http.Request) metadata.View
 	KidLimited       func(http.ResponseWriter, *http.Request) bool
-	KidMovies        func(ctx context.Context, max string, ms []metadata.Movie) []metadata.Movie
+	KidMovies        func(ctx context.Context, max metadata.View, ms []metadata.Movie) []metadata.Movie
 	OpenAsk          func(ctx context.Context, tmdbID string, me int64) (*requests.AskBrief, error)
 	OpenMovieAsk     func(ctx context.Context, tmdbID string, me int64, fourK bool) (*requests.AskBrief, error)
+	// CardArt is the picked card art of search results by TMDB id; nil leaves it out.
+	CardArt func(r *http.Request, kind string, backdrops map[string]string) map[string]metadata.CardArt
 }
 
 // Routes registers the title routes.
@@ -70,7 +74,7 @@ func (h *TitleHandlers) addTitle(w http.ResponseWriter, r *http.Request) {
 		library.AddOptions
 		Follow *bool `json:"follow"` // put it on the adder's calendar (default true)
 	}
-	sent, ok := webserver.DecodeKeys(w, r, &body, `send {"id": "tmdb:<number>"} with optional library_folder_id, pick_rules_id, keep_up_to_date, release_gate, gate_delay_days, search_on_add, more_versions, follow`)
+	sent, ok := webserver.DecodeKeys(w, r, &body, `send {"id": "tmdb:<number>"} with optional library_folder_id, pick_rules_id, keep_up_to_date, release_gate, gate_delay_days, search_on_add, more_versions, tags, follow`)
 	if !ok {
 		return
 	}
@@ -108,9 +112,12 @@ func (h *TitleHandlers) addTitle(w http.ResponseWriter, r *http.Request) {
 		webserver.Internal(w, "api", err)
 		return
 	}
+	// Live events go to every open page, so they carry the canonical English
+	// view; only this caller's answer is localized.
 	if h.Live {
 		h.PublishTitleView(v)
 	}
+	FillTitleView(r, h.Metadata, &v, t.TrustedTMDB())
 	webserver.WriteJSON(w, http.StatusCreated, map[string]any{"title": v, "job_id": jobID})
 }
 
@@ -124,6 +131,8 @@ func (h *TitleHandlers) getTitle(w http.ResponseWriter, r *http.Request) {
 		webserver.Internal(w, "api", err)
 		return
 	}
+	FillTitleView(r, h.Metadata, &v, t.TrustedTMDB())
+	webserver.CacheHeaders(w, "", false)
 	webserver.WriteJSON(w, http.StatusOK, v)
 }
 
@@ -136,7 +145,7 @@ func (h *TitleHandlers) editTitle(w http.ResponseWriter, r *http.Request) {
 		library.TitleChange
 		DetailsSource *string `json:"details_source"`
 	}
-	if !webserver.Decode(w, r, &c, "send any of keep_up_to_date, pick_rules_id, library_folder_id; for movies release_gate, gate_delay_days; for shows episode_order, episode_group_id, new_seasons, details_source") {
+	if !webserver.Decode(w, r, &c, "send any of keep_up_to_date, pick_rules_id, library_folder_id, tags, custom_name, search_words; for movies release_gate, gate_delay_days; for shows episode_order, episode_group_id, new_seasons, season_choice, season_folders, details_source") {
 		return
 	}
 	dry := r.URL.Query().Get("dry_run") == "1" || r.URL.Query().Get("dry_run") == "true"
@@ -195,6 +204,7 @@ func (h *TitleHandlers) editTitle(w http.ResponseWriter, r *http.Request) {
 	if !dry && h.Live {
 		h.PublishTitleView(v)
 	}
+	FillTitleView(r, h.Metadata, &v, t.TrustedTMDB())
 	out := map[string]any{"title": v, "changes": res}
 	if regroup {
 		out["rename_suggested"] = renamed
@@ -225,14 +235,24 @@ func (h *TitleHandlers) moveTitle(w http.ResponseWriter, r *http.Request) {
 // LookupView is a looked-up movie with what the Library knows of it.
 type LookupView struct {
 	metadata.Movie
-	TitleID  int64 `json:"title_id,omitempty"` // set when already in the Library
-	NeverAdd bool  `json:"never_add"`
+	// Card is the picked wide card art and logo, as Explore's cards have.
+	Card     *metadata.CardArt `json:"card,omitempty"`
+	TitleID  int64             `json:"title_id,omitempty"` // set when already in the Library
+	NeverAdd bool              `json:"never_add"`
+	// OwnedOn names the media servers holding it in a library counted as owned.
+	OwnedOn []string `json:"owned_on,omitempty"`
 	// Ask is the open request for it, if someone asked.
 	Ask *requests.AskBrief `json:"ask,omitempty"`
 	// Ask4K is the open request for a 4K copy, if someone asked.
 	Ask4K *requests.AskBrief `json:"ask_4k,omitempty"`
 	// Has4K: the Library copy has a 4K Version, so no 4K ask is needed.
 	Has4K bool `json:"has_4k,omitempty"`
+	// Copies are the request lines the Library copy already answers: "4k",
+	// the ids of lines kept as their own copy, and "main" for the plain copy.
+	Copies []string `json:"copies,omitempty"`
+	// LineAsks are the open asks on lines kept as their own copy other than
+	// 4K (a dub kept beside the original), by line id.
+	LineAsks map[string]*requests.AskBrief `json:"line_asks,omitempty"`
 	// Hidden: hidden from browsing; managers still find it here to add it.
 	Hidden bool `json:"hidden,omitempty"`
 }
@@ -248,10 +268,12 @@ func (h *TitleHandlers) lookupTitles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var ms []metadata.Movie
-	low := strings.ToLower(term)
-	byID := strings.HasPrefix(low, "tmdb:") || strings.HasPrefix(low, "imdb:")
-	if byID {
-		m, err := h.Metadata.Movie(r.Context(), low[:5]+strings.TrimSpace(term[5:]))
+	kind, id, byID := mediafiles.IDTerm(term)
+	switch {
+	case byID && kind != "tmdb" && kind != "imdb":
+		// A tvdb or tvmaze id names a show: no movie has it (as Radarr).
+	case byID:
+		m, err := h.Metadata.Movie(r.Context(), kind+":"+id)
 		if err != nil && !errors.Is(err, metadata.ErrNotFound) {
 			h.Fail(w, err)
 			return
@@ -259,13 +281,15 @@ func (h *TitleHandlers) lookupTitles(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			ms = []metadata.Movie{m}
 		}
-	} else {
+	default:
+		ctx := metadata.SearchContext(r.Context(), r)
 		year, _ := strconv.Atoi(r.URL.Query().Get("year"))
 		var err error
-		if ms, err = h.Metadata.Search(r.Context(), term, year); err != nil {
+		if ms, err = h.Metadata.Search(ctx, term, year); err != nil {
 			h.Fail(w, err)
 			return
 		}
+		ms = WithYearMovies(ctx, h.Metadata.Search, term, year, ms)
 	}
 	out := []LookupView{}
 	db := h.Store.Read()
@@ -282,6 +306,10 @@ func (h *TitleHandlers) lookupTitles(w http.ResponseWriter, r *http.Request) {
 				webserver.Internal(w, "api", err)
 				return
 			}
+			if v.OwnedOn, err = mediaservers.OwnedOn(r.Context(), db, "movie", m.IDs); err != nil {
+				webserver.Internal(w, "api", err)
+				return
+			}
 			if v.NeverAdd, err = library.OnNeverAdd(r.Context(), db, id); err != nil {
 				webserver.Internal(w, "api", err)
 				return
@@ -294,14 +322,36 @@ func (h *TitleHandlers) lookupTitles(w http.ResponseWriter, r *http.Request) {
 				webserver.Internal(w, "api", err)
 				return
 			}
+			if v.LineAsks, err = requests.OpenMovieLineAsks(r.Context(), db, id, h.Person(r).UserID); err != nil {
+				webserver.Internal(w, "api", err)
+				return
+			}
 			if v.TitleID != 0 {
 				if v.Has4K, err = requests.HasFourK(r.Context(), db, v.TitleID); err != nil {
+					webserver.Internal(w, "api", err)
+					return
+				}
+				if v.Copies, err = requests.CopiesOf(r.Context(), db, v.TitleID, "movie"); err != nil {
 					webserver.Internal(w, "api", err)
 					return
 				}
 			}
 		}
 		out = append(out, v)
+	}
+	if h.CardArt != nil {
+		ids := map[string]string{}
+		for _, v := range out {
+			if id := v.IDs["tmdb"]; id != "" {
+				ids[id] = v.Backdrop
+			}
+		}
+		picks := h.CardArt(r, "movie", ids)
+		for i := range out {
+			if p, ok := picks[out[i].IDs["tmdb"]]; ok {
+				out[i].Card = &p
+			}
+		}
 	}
 	webserver.WriteJSON(w, http.StatusOK, map[string]any{"movies": out, "attribution": metadata.Attribution})
 }
@@ -326,7 +376,7 @@ func (h *TitleHandlers) refreshTitles(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TitleIDs []int64 `json:"title_ids"`
 	}
-	if r.ContentLength != 0 && !webserver.Decode(w, r, &body, `send {} for every movie or {"title_ids": [1, 2]}`) {
+	if !webserver.DecodeOptional(w, r, &body, `send {} for every movie or {"title_ids": [1, 2]}`) {
 		return
 	}
 	ids := []int64{}

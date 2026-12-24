@@ -24,6 +24,8 @@ type queued struct {
 	kind   string
 	id     int64
 	params map[string]any
+	key    string
+	at     time.Time // zero unless queued for later
 }
 
 // svc builds a Service on the fixture with the lab's fake site added.
@@ -34,8 +36,12 @@ func svc(t *testing.T, f *fix, site *fakesite.Site) (*Service, *[]queued) {
 	t.Cleanup(srv.Close)
 	s := &Service{Store: f.st}
 	var q []queued
-	s.Enqueue = func(_ context.Context, kind string, subj *domain.Subject, params map[string]any, _ string) error {
-		q = append(q, queued{kind, subj.ID, params})
+	s.Enqueue = func(_ context.Context, kind string, subj *domain.Subject, params map[string]any, key string) error {
+		q = append(q, queued{kind: kind, id: subj.ID, params: params, key: key})
+		return nil
+	}
+	s.EnqueueAt = func(_ context.Context, kind string, subj *domain.Subject, params map[string]any, key string, at time.Time) error {
+		q = append(q, queued{kind: kind, id: subj.ID, params: params, key: key, at: at})
 		return nil
 	}
 	if _, err := AddSite(context.Background(), f.st, nil, SiteInput{Kind: "fake", URL: srv.URL, AllowLocalNetwork: true,
@@ -213,15 +219,23 @@ func TestService_BetterSubtitle(t *testing.T) {
 	ctx := context.Background()
 	wishAll(t, f, Want{Language: "en"})
 	res, _ := s.Search(ctx, f.movieFile, SearchOptions{}, domain.System)
-	if res.Outcomes[0].Result != "saved" || res.Outcomes[0].Score != 72 {
+	if res.Outcomes[0].Result != "saved" || res.Outcomes[0].Score != 77 {
 		t.Fatalf("%+v", res.Outcomes)
 	}
-	// The schedule picks it up because 72 is under 99 and it was saved today.
+	// The schedule picks it up because 77 is under 99 and it was saved today.
 	if err := s.handleBetter(ctx, &jobs.Run{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(*q) != 1 || (*q)[0].params["better"] != true {
 		t.Fatalf("queued %+v", *q)
+	}
+	// The saved file scoring higher, as after a scoring change, is not a
+	// better subtitle and is not downloaded again.
+	if err := f.st.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE subtitles SET score = 60 WHERE file_id = ?", f.movieFile)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 	// Nothing better turns up, so the subtitle is kept.
 	res, _ = s.Search(ctx, f.movieFile, SearchOptions{Better: true, BetterDays: 7}, domain.System)
@@ -306,11 +320,65 @@ func TestService_SyncAndTurnDown(t *testing.T) {
 	if nr.Sync["offset_ms"] != int64(2000) || len(eventsOf(t, f.st, EventSynced)) != 1 {
 		t.Fatalf("%+v", nr.Sync)
 	}
-	if _, err := s.Sync(ctx, rows[0].ID, subtext.Fix{OffsetMS: 1}, domain.System); err != ErrNotBeside {
+	// Breaks: the shift at 0 stays as offset_ms, and each break is recorded.
+	// The one cue now starts at 3 s, past the break at 2 s, so it takes that
+	// break's shift and not the one at 0.
+	old := nr
+	nr, err = s.Sync(ctx, old.ID, subtext.Fix{OffsetMS: 500, Breaks: []subtext.Break{{FromMS: 2000, OffsetMS: 1000}}}, domain.System)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ = os.ReadFile(f.abs(rel)); !strings.Contains(string(b), "00:00:04,000 --> 00:00:05,500") {
+		t.Fatalf("breaks not applied: %q", b)
+	}
+	br, _ := nr.Sync["breaks"].([]subtext.BreakResult)
+	if nr.Sync["offset_ms"] != int64(500) || len(br) != 2 || br[1].FromMS != 2000 || br[1].OffsetMS != 1000 {
+		t.Fatalf("%#v", nr.Sync)
+	}
+	evs := eventsOf(t, f.st, EventSynced)
+	var last domain.Event
+	for _, e := range evs {
+		if e.ID > last.ID {
+			last = e
+		}
+	}
+	if len(evs) != 2 || !strings.HasSuffix(last.Summary, " at 1 break") || last.Data["breaks"] == nil || last.Data["offset_ms"] == nil {
+		t.Fatalf("%+v", last)
+	}
+	if _, err := s.Sync(ctx, nr.ID, subtext.Fix{Breaks: []subtext.Break{{FromMS: 5000, OffsetMS: 100}, {FromMS: 5000, OffsetMS: 200}}}, domain.System); !errors.Is(err, subtext.ErrBadFix) {
+		t.Fatalf("breaks out of order: %v", err)
+	}
+	if _, err := s.Sync(ctx, old.ID, subtext.Fix{OffsetMS: 1}, domain.System); err != ErrNotBeside {
 		t.Fatalf("old row: %v", err)
 	}
 	if _, err := s.Sync(ctx, nr.ID, subtext.Fix{}, domain.System); err == nil {
 		t.Fatal("empty fix")
+	}
+	// A subtitle that was already beside the video is not ours to retime.
+	if err := f.st.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE subtitles SET origin = 'found' WHERE id = ?", nr.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(f.abs(rel))
+	if _, err := s.Sync(ctx, nr.ID, subtext.Fix{OffsetMS: 1000}, domain.System); err != ErrNotOurs {
+		t.Fatalf("found subtitle: %v", err)
+	}
+	if after, _ := os.ReadFile(f.abs(rel)); string(after) != string(before) {
+		t.Fatal("found subtitle was changed")
+	}
+	if _, err := s.CleanAgain(ctx, nr.ID, domain.System); err != ErrNotOurs {
+		t.Fatalf("clean found subtitle: %v", err)
+	}
+	if after, _ := os.ReadFile(f.abs(rel)); string(after) != string(before) {
+		t.Fatal("found subtitle was cleaned")
+	}
+	if err := f.st.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE subtitles SET origin = 'fetched' WHERE id = ?", nr.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.TurnDown(ctx, nr.ID, "wrong film", domain.System); err != nil {
 		t.Fatal(err)

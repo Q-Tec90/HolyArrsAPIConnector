@@ -15,6 +15,13 @@
     ],
     "show": [
       "s"
-    ]
+    ],
+    "movie_both": true,
+    "show_both": true
+  },
+  "folders": {
+    "movie": 7,
+    "show": 7,
+    "music": 7
   }
 }

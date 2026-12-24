@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
+	"golang.org/x/text/encoding/charmap"
 )
 
 const (
@@ -166,16 +168,31 @@ func (n *NZBGet) Add(ctx context.Context, r AddRequest) (string, error) {
 		return "", err
 	}
 	if magnet != "" {
-		return "", errors.New("the Release file is not an NZB document")
+		return "", notAnNZB{msg: "the Release file is not an NZB document"}
+	}
+	payload = gunzipNZB(payload, nzbgetMaxNZB)                  // a .nzb.gz sent without Content-Encoding
+	payload = bytes.TrimPrefix(payload, []byte("\xef\xbb\xbf")) // some indexers start the file with a byte-order mark
+	if fixed, ok := repairNZB(payload); ok && !validNZB(payload) {
+		payload = fixed
 	}
 	if !validNZB(payload) {
-		return "", errors.New("the Release file is not an NZB document")
+		// Say what the Source sent, as on the SABnzbd path; a Newznab error keeps
+		// its own words.
+		log.Printf("downloads: warning: %q from its Source is %d bytes that NZBGet cannot read: %s", r.Name, len(payload), nzbSnippet(payload))
+		if _, err := checkNZB(payload); err != nil {
+			if na, ok := err.(notAnNZB); ok && na.source {
+				return "", na
+			}
+		}
+		return "", notAnNZB{msg: "the Release file is not an NZB document"}
 	}
 	name := r.Name
 	if !strings.HasSuffix(strings.ToLower(name), ".nzb") {
 		name += ".nzb"
 	}
-	params := []any{name, base64.StdEncoding.EncodeToString(payload), r.Category, 0, false, false, "", 0, "SCORE", false,
+	// No auto category argument: only newer NZBGet has it, and older ones then keep none of
+	// the parameters, so the job could not be found again (seen on 21.1).
+	params := []any{name, base64.StdEncoding.EncodeToString(payload), r.Category, 0, false, false, "", 0, "SCORE",
 		[]map[string]string{{"Name": nzbgetMarker, "Value": id}}}
 	var native int
 	if err := n.appendRPC(ctx, params, &native); err != nil {
@@ -451,6 +468,7 @@ func nzbgetID(r AddRequest, attempt int) string {
 func validNZB(b []byte) bool {
 	d := xml.NewDecoder(bytes.NewReader(b))
 	d.Strict = true
+	d.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return charmap.ISO8859_1.NewDecoder().Reader(r), nil }
 	depth, roots := 0, 0
 	for {
 		tok, err := d.Token()
@@ -650,7 +668,8 @@ func (n *NZBGet) lookup(ctx context.Context, id, category string) (nzbgetMatch, 
 
 // applyStatus reads NZBGet's status once: a paused download queue holds
 // every job waiting or downloading, and the speed is shared among the jobs
-// still moving.
+// still downloading: a job NZBGet is verifying, repairing or unpacking has
+// all its bytes and gets no speed.
 func (n *NZBGet) applyStatus(ctx context.Context, jobs []Job) {
 	ask := false
 	for _, j := range jobs {
@@ -668,7 +687,7 @@ func (n *NZBGet) applyStatus(ctx context.Context, jobs []Job) {
 		if st.DownloadPaused && nzbgetHeld(jobs[i]) {
 			jobs[i].State = StatePaused
 		}
-		if jobs[i].State == StateDownloading {
+		if jobs[i].State == StateDownloading && jobs[i].Progress < 1 {
 			moving++
 		}
 	}
@@ -677,7 +696,7 @@ func (n *NZBGet) applyStatus(ctx context.Context, jobs []Job) {
 		return
 	}
 	for i := range jobs {
-		if jobs[i].State == StateDownloading {
+		if jobs[i].State == StateDownloading && jobs[i].Progress < 1 {
 			jobs[i].Speed = rate / int64(moving)
 		}
 	}

@@ -2,10 +2,11 @@
 import { t as say, lang, appLocale } from '#lib/core/i18n/i18n.svelte.ts';
 import { asActor, shownPerson } from '#lib/core/plain.ts';
 import { artOf, byWhom, clock, dayKey, titleHref, type Verb } from './history-kinds.ts';
-import { cap, episodeBits, missingLine, folderGone, folderName, plainWhy, removedLine, resolutionOf, rowNote, rowText, withNote, type LineContext } from './history-lines.ts';
+import { cap, episodeBits, missingLine, checkMessage, folderGone, folderName, plainWhy, removedLine, resolutionOf, rowNote, rowText, withNote, type LineContext } from './history-lines.ts';
 import { canFind, filterVerb, rowLinks, type GoLink } from './history-search.ts';
 import type { HistoryRow, StepKey } from './history.ts';
 import { bytes } from '../core/format.ts';
+import { indexerCheck, indexerCheckOf, serverWords } from '#lib/core/i18n/server-words.ts';
 import type { EventRecord, TitleView } from '../core/types.ts';
 
 /** One fact row: label, value and how the value is set. */
@@ -133,6 +134,13 @@ export function pathBits(p: string, max = 76): string[] {
 /** Keeps a path piece on one line: only separators may break it. */
 export const glue = (bit: string) => bit.replace(/ /g, ' ').replace(/-/g, '‑');
 
+// Only the scan itself identifies the failed folder. The batch also
+// includes successful scans and may name a deleted child instead.
+function scanFolder(d: Record<string, unknown>): string {
+	const folder = str(d.folder);
+	return d.media_server_kind === 'silo' && absolute(folder) && !folder.includes('://') ? folder : '';
+}
+
 const pathsOf = (d: Record<string, unknown>) => (Array.isArray(d.paths) ? (d.paths as unknown[]).filter((p): p is Record<string, unknown> => !!p && typeof p === 'object') : []);
 
 const SYSTEM_LINE: Record<string, string> = {
@@ -150,7 +158,7 @@ const splitKinds = /^(health_broken|health_recovered|alert_failed|free_space_low
 export function sysSplit(row: HistoryRow, ctx: PanelContext): { name: string; line: string } | null {
 	const e = row.head;
 	if (e.title_name || row.steps.length || !splitKinds.test(e.Kind)) return null;
-	const name = subject(e);
+	const name = shownSubject(e);
 	if (!name) return null;
 	return { name, line: lineOf(row, ctx, '', '').line };
 }
@@ -165,7 +173,7 @@ export function panelView(row: HistoryRow, ctx: PanelContext): PanelView {
 	const d = e.Data ?? {};
 
 	// The title's name, else what a system Event is about, else its own line.
-	const own = e.title_name || (w.name !== 'HolyArrs' ? w.name : '') || subject(e);
+	const own = e.title_name || (w.name !== 'HolyArrs' ? w.name : '') || shownSubject(e);
 	const title = own || w.line;
 
 	// Episode bits, a season, an album, or Artist and Album apart.
@@ -190,7 +198,7 @@ export function panelView(row: HistoryRow, ctx: PanelContext): PanelView {
 	const said = lineOf(row, ctx, failedAt, own ? w.line : '');
 	const line = withNote(said.line, row);
 	// The note is a whole sentence: it is shown in full.
-	const full = !!rowNote(row);
+	const full = !!rowNote(row) || !!said.full;
 	const long = said.long || full;
 
 	// Each fact only when the Events kept it, in one fixed order.
@@ -208,18 +216,25 @@ export function panelView(row: HistoryRow, ctx: PanelContext): PanelView {
 	add('Quality', first(row, (x) => str(x.quality)) || resolutionOf(release) || resolutionOf(fromFile));
 	const size = first(row, (x) => String(num(x.size_bytes) || num(x.size) || num(x.bytes) || ''));
 	add('Size', size ? bytes(Number(size)) : '');
-	add('Source', first(row, (x) => str(x.source_name) || str(x.indexer) || str(x.source) || str(x.provider)));
+	add('Source', first(row, (x) => str(x.source_name) || str(x.indexer) || str(x.source) || str(x.provider) || str(x.site)));
 	add('Downloader', first(row, (x) => str(x.downloader)));
 	add('Release', release, { mono: true });
 	const path = (label: Label, full: string) => add(label, shortPath(full, e.title_name ?? ''), { mono: true, full });
 	const isRename = /^(renamed|rename_planned)$/.test(e.Kind);
-	path('File', first(row, (x, ev) => str(pathsOf(x).find((p) => str(p.to))?.to) || (isRename || /^file_(missing|back)$/.test(ev.Kind) ? str(x.to) || str(x.path) : '') || str(x.file)));
+	path('File', first(row, (x, ev) => str(pathsOf(x).find((p) => str(p.to))?.to) || (isRename || /^(file_(missing|back)|subtitle_\w+)$/.test(ev.Kind) ? str(x.to) || str(x.path) : '') || str(x.file)));
 	path('From', isRename ? str(d.from) : fromFile || first(row, (x) => str(x.from)));
-	path('Folder', str(d.folder) || str(d.path) || str(d.save_path));
-	const why = str(d.reason) || str(d.error) || str(d.message);
-	// Say the reason once: no Why when the line or title already says it.
-	const wl = plainWhy(why).toLowerCase(), ll = line.toLowerCase();
-	if (why && !ll.includes(wl) && !(ll && wl.includes(ll)) && !title.toLowerCase().includes(wl)) add('Why', cap(plainWhy(why)));
+	if (e.Kind === 'media_server_failed') {
+		const folder = scanFolder(d);
+		add('Folder', folder, { mono: true, full: folder });
+		if (d.error_code === 'malformed_request') add('Why', d.error_code);
+	} else {
+		path('Folder', str(d.folder) || str(d.path) || str(d.save_path));
+		// A failed search keeps its reason in the Summary only.
+		const why = str(d.reason) || str(d.error) || str(d.message) || (e.Kind === 'search_failed' ? e.Summary : '');
+		// Say the reason once: no Why when the line or title already says it.
+		const wl = plainWhy(why).toLowerCase(), ll = line.toLowerCase();
+		if (why && !ll.includes(wl) && !(ll && wl.includes(ll)) && !title.toLowerCase().includes(wl)) add('Why', cap(plainWhy(why)));
+	}
 
 	return { verb, title, meta, art, steps, line, long, full, facts, find: canFind(row), actions: rowLinks(row, titleHref(e.TitleID, ctx.titles)) };
 }
@@ -245,6 +260,14 @@ function person(e: EventRecord, ctx: PanelContext): string {
 	return own || shownPerson(e.actor_name) || (id != null ? ctx.people?.get(id) : '') || '';
 }
 
+// A health row's subject starts with the server's word for its kind ("Source Nyaa"): other languages show the name alone, because their word for it can fill a phone's row.
+const kindWord = /^(?:Source|Downloader) /;
+function shownSubject(e: EventRecord): string {
+	const s = subject(e);
+	const name = str(e.Data?.subject);
+	return lang.value !== 'en' && e.Kind === 'health_broken' && name && kindWord.test(s) && s.endsWith(' ' + name) ? name : s;
+}
+
 /** The subject of an Event with no title: the folder, person or downloader it is about. */
 function subject(e: EventRecord): string {
 	const d = e.Data ?? {};
@@ -254,6 +277,8 @@ function subject(e: EventRecord): string {
 	if (k === 'health_broken') {
 		// What the check is about, with the word before it when the message has one ("Downloader NZBGet").
 		const msg = str(d.message) || e.Summary, sub = str(d.subject);
+		const ix = indexerCheck(d.check) ?? indexerCheck(indexerCheckOf(msg));
+		if (ix) return ix.label;
 		const i = sub ? msg.indexOf(sub) : -1;
 		if (i >= 0 && i <= 24) return msg.slice(0, i + sub.length).trim();
 		// A subject followed by a note ("Trailer reader, last good lookup ...") keeps its name only.
@@ -278,10 +303,10 @@ function factSet(row: HistoryRow, failedAt: StepKey | ''): Label[] {
 	if (row.steps.length || /^(release_chosen|release_chosen_by_hand|download_(sent|queued|downloading|finished|seeding|stalled|paused|failed|vanished))$/.test(k)) return DOWNLOAD;
 	if (k === 'needs_decision' || k === 'stopped_looking') return ['Release'];
 	if (/^(renamed|rename_planned)$/.test(k)) return ['File', 'From'];
-	if (/^(title_removed|episodes_removed|file_held|holding_cleaned)$/.test(k)) return ['By'];
+	if (/^(match_changed|title_removed|episodes_removed|movie_file_removed|file_held|holding_cleaned)$/.test(k)) return ['By'];
 	if (/^download_(removed|not_removed)$/.test(k)) return ['By', 'Downloader'];
 	if (/^(ai_)?(ask|report)_/.test(k)) return ['By'];
-	if (k.startsWith('subtitle_')) return ['Source'];
+	if (k.startsWith('subtitle_')) return ['Source', 'File'];
 	if (k === 'adopted' || k.startsWith('library_folder_')) return ['Folder'];
 	if (k === 'file_missing' || k === 'file_back') return ['File'];
 	if (k === 'gate_opened' || /^sign/.test(k)) return [];
@@ -289,7 +314,10 @@ function factSet(row: HistoryRow, failedAt: StepKey | ''): Label[] {
 }
 
 /** One line of new facts, empty when the mark, title, meta and facts say it all. */
-function lineOf(row: HistoryRow, ctx: PanelContext, failedAt: StepKey | '', fallback: string): { line: string; long: boolean } {
+/** The Settings words for each cleanup step the server names. */
+const CLEAN_STEP: Record<string, string> = { ads: 'settings.subtitles.cleanAds', hi: 'settings.subtitles.cleanHI', tags: 'settings.subtitles.cleanTags', emoji: 'settings.subtitles.cleanEmoji', ocr: 'settings.subtitles.cleanOCR', caps: 'settings.subtitles.cleanCaps', spacing: 'settings.subtitles.cleanSpacing', overlap: 'settings.subtitles.cleanOverlap' };
+
+function lineOf(row: HistoryRow, ctx: PanelContext, failedAt: StepKey | '', fallback: string): { line: string; long: boolean; full?: boolean } {
 	const e = row.head;
 	const d = e.Data ?? {};
 	const k = e.Kind;
@@ -306,12 +334,22 @@ function lineOf(row: HistoryRow, ctx: PanelContext, failedAt: StepKey | '', fall
 			const why = str(d.why_added);
 			return { line: why === 'import' ? say('downloads.hp.fromImport') : why === 'ask' ? say('downloads.hp.fromRequest') : why === 'list' ? (str(d.list_name) ? say('downloads.hp.fromListNamed', { list: str(d.list_name) }) : say('downloads.hp.fromList')) : '', long: false };
 		}
+		case 'media_server_failed':
+			if (d.http_status === 400 && scanFolder(d) && (!d.error || d.error === 'the server answered 400')) {
+				return { line: say('downloads.hp.siloPaths'), long: true, full: true };
+			}
+			return { line: fallback, long: false };
 		case 'library_folder_unreachable': return { line: folderGone(e), long: false };
 		case 'health_broken': {
 			// The message without its subject: "Does not answer: ..." under the title "Downloader NZBGet".
-			const msg = plainWhy(str(d.message) || e.Summary);
+			const raw = checkMessage(d) || e.Summary;
 			const sub = subject(e);
 			if (!sub) return { line: '', long: false };
+			// Other languages read what follows the name as a line of its own; when it is not known, the whole line.
+			const after = lang.value !== 'en' && kindWord.test(sub) && raw.startsWith(sub + ' ') ? raw.slice(sub.length + 1) : '';
+			const said = after && serverWords(after);
+			if (said && said !== after) return { line: cap(said), long: false };
+			const msg = plainWhy(raw);
 			const rest = sub && msg.startsWith(sub) ? msg.slice(sub.length).replace(/^[\s:,-]+/, '') : msg;
 			// The part in brackets says what happened.
 			const inner = /\(([^)]+)\)$/.exec(rest)?.[1];
@@ -324,7 +362,7 @@ function lineOf(row: HistoryRow, ctx: PanelContext, failedAt: StepKey | '', fall
 			const w = rowText(row, ctx).line;
 			return { line: sub && w.startsWith(sub + ' · ') ? w.slice(sub.length + 3) : w, long: false };
 		}
-		case 'file_held': return { line: say('downloads.hp.fileAside'), long: false };
+		case 'file_held': return { line: say(d.deleted === true ? 'mediafiles.delete.goneForGood' : 'downloads.hp.fileAside'), long: false };
 		case 'holding_cleaned': return { line: '', long: false };
 		case 'import_failed':
 		case 'import_rejected': return { line: reason(d.reason) || say('downloads.hl.nothingPlaced'), long: false };
@@ -353,8 +391,12 @@ function lineOf(row: HistoryRow, ctx: PanelContext, failedAt: StepKey | '', fall
 			const files = num(d.files), albums = num(d.albums);
 			return { line: albums ? join(plural(files, 'track'), plural(albums, 'album')) : '', long: false };
 		}
+		// The line names the failure; the Why fact below holds the whole reason, one Source after another.
+		case 'search_failed': return { line: say('downloads.hl.searchFailed'), long: false };
 		case 'file_missing': return { line: missingLine(e), long: false };
 		case 'file_back': return { line: say('downloads.hk.fileBack'), long: false };
+		// Both names are often the same, so they are never shortened to "it".
+		case 'match_changed': return { line: say('downloads.hl.matchChanged', { to: str(d.to), from: str(d.from) }), long: true };
 		case 'renamed':
 		case 'release_chosen':
 		case 'release_chosen_by_hand':
@@ -364,7 +406,56 @@ function lineOf(row: HistoryRow, ctx: PanelContext, failedAt: StepKey | '', fall
 	}
 	if (k.startsWith('subtitle_')) {
 		const langs = Array.isArray(d.languages) ? (d.languages as unknown[]).map(str).filter(Boolean).join(', ') : str(d.language);
-		return { line: langs || fallback, long: false };
+		const list = (v: unknown) => (Array.isArray(v) ? (v as unknown[]).map(str).filter(Boolean) : []);
+		const bits = [langs];
+		if (num(d.score) && /^subtitle_(saved|upgraded)$/.test(k)) bits.push(say('downloads.hp.subScore', { n: num(d.score) }));
+		if (k === 'subtitle_cleaned') {
+			if (d.ads != null || d.changed != null) bits.push(say('downloads.hp.subCleaned', { ads: num(d.ads), changed: num(d.changed) }));
+			const steps = list(d.steps).map((x) => (x in CLEAN_STEP ? say(CLEAN_STEP[x]) : x));
+			if (steps.length) bits.push(say('downloads.hp.subSteps', { list: steps.join(', ') }));
+			const skipped = list(d.skipped).map((x) => serverWords(x));
+			if (skipped.length) bits.push(say('downloads.hp.subSkipped', { list: skipped.join('; ') }));
+		}
+		if (k === 'subtitle_synced') bits.push(...syncBits(d));
+		// An undo says so, then names the fix it took back in the same words.
+		if (k === 'subtitle_sync_undone') bits.push(say('downloads.hp.subUndone'), ...syncBits(d));
+		const line = bits.filter(Boolean).join(' · ');
+		// A cleanup line lists every step, and a sync line every break: shown in full, never cut.
+		return { line: line || fallback, long: bits.length > 2, full: bits.length > 2 };
 	}
 	return { line: fallback, long: false };
+}
+
+// A shift as the Sync fix words it ("1.5 seconds later"). Subtitles sits above
+// downloads, so its offsetWords can't be imported; the strings are shared.
+function shiftWords(ms: number): string {
+	if (!ms) return say('subtitles.offset.none');
+	const s = Math.abs(ms) / 1000;
+	return say(`subtitles.offset.${ms > 0 ? 'later' : 'earlier'}.${s === 1 ? 'one' : 'other'}`, { s });
+}
+
+// A time in the subtitle as m:ss, or h:mm:ss past an hour.
+function atClock(ms: number): string {
+	const s = Math.floor(Math.max(ms, 0) / 1000);
+	const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, '0');
+	return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+}
+
+// The parts of a timing fix: one shift, or each break with the lines it left
+// out or shortened, then the frame-rate change.
+function syncBits(d: Record<string, unknown>): string[] {
+	const out: string[] = [];
+	const breaks = Array.isArray(d.breaks) ? (d.breaks as unknown[]).filter((b): b is Record<string, unknown> => !!b && typeof b === 'object') : [];
+	if (breaks.length > 1) {
+		for (const b of breaks) {
+			const n = (key: string, c: number) => (c ? say(`downloads.hp.${key}.${c === 1 ? 'one' : 'other'}`, { count: c }) : '');
+			const extra = [n('subDropped', num(b.dropped)), n('subTrimmed', num(b.trimmed))].filter(Boolean);
+			const shift = say('downloads.hp.subShiftFrom', { shift: shiftWords(num(b.offset_ms)), at: atClock(num(b.from_ms)) });
+			out.push(extra.length ? `${shift} (${extra.join(', ')})` : shift);
+		}
+	} else if (num(d.offset_ms)) {
+		out.push(shiftWords(num(d.offset_ms)));
+	}
+	if (num(d.from_fps) && num(d.to_fps)) out.push(say('downloads.hp.subFps', { from: num(d.from_fps), to: num(d.to_fps) }));
+	return out;
 }

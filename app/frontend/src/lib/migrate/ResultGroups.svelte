@@ -36,10 +36,10 @@
 			<button type="button" class="rg-show" onclick={() => onshow(g.label, g.lines, lineRow)} aria-label={t('migrate.show4', { label: g.label })}>{t('migrate.show2')}</button>
 		</li>
 	{/each}
-	{#if report.not_moved.length > 0}
+	{#if (report.not_moved ?? []).length > 0}
 		<li class="rg-row">
-			<span class="rg-txt"><b>{t('migrate.notMoved')}</b><span class="rg-sub">{report.not_moved.length === 1 ? t('migrate.setting', { n: report.not_moved.length }) : t('migrate.settings', { n: report.not_moved.length })}</span></span>
-			<button type="button" class="rg-show" onclick={() => onshow(t('migrate.notMoved'), report.not_moved, (n, i) => ({ key: n.from + i, name: serverWords(n.what), hint: `${groupLabel(n.group) ?? t('migrate.otherSettings')} · ${serverWords(n.why)}` }))} aria-label={t('migrate.showNotMoved')}>{t('migrate.show2')}</button>
+			<span class="rg-txt"><b>{t('migrate.notMoved')}</b><span class="rg-sub">{(report.not_moved ?? []).length === 1 ? t('migrate.setting', { n: (report.not_moved ?? []).length }) : t('migrate.settings', { n: (report.not_moved ?? []).length })}</span></span>
+			<button type="button" class="rg-show" onclick={() => onshow(t('migrate.notMoved'), report.not_moved ?? [], (n, i) => ({ key: n.from + i, name: serverWords(n.what), hint: `${groupLabel(n.group) ?? t('migrate.otherSettings')} · ${serverWords(n.why)}` }))} aria-label={t('migrate.showNotMoved')}>{t('migrate.show2')}</button>
 		</li>
 	{/if}
 	{#if needs.length > 0}
@@ -57,7 +57,7 @@
 </ul>
 
 <style>
-	.rg { list-style: none; margin: 0; padding: 0 16px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); }
+	.rg { list-style: none; margin: 0; padding: 0 16px; border-radius: var(--r-panel); background: var(--surface-2); border: 1px solid var(--line); }
 	.rg-row { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px 0; border-top: 1px solid var(--line); }
 	.rg-row:first-child { border-top: 0; }
 	.rg-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--t-callout); color: var(--text); }
@@ -65,7 +65,7 @@
 	.rg-sub { margin-left: 10px; color: var(--text-muted); font: var(--t-footnote); }
 	.rg-show { flex: none; border: 0; padding: 4px 0; background: none; color: var(--text-muted); font: 500 13px/1.2 var(--font-ui); cursor: pointer; }
 	.rg-show:hover { color: var(--text); }
-	.rg-show:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 6px; }
+	.rg-show:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--r-sm); }
 	@media (max-width: 600px), (pointer: coarse) {
 		.rg-show { min-height: 44px; padding: 0 4px; }
 	}

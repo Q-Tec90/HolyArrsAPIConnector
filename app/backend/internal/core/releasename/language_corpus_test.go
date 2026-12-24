@@ -14,6 +14,8 @@ var languageCorpus = []struct {
 	langs string
 	flags string
 }{
+	// #1718.
+	{"How to Train Your Dragon (2025)(CZ/EN)[1080p][WEB-DL]", "cs en", ""},
 	// Toloka names.
 	{"Oppenheimer (2023) BDRip-AVC Ukr/Eng | Sub Eng", "uk en", ""},
 	{"The Bear S01 (2022) WEB-DL 1080p 2xUkr/Eng | Sub Eng", "uk en", ""},
@@ -50,6 +52,8 @@ var languageCorpus = []struct {
 	{"Show.Name.S01E01.1080p.WEB.h264-GRP", "", ""},
 	{"Show.Name.S01E01.1080p.WEB.h264.Hebrew.Subs-GRP", "", ""},
 	{"[SubsPlease] Show Name - 01 (1080p) [ABCDEF12]", "", ""},
+	{"Show.Name.S01E01.1080p.WEB.H264.ITA.JAP-GRP", "it ja", ""},
+	{"Show Name - S01E01 [1080p] [JAP]", "ja", ""},
 	{"Show.Name.S01E01.JAPANESE.1080p.WEB.h264-GRP", "ja", ""},
 	{"Show.Name.S01.1080p.NF.WEB-DL.DDP5.1.KOREAN-GRP", "ko", ""},
 	{"Show.Name.S01E01.1080p.WEB.h264.KOR.ENG.SUB-GRP", "", ""},
@@ -108,7 +112,12 @@ var languageCorpus = []struct {
 	{"Movie.Title.2019.1080p.BluRay.x264.FRA.ENG-GRP", "fr en", ""},
 	{"Movie.Title.2019.1080p.BluRay.x264.ENG.SUB.ITA-GRP", "it", ""},
 	{"Movie.Title.2019.1080p.BluRay.x264.Rus.Eng.Subs-GRP", "", ""},
-	{"Show.Name.S02E03.1080p.WEB.h264.GER.SUBBED-GRP", "de", ""},
+	{"Show.Name.S02E03.1080p.WEB.h264.GER.SUBBED-GRP", "", ""},
+	{"Show.Name.S01E01.German.Subbed.1080p.WEB.H264-GRP", "", ""},
+	{"Show.Name.S01E01.German.Subtitled.1080p.WEB.H264-GRP", "", ""},
+	{"Movie.2019.OmU.German.1080p.WEB.H264-GRP", "", ""},
+	{"Movie.2019.German.OmU.1080p.WEB.H264-GRP", "", ""},
+	{"Movie.2019.German.DL.1080p.WEB.H264-GRP", "de", ""},
 	{"Show.Name.S01E01.1080p.WEB.h264.Thai.Sub-GRP", "", ""},
 	{"Show.Name.S01E01.1080p.WEB.h264.English.Subs-GRP", "", ""},
 	{"Movie Title (2020) [1080p] [WEBRip] [YTS.MX] [Hindi]", "hi", ""},
@@ -124,6 +133,10 @@ var languageCorpus = []struct {
 	{"Movie.Title.2019.Farsi.1080p.WEB-DL-GRP", "fa", ""},
 	{"Movie Title (2020) [1080p] [x265] [Hindi-English]", "hi en", ""},
 	{"Movie Title (2020) [1080p] [x265] [Hindi-GRP]", "", ""},
+	// A subtitle upload suffix follows the release group.
+	{"A.Quiet.Place.Day.One.2024.2160p.WEB-DL.DDPA5.1.HDR.DV.HEVC-FLUX.heb", "", ""},
+	{"Movie.2024.1080p.WEB.English-GRP.heb.mkv", "en", ""},
+	{"Movie.2024.1080p.WEB.Hebrew-GRP.heb", "he", ""},
 	// Verifier names.
 	{"Movie.Title.2019.1080p.BluRay.DUAL-AUDIO.ENG.JPN-GRP", "en ja", "dual"},
 	{"Movie.Title.2019.Multi-Audio.1080p.BluRay-GRP", "", "multi"},

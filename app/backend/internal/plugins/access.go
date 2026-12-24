@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/accounts"
 )
 
 // Access approval refusals.
@@ -50,16 +53,22 @@ type Approval struct {
 	OwnerLimits *Resources `json:"owner_limits,omitempty"`
 	// Events are the events the owner approved (see EventNames).
 	Events []string `json:"events,omitempty"`
+	// ImportCheckHold: when this import-check plugin cannot answer (stopped,
+	// too slow, a bad answer), hold the download in Review instead of
+	// importing it unchecked.
+	ImportCheckHold bool `json:"import_check_hold,omitempty"`
 }
 
 // FolderGrant is one approved folder: its real path and the device and
-// inode it had, checked again at every start.
+// inode it had, checked again at every start, and what was mounted there
+// for a folder whose inode may change (see mountOf).
 type FolderGrant struct {
 	Path       string    `json:"path"`
 	Mode       string    `json:"mode"`
 	Dev        uint64    `json:"dev"`
 	Ino        uint64    `json:"ino"`
 	ApprovedAt time.Time `json:"approved_at"`
+	Mount      string    `json:"mount,omitempty"`
 }
 
 // approvalFor is a's approval, or for installs from before 1.2.1 (none
@@ -229,6 +238,8 @@ type ApproveInput struct {
 	OwnerHosts *[]string         `json:"owner_hosts,omitempty"`
 	// Limits are the owner's caps for this plugin; nil keeps the saved ones.
 	Limits *Resources `json:"limits,omitempty"`
+	// ImportCheckHold sets Approval.ImportCheckHold; nil keeps it.
+	ImportCheckHold *bool `json:"import_check_hold,omitempty"`
 }
 
 // Approve records the owner's OK for what the installed version asks for
@@ -325,6 +336,9 @@ func (e *Engine) approve(id string, in ApproveInput, withHosts bool) error {
 		}
 	}
 	a.Grants = grants
+	if in.ImportCheckHold != nil {
+		a.ImportCheckHold = *in.ImportCheckHold
+	}
 	if in.OwnerHosts != nil {
 		hosts, err := cleanOwnerHosts(*in.OwnerHosts)
 		if err != nil {
@@ -414,7 +428,7 @@ func openGrants(fs []GrantedFolder, a Approval) ([]GrantedFolder, error) {
 	}
 	for _, f := range fs {
 		g := a.Grants[f.Name]
-		file, err := openFolder(f.Path, g.Dev, g.Ino)
+		file, err := openFolder(f.Path, g.Dev, g.Ino, g.Mount)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("%w (%s: %v)", ErrFolderMoved, f.Name, err)
@@ -423,6 +437,62 @@ func openGrants(fs []GrantedFolder, a Approval) ([]GrantedFolder, error) {
 		out = append(out, f)
 	}
 	return out, nil
+}
+
+// writableFolders lists the folders any installed plugin may write to.
+func (e *Engine) writableFolders() ([]string, error) {
+	st, err := e.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, p := range st.Plugins {
+		if p.Approval == nil {
+			continue
+		}
+		for _, g := range p.Approval.Grants {
+			if g.Mode == FolderReadWrite {
+				out = append(out, g.Path)
+			}
+		}
+	}
+	return out, nil
+}
+
+// forgetMounts drops, before any plugin starts, the recorded mount of every
+// folder a plugin could swap. It stays dropped when that plugin is removed:
+// the swap may already have happened.
+func (e *Engine) forgetMounts() error {
+	writers, err := e.writableFolders()
+	if err != nil {
+		return err
+	}
+	return e.store.EditMounts(func(_, _ string, g FolderGrant) string {
+		if g.Mount != "" && othersWrite(g.Path, writers) {
+			return ""
+		}
+		return g.Mount
+	})
+}
+
+// recordMounts notes what is mounted at the folders just opened for id, while
+// the device and inode still say they are the chosen ones.
+func (e *Engine) recordMounts(id string, fs []GrantedFolder) error {
+	writers, err := e.writableFolders()
+	if err != nil {
+		return err
+	}
+	return e.store.EditMounts(func(plugin, name string, g FolderGrant) string {
+		for _, f := range fs {
+			if plugin != id || name != f.Name || g.Mount != "" || othersWrite(g.Path, writers) {
+				continue
+			}
+			if dev, ino, err := folderID(g.Path); err == nil && dev == g.Dev && ino == g.Ino {
+				return mountOf(f.File, g.Path)
+			}
+		}
+		return g.Mount
+	})
 }
 
 // proxy is the engine's proxy, made on first use.
@@ -451,6 +521,9 @@ func selfAddr(env []string) string {
 // startAccess checks the approval and opens what one start of id gets: its
 // proxy registration and its folders. Called with e.mu held.
 func (e *Engine) startAccess(id string, env []string) (StartAccess, error) {
+	if err := e.forgetMounts(); err != nil {
+		return StartAccess{}, err
+	}
 	p, err := e.installed(id)
 	if err != nil {
 		return StartAccess{}, err
@@ -473,9 +546,19 @@ func (e *Engine) startAccess(id string, env []string) (StartAccess, error) {
 	}
 	folders, err := openGrants(grantsFor(m, a), a)
 	if err != nil {
+		slog.Warn("plugins: not started", "plugin", id, "err", err)
 		return StartAccess{}, err
 	}
 	acc.Folders = folders
+	if err := e.recordMounts(id, folders); err != nil {
+		slog.Warn("plugins: folder mounts not saved", "plugin", id, "err", err)
+	}
+	if accounts.PluginScopesCover(e.GrantedScopes(id), "system.gpu") {
+		var why string
+		if acc.GPU, why = gpuGrant(); !acc.GPU {
+			slog.Warn("plugins: approved for the graphics card, "+why, "plugin", id)
+		}
+	}
 	acc.Events = eventsFor(m, a)
 	acc.Env = append(acc.Env, folderEnv(folders)...)
 	var hosts []string
@@ -505,9 +588,11 @@ func (e *Engine) showAccess(p *Plugin, in *Installed, m *Manifest) {
 		p.NeedsApproval = accessDiff(pm, approvalFor(in, pm))
 		a := approvalFor(in, m)
 		p.Grants, p.OwnerHosts, p.Resources, p.OwnerLimits = a.Grants, a.OwnerHosts, pm.Resources, a.OwnerLimits
+		p.ImportCheckHold = a.ImportCheckHold
 	} else if m != nil && m.Version == in.Version {
 		a := approvalFor(in, m)
 		p.NeedsApproval, p.Grants, p.OwnerHosts = accessDiff(m, a), a.Grants, a.OwnerHosts
+		p.ImportCheckHold = a.ImportCheckHold
 		p.Resources, p.OwnerLimits = m.Resources, a.OwnerLimits
 	}
 	p.BlockedCount, p.BlockedRecent = e.proxy().Blocked(p.ID)
@@ -566,6 +651,111 @@ func (e *Engine) GrantedScopes(id string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// LinkHosts are the websites id's widget rows may link to: the manifest
+// hosts and the ones the owner added, when the approval covers what the
+// installed version asks for; none otherwise, so a plugin held for a new
+// host gets no new links either.
+func (e *Engine) LinkHosts(id string) (manifest, owner []string) {
+	if e.init() != nil {
+		return nil, nil
+	}
+	p, err := e.installed(id)
+	if err != nil {
+		return nil, nil
+	}
+	m := e.readManifest(id)
+	if m == nil || m.Version != p.Version || len(accessDiff(m, approvalFor(p, m))) > 0 {
+		return nil, nil
+	}
+	a := approvalFor(p, m)
+	return m.Access.Hosts, a.OwnerHosts
+}
+
+// LinkHostOK reports whether host (a URL host, lowercase, its port when the
+// URL has one) is a website one of id's widget rows may link to. The rules
+// are the proxy's: a manifest host is reached on 80 or 443, or with no port
+// at all; an owner host on the port the owner wrote with it, or with no
+// port when they wrote none.
+func (e *Engine) LinkHostOK(id, host string) bool {
+	manifest, owner := e.LinkHosts(id)
+	return linkHostOK(manifest, owner, host)
+}
+
+// linkHostOK is LinkHostOK's matching over one plugin's hosts.
+func linkHostOK(manifest, owner []string, host string) bool {
+	h := host
+	port := 0
+	if hp, p, ok := splitHostPortNum(host); ok {
+		h, port = hp, p
+	}
+	if isIPLiteral(h) {
+		return false
+	}
+	name := normalizeHost(h)
+	if name == "" {
+		return false
+	}
+	owned := false // the owner may save one name with several ports: any of them counts
+	for _, o := range owner {
+		on, op, ok := ParseOwnerHost(o)
+		if !ok || on != name {
+			continue
+		}
+		owned = true
+		if op == 0 && (port == 0 || port == 80 || port == 443) || op != 0 && port == op {
+			return true
+		}
+	}
+	if owned {
+		return false
+	}
+	if !matchHost(manifest, name) {
+		return false
+	}
+	return port == 0 || port == 80 || port == 443
+}
+
+// DownloadTypes are the download types the installed version of id brings; none
+// when it is not installed.
+func (e *Engine) DownloadTypes(id string) []string {
+	if e.init() != nil {
+		return nil
+	}
+	p, err := e.installed(id)
+	m := e.readManifest(id)
+	if err != nil || m == nil || m.Version != p.Version {
+		return nil
+	}
+	return m.DownloadTypes
+}
+
+// folderOf is FolderOf, or WritableFolderOf when writable is set.
+func (e *Engine) folderOf(id, file string, writable bool) (name, rel string, ok bool) {
+	if len(e.GrantedScopes(id)) == 0 {
+		return "", "", false
+	}
+	p, err := e.installed(id)
+	if err != nil {
+		return "", "", false
+	}
+	m := e.readManifest(id)
+	for _, g := range grantsFor(m, approvalFor(p, m)) {
+		if writable && g.Mode != FolderReadWrite {
+			continue
+		}
+		roots := []string{filepath.Clean(g.Path)}
+		if real, err := filepath.EvalSymlinks(g.Path); err == nil && real != roots[0] {
+			roots = append(roots, real)
+		}
+		for _, root := range roots {
+			if r, err := filepath.Rel(root, file); err == nil && filepath.IsLocal(r) {
+				return g.Name, filepath.ToSlash(r), true
+			}
+		}
+	}
+	return "", "", false
 }
 
 // GrantedFolders are the real folders the owner gave id, when its current

@@ -2,18 +2,22 @@ package downloads
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/doctor"
@@ -25,6 +29,10 @@ var qbitSignInPause = 5 * time.Minute
 
 // ErrQbitKeyRefused means the client rejected the API key. Only 5.2 and newer know keys.
 var ErrQbitKeyRefused = fmt.Errorf("%w: qBittorrent turned down the API key (it needs qBittorrent 5.2 or newer)", ErrAuth)
+
+// ErrQbitSignInNeeded means qBittorrent asked for a sign-in, but none is set
+// because the Downloader was saved for a client that trusts our address.
+var ErrQbitSignInNeeded = fmt.Errorf("%w: qBittorrent asks for a sign-in, and none is set", ErrAuth)
 
 // ErrQbitBanned means the client banned this address for too many failed sign-ins.
 var ErrQbitBanned = fmt.Errorf("%w: qBittorrent has banned this address after failed sign-ins; wait for the ban to end (an hour by default)", ErrAuth)
@@ -40,14 +48,22 @@ type Qbittorrent struct {
 	key        string
 	user, pass string
 	signInMu   sync.Mutex
+	signInCall *qbitSignIn
 	refusedAt  time.Time
 	refusedErr error
 	verMu      sync.Mutex
 	ver        [3]int
 	verAt      time.Time
+	// noFeedAt is when the client last turned out to have no change feed (a
+	// qBittorrent stand-in such as Decypharr or zurg), in Unix seconds; 0
+	// while it has one.
+	noFeedAt atomic.Int64
 	// cats are the Downloader's own categories; Pause all and Resume all
 	// touch only torrents in them.
 	cats []string
+	// annMu guards ann, the last per-torrent answer of trackerWorks (see settleAnnounce).
+	annMu sync.Mutex
+	ann   map[string]announceSeen
 }
 
 // qbitTorrent is one row of torrents/info. Pointer fields are the ones older clients leave out.
@@ -57,6 +73,7 @@ type qbitTorrent struct {
 	InfohashV1  string   `json:"infohash_v1"`
 	Name        string   `json:"name"`
 	Category    string   `json:"category"`
+	Tags        string   `json:"tags"` // comma separated
 	SavePath    string   `json:"save_path"`
 	ContentPath string   `json:"content_path"`
 	Size        int64    `json:"size"`
@@ -76,6 +93,7 @@ type qbitTorrent struct {
 	SeedLimit   *int64   `json:"seeding_time_limit"`
 	IdleLimit   *int64   `json:"inactive_seeding_time_limit"`
 	ShareAction string   `json:"share_limit_action"`
+	ShareMode   string   `json:"share_limits_mode"`
 	DoneOn      int64    `json:"completion_on"`
 	QueuePos    int      `json:"priority"`
 	Tracker     string   `json:"tracker"`
@@ -144,9 +162,61 @@ func (q *Qbittorrent) Health(ctx context.Context) (Health, error) {
 	return h, nil
 }
 
+// Keep the state seen at confirmation so the caller can check a paused retry
+// without another round trip to the client.
+func (r AddRequest) confirmedID(j Job) string {
+	if r.confirmed != nil {
+		*r.confirmed = j
+	}
+	return j.ID
+}
+
+// addRefused handles an add qBittorrent took nothing from. A torrent it already
+// has in our category counts as a failure too, so it is looked for first; otherwise the no is
+// about the torrent itself (debrid stand-ins send it when the provider refuses
+// the file), another try gets the same answer, and the Release is turned down.
+func (q *Qbittorrent) addRefused(ctx context.Context, hash string, r AddRequest) (string, error) {
+	if r.Category != "" && releasename.ValidInfoHash(hash) && !r.Skip[hash] {
+		if j, err := q.Get(ctx, hash); err == nil && sameCategory(j.Category, r.Category) && !r.Skip[j.ID] {
+			return r.confirmedID(j), nil
+		}
+	}
+	return "", releaseRefused{"qbittorrent refused the torrent"}
+}
+
+// errQbitNotListed says why a send stays unconfirmed when the torrent is not in the list.
+var errQbitNotListed = errors.New("qBittorrent does not list this torrent (it keeps no history)")
+
+// qbitConfirm is how often and how long an add that got an error is looked for.
+var qbitConfirm = struct {
+	tries int
+	every time.Duration
+}{6, 500 * time.Millisecond}
+
 // Add sends a torrent file or link and returns its info hash when known, else empty. The category is created first; a 409 means it exists.
 // The reply is checked for the plain text failure word since older clients answer 200 for it.
 func (q *Qbittorrent) Add(ctx context.Context, r AddRequest) (string, error) {
+	hash := strings.ToLower(r.InfoHash)
+	if r.ReconcileOnly {
+		// Without a hash the torrent cannot be looked up, but sending again is safe:
+		// a send first looks for the torrent by the hash in its file.
+		if !releasename.ValidInfoHash(hash) {
+			return "", errors.Join(ErrUncertain, ErrNotArrived)
+		}
+		if r.Skip[hash] {
+			return "", ErrUncertain
+		}
+		j, err := q.Get(ctx, hash)
+		if errors.Is(err, ErrNotFound) {
+			// qBittorrent keeps no history: a torrent that finished and was removed
+			// (debrid stand-ins do this in seconds) looks the same as one never taken.
+			return "", errors.Join(ErrUncertain, errQbitNotListed)
+		}
+		if err != nil || !sameCategory(j.Category, r.Category) || r.Skip[j.ID] {
+			return "", errors.Join(ErrUncertain, err)
+		}
+		return j.ID, nil
+	}
 	if r.Category != "" {
 		if _, err := q.call(ctx, http.MethodPost, "torrents/createCategory", url.Values{"category": {r.Category}}, http.StatusConflict); err != nil {
 			return "", err
@@ -154,6 +224,7 @@ func (q *Qbittorrent) Add(ctx context.Context, r AddRequest) (string, error) {
 	}
 	var b []byte
 	var err error
+	var code int
 	if len(r.File) > 0 {
 		var body bytes.Buffer
 		mw := multipart.NewWriter(&body)
@@ -168,13 +239,21 @@ func (q *Qbittorrent) Add(ctx context.Context, r AddRequest) (string, error) {
 			_ = mw.WriteField("stopped", "true")
 			_ = mw.WriteField("paused", "true")
 		}
+		if r.SeedGoal != nil {
+			if r.SeedGoal.Ratio != nil {
+				_ = mw.WriteField("ratioLimit", strconv.FormatFloat(*r.SeedGoal.Ratio, 'f', -1, 64))
+			}
+			if r.SeedGoal.Minutes != nil {
+				_ = mw.WriteField("seedingTimeLimit", strconv.Itoa(*r.SeedGoal.Minutes))
+			}
+		}
 		w, werr := mw.CreateFormFile("torrents", "release.torrent")
 		if werr != nil {
 			return "", werr
 		}
 		_, _ = w.Write(r.File)
 		_ = mw.Close()
-		_, b, err = q.callRaw(ctx, "torrents/add", mw.FormDataContentType(), body.Bytes())
+		code, b, err = q.callRaw(ctx, "torrents/add", mw.FormDataContentType(), body.Bytes(), http.StatusConflict)
 	} else {
 		f := url.Values{"urls": {r.URL}}
 		if r.Category != "" {
@@ -184,19 +263,64 @@ func (q *Qbittorrent) Add(ctx context.Context, r AddRequest) (string, error) {
 			f.Set("savepath", r.SavePath)
 		}
 		if r.Stopped {
-			f.Set("stopped", "true")
-			f.Set("paused", "true")
+			// A stopped magnet never fetches its file list, so it runs until the list
+			// arrives and qBittorrent (4.5+) stops it then, before any file data.
+			f.Set("stopCondition", "MetadataReceived")
 		}
-		b, err = q.call(ctx, http.MethodPost, "torrents/add", f)
+		if r.SeedGoal != nil {
+			if r.SeedGoal.Ratio != nil {
+				f.Set("ratioLimit", strconv.FormatFloat(*r.SeedGoal.Ratio, 'f', -1, 64))
+			}
+			if r.SeedGoal.Minutes != nil {
+				f.Set("seedingTimeLimit", strconv.Itoa(*r.SeedGoal.Minutes))
+			}
+		}
+		code, b, err = q.callRaw(ctx, "torrents/add", "application/x-www-form-urlencoded", []byte(f.Encode()), http.StatusConflict)
+	}
+	// qBittorrent took nothing: old servers answer 200 "Fails.", API 2.14+ a 409.
+	// Another app answering on the port is an error from callRaw, not a no.
+	if err == nil && (code == http.StatusConflict || strings.TrimSpace(string(b)) == "Fails.") {
+		return q.addRefused(ctx, hash, r)
 	}
 	if err != nil {
-		return "", err
+		// A 4xx answer (400 bad arguments, 415 unreadable torrent file) is a clear no.
+		// 408 and 429 are not: the client may still take the torrent.
+		refused := code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
+		// A failed connect never reached qBittorrent, so another Downloader can take over.
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" {
+			refused = true
+		}
+		if !releasename.ValidInfoHash(hash) || refused || errors.Is(err, ErrAuth) {
+			return "", err
+		}
+		// qBittorrent may have taken the torrent and lost the answer (a timeout, or a
+		// stand-in that errors while its provider is busy), so look before failing.
+		// A torrent file shows up in the list a moment after the add, so look a few times.
+		var getErr error
+		for i := 0; i < qbitConfirm.tries && ctx.Err() == nil; i++ {
+			if i > 0 {
+				select {
+				case <-ctx.Done():
+				case <-time.After(qbitConfirm.every):
+				}
+			}
+			var j Job
+			if j, getErr = q.Get(ctx, hash); errors.Is(getErr, ErrNotFound) {
+				continue
+			}
+			if getErr == nil && sameCategory(j.Category, r.Category) && !r.Skip[j.ID] {
+				return r.confirmedID(j), nil
+			}
+			break
+		}
+		if errors.Is(getErr, ErrNotFound) {
+			getErr = errQbitNotListed
+		}
+		return "", errors.Join(ErrUncertain, err, getErr)
 	}
-	if strings.TrimSpace(string(b)) == "Fails." {
-		return "", errors.New("qbittorrent refused the torrent")
-	}
-	if h := strings.ToLower(r.InfoHash); releasename.ValidInfoHash(h) {
-		return h, nil
+	if releasename.ValidInfoHash(hash) {
+		return hash, nil
 	}
 	return "", nil
 }
@@ -238,6 +362,12 @@ func (q *Qbittorrent) Get(ctx context.Context, id string) (Job, error) {
 		return Job{}, ErrNotFound
 	}
 	j := js[0]
+	if q.noFeedAt.Load() != 0 && j.Progress >= 1 {
+		// Stand-ins name files in their own ways, so a finished download is
+		// read from disk at its content path instead. Until then the names
+		// still serve the fake-file check.
+		return j, nil
+	}
 	b, err := q.call(ctx, http.MethodGet, "torrents/files", url.Values{"hash": {j.ID}})
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -254,23 +384,28 @@ func (q *Qbittorrent) Get(ctx context.Context, id string) (Job, error) {
 
 // rootedFileNames reads file names that start with a slash, as some
 // qBittorrent-API clients send them, relative to the content path, and
-// rewrites them relative to the save path like qBittorrent's own. In a list
-// that mixes both kinds, a plain name is read the same way unless it already
-// starts with the content folder. Names are left as they are when no name
-// starts with a slash or the content path is not inside the save path; a
-// climbing name keeps its ".." so the importer still refuses it.
+// rewrites them relative to the save path like qBittorrent's own. A content
+// path that ends with a separator is one the client itself called a folder, so
+// its bare file names are missing that folder and get it here: rdt-client
+// answers that way for every torrent, a single file included, where the folder
+// and the file in it share a name. In a list that mixes both kinds, a plain
+// name is read the same way unless it already starts with the content folder.
+// Names are left as they are when no name starts with a slash and the content
+// path is not a folder, when the content path is that one file, or when it is
+// not inside the save path; a climbing name keeps its ".." so the importer
+// still refuses it.
 func rootedFileNames(files []File, save, content string) []File {
 	if content == "" || save == "" {
 		return files
 	}
+	raw := strings.ReplaceAll(content, `\`, "/")
+	// The trailing separator is the client's own word that this is a folder.
+	folder := strings.HasSuffix(raw, "/")
 	rooted := false
 	for _, f := range files {
 		rooted = rooted || strings.HasPrefix(strings.ReplaceAll(f.Name, `\`, "/"), "/")
 	}
-	if !rooted {
-		return files
-	}
-	s, c := path.Clean(strings.ReplaceAll(save, `\`, "/")), path.Clean(strings.ReplaceAll(content, `\`, "/"))
+	s, c := path.Clean(strings.ReplaceAll(save, `\`, "/")), path.Clean(raw)
 	prefix := ""
 	switch {
 	case c == s:
@@ -279,9 +414,34 @@ func rootedFileNames(files []File, save, content string) []File {
 	default:
 		return files
 	}
-	for _, f := range files {
-		if n := strings.ReplaceAll(f.Name, `\`, "/"); strings.HasPrefix(n, "/") && strings.TrimLeft(n, "/") == prefix {
-			prefix = "" // the content path is this one file
+	// Several files below a content path that none of them starts with: that
+	// path is their folder even without a trailing separator (rdt-client, #1544).
+	if !rooted && !folder && len(files) > 1 && prefix != "" {
+		folder = true
+		for _, f := range files {
+			if strings.HasPrefix(strings.ReplaceAll(f.Name, `\`, "/"), prefix+"/") {
+				folder = false
+			}
+		}
+	}
+	// One bare file name under a content folder named otherwise, right in the save
+	// path: qBittorrent defines the content path as that file or its top folder, so
+	// it is the folder the client keeps the file in, as Sonarr and Radarr read it
+	// (Decypharr, #2436). A deeper content path is a temp folder while downloading,
+	// and a content path that is the name, but for case or qBittorrent's ".!qB"
+	// mark on an incomplete file, is that file itself.
+	if !rooted && !folder && len(files) == 1 && prefix != "" && !strings.Contains(prefix, "/") {
+		n := strings.ReplaceAll(files[0].Name, `\`, "/")
+		folder = !strings.Contains(n, "/") && !strings.HasPrefix(strings.ToLower(prefix), strings.ToLower(n))
+	}
+	if !rooted && !folder {
+		return files
+	}
+	if !folder {
+		for _, f := range files {
+			if n := strings.ReplaceAll(f.Name, `\`, "/"); strings.HasPrefix(n, "/") && strings.TrimLeft(n, "/") == prefix {
+				prefix = "" // the content path is this one file
+			}
 		}
 	}
 	out := make([]File, len(files))
@@ -289,7 +449,14 @@ func rootedFileNames(files []File, save, content string) []File {
 		n := strings.ReplaceAll(f.Name, `\`, "/")
 		plain := !strings.HasPrefix(n, "/")
 		n = strings.TrimLeft(n, "/")
-		if prefix != "" && !(plain && (n == prefix || strings.HasPrefix(n, prefix+"/"))) {
+		// A name that already starts with the content folder is not prefixed
+		// again. Under a folder content path, a name equal to the folder is the
+		// file inside it, so that one still is.
+		there := strings.HasPrefix(n, prefix+"/")
+		if !folder {
+			there = there || n == prefix
+		}
+		if prefix != "" && !(plain && there) {
 			n = prefix + "/" + n
 		}
 		f.Name = n
@@ -308,18 +475,58 @@ func (q *Qbittorrent) Remove(ctx context.Context, id string, deleteFiles bool) e
 	return err
 }
 
+type qbitSignIn struct {
+	done   chan struct{}
+	err    error
+	gaveUp bool // the caller that sent it left or ran out of time
+}
+
 // signIn logs in with the user and password. A refused sign-in is remembered for a while and returned at once, to protect the address from a ban.
 // A 403 means banned; a 200 with the word Fails. or a 401 means wrong credentials.
 func (q *Qbittorrent) signIn(ctx context.Context) error {
 	q.signInMu.Lock()
-	defer q.signInMu.Unlock()
 	if !q.refusedAt.IsZero() && time.Since(q.refusedAt) < qbitSignInPause {
-		return q.refusedErr
+		err := q.refusedErr
+		q.signInMu.Unlock()
+		return err
 	}
+	if call := q.signInCall; call != nil {
+		q.signInMu.Unlock()
+		select {
+		case <-call.done:
+			if call.gaveUp {
+				return q.signIn(ctx) // that says nothing about qBittorrent
+			}
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	call := &qbitSignIn{done: make(chan struct{})}
+	q.signInCall = call
+	q.signInMu.Unlock()
+
+	err, pause := q.doSignIn(ctx)
+
+	q.signInMu.Lock()
+	switch pause {
+	case 1:
+		q.refusedAt, q.refusedErr = time.Time{}, nil
+	case 2:
+		q.refusedAt, q.refusedErr = time.Now(), err
+	}
+	call.err, call.gaveUp = err, err != nil && ctx.Err() != nil
+	q.signInCall = nil
+	close(call.done)
+	q.signInMu.Unlock()
+	return err
+}
+
+func (q *Qbittorrent) doSignIn(ctx context.Context) (error, int) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.base+"/api/v2/auth/login",
 		strings.NewReader(url.Values{"username": {q.user}, "password": {q.pass}}.Encode()))
 	if err != nil {
-		return err
+		return err, 0
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Referer", q.base)
@@ -329,23 +536,21 @@ func (q *Qbittorrent) signIn(ctx context.Context) error {
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return fmt.Errorf("qbittorrent auth/login: %w", err)
+		return fmt.Errorf("qbittorrent auth/login: %w", err), 0
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	text := strings.TrimSpace(string(b))
 	switch {
 	case resp.StatusCode == http.StatusNoContent, resp.StatusCode == http.StatusOK && text != "Fails.":
-		q.refusedAt, q.refusedErr = time.Time{}, nil
-		return nil
+		return nil, 1
 	case resp.StatusCode == http.StatusForbidden:
-		q.refusedAt, q.refusedErr = time.Now(), ErrQbitBanned
+		return ErrQbitBanned, 2
 	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusOK:
-		q.refusedAt, q.refusedErr = time.Now(), ErrAuth
+		return ErrAuth, 2
 	default:
-		return fmt.Errorf("qbittorrent auth/login: %s", resp.Status)
+		return fmt.Errorf("qbittorrent auth/login: %s", resp.Status), 0
 	}
-	return q.refusedErr
 }
 
 // call runs an API request and signs in again once if the session ended. A key that is refused is final.
@@ -359,6 +564,9 @@ func (q *Qbittorrent) call(ctx context.Context, method, path string, form url.Va
 	}
 	if errors.Is(err, ErrAuth) && q.key != "" {
 		return nil, ErrQbitKeyRefused
+	}
+	if errors.Is(err, ErrAuth) && q.user == "" {
+		return nil, ErrQbitSignInNeeded
 	}
 	return b, err
 }
@@ -380,6 +588,9 @@ func (q *Qbittorrent) callRaw(ctx context.Context, path, ctype string, payload [
 	}
 	if errors.Is(err, ErrAuth) && q.key != "" {
 		return 0, nil, ErrQbitKeyRefused
+	}
+	if errors.Is(err, ErrAuth) && q.user == "" {
+		return 0, nil, ErrQbitSignInNeeded
 	}
 	return code, b, err
 }
@@ -409,6 +620,11 @@ func (q *Qbittorrent) doRaw(ctx context.Context, method, path string, form url.V
 	} else {
 		req.Header.Set("Referer", q.base)
 	}
+	// Ask for a plain answer. Left unset, Go adds "Accept-Encoding: gzip" by
+	// itself; a proxy in front of qBittorrent that also reads the answer
+	// (qui's client proxy) then gets gzip it does not unpack, and logs a
+	// parse error on every call.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := q.http.Do(req)
 	// A closed idle connection fails one GET with EOF; a GET is safe to send again.
 	// A timeout is not retried, so a hung client is not waited on twice.
@@ -429,7 +645,21 @@ func (q *Qbittorrent) doRaw(ctx context.Context, method, path string, form url.V
 	if path == "sync/maindata" || path == "torrents/info" {
 		limit = 64 << 20
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	// With Accept-Encoding set by hand Go no longer unpacks gzip by itself.
+	// A server that packs the answer anyway is still read, and the cap keeps
+	// counting unpacked bytes. An empty answer marked gzip stays empty.
+	var src io.Reader = resp.Body
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(resp.Body)
+		switch {
+		case err == nil:
+			defer gz.Close()
+			src = gz
+		case !errors.Is(err, io.EOF):
+			return 0, nil, fmt.Errorf("qbittorrent %s: %w", path, err)
+		}
+	}
+	b, _ := io.ReadAll(io.LimitReader(src, limit+1))
 	if int64(len(b)) > limit {
 		return 0, nil, fmt.Errorf("qbittorrent %s: %w", path, ErrTooLarge)
 	}
@@ -494,12 +724,24 @@ func jobFromTorrent(t qbitTorrent) Job {
 	if alt == strings.ToLower(t.Hash) {
 		alt = ""
 	}
-	return Job{ID: strings.ToLower(t.Hash), AltID: alt, Name: t.Name, Category: t.Category, SavePath: save, ContentPath: t.ContentPath,
+	return Job{ID: strings.ToLower(t.Hash), AltID: alt, Name: t.Name, Category: t.Category, Tags: splitTags(t.Tags), SavePath: save, ContentPath: t.ContentPath,
 		Size: t.Size, Progress: t.Progress, Speed: t.DLSpeed, UpSpeed: max(t.UPSpeed, 0), Seeds: max(t.NumSeeds, 0), Peers: max(t.NumLeechs, 0), SeedsTotal: max(t.NumComplete, 0), PeersTotal: max(t.NumIncompl, 0), ETA: eta, State: state, Detail: detail,
 		AddedAt: max(t.AddedOn, 0), Ratio: max(t.Ratio, 0), Limits: t.limits(),
-		DoneAt: max(t.DoneOn, 0), QueuePos: max(t.QueuePos, 0), Tracker: HostOnly(t.Tracker), TrackerProblem: t.problem(),
+		customShareRule: t.ShareMode != "" && t.ShareMode != "Default" || t.ShareAction != "" && t.ShareAction != "Default",
+		DoneAt:          max(t.DoneOn, 0), QueuePos: max(t.QueuePos, 0), Tracker: HostOnly(t.Tracker), TrackerProblem: t.problem(),
 		LimitDown: max(t.DLLimit, 0), LimitUp: max(t.UPLimit, 0),
 		LastActivity: max(t.LastAct, 0), SeedingTime: max(t.SeedTime, 0), SeenComplete: max(t.SeenDone, 0), Uploaded: max(t.Uploaded, 0), TimeActive: max(t.TimeActive, 0), Availability: t.avail()}
+}
+
+// splitTags reads qBittorrent's "a, b" tag list; nil when there are none.
+func splitTags(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // moveWait is how long a finished torrent may sit in the temporary folder
@@ -520,62 +762,6 @@ func (t qbitTorrent) stillIncomplete() bool {
 		return false
 	}
 	return !in(t.ContentPath, t.SavePath) || (in(t.DownloadPath, t.SavePath) && clean(t.DownloadPath) != clean(t.SavePath))
-}
-
-// avail returns the availability, nil when the client reports a negative value for none.
-func (t qbitTorrent) avail() *float64 {
-	if t.Avail == nil || *t.Avail < 0 {
-		return nil
-	}
-	a := *t.Avail
-	return &a
-}
-
-// problem names the tracker trouble, if any. An active torrent that has trackers but none answering counts as an announce problem.
-func (t qbitTorrent) problem() string {
-	switch {
-	case t.TrackerErr:
-		return "error"
-	case t.TrackerWarn:
-		return "warning"
-	case t.OtherErr:
-		return "announce"
-	}
-	switch t.State {
-	case "downloading", "stalledDL", "metaDL", "forcedDL", "forcedMetaDL", "uploading", "stalledUP", "forcedUP":
-		if t.Trackers > 0 && t.Tracker == "" {
-			return "announce"
-		}
-	}
-	return ""
-}
-
-// limits returns the torrent's own seeding rules, nil when the client reports none. -2 is the client's mark for "use the default".
-func (t qbitTorrent) limits() *ShareLimits {
-	if t.RatioLimit == nil && t.SeedLimit == nil && t.IdleLimit == nil {
-		return nil
-	}
-	l := ShareLimits{Ratio: -2, SeedingMinutes: -2, InactiveMinutes: -2}
-	if t.RatioLimit != nil {
-		l.Ratio = *t.RatioLimit
-	}
-	if t.SeedLimit != nil {
-		l.SeedingMinutes = *t.SeedLimit
-	}
-	if t.IdleLimit != nil {
-		l.InactiveMinutes = *t.IdleLimit
-	}
-	switch t.ShareAction {
-	case "Stop":
-		l.Action = "stop"
-	case "Remove":
-		l.Action = "remove"
-	case "RemoveWithContent":
-		l.Action = "remove_files"
-	case "EnableSuperSeeding":
-		l.Action = "super_seed"
-	}
-	return &l
 }
 
 // qbitState maps qBittorrent's state words to ours. Errors and missing files count as paused so the user sees them, not as a failure that triggers a replacement. Any unknown word counts as downloading.
@@ -607,5 +793,6 @@ func (q *Qbittorrent) info(ctx context.Context, f url.Values) ([]Job, error) {
 	for i, t := range ts {
 		out[i] = jobFromTorrent(t)
 	}
+	q.settleAnnounce(ctx, ts, out)
 	return out, nil
 }

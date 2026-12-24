@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { barHeight, emptyForm, formBody, formFrom, ms, sendToChoices, sourceTone, uses } from './api.ts';
+import { barHeight, emptyForm, formBody, formFrom, ms, seedGoalOf, sendToChoices, sourceTone, uses } from './api.ts';
 import type { SourceView } from './types.ts';
 
 const saved: SourceView = {
@@ -39,14 +39,14 @@ describe('sources', () => {
 	});
 
 	it('lists what a Source is used for', () => {
-		expect(uses(saved)).toBe('newest list · search by hand');
+		expect(uses(saved)).toBe('RSS monitoring · search by hand');
 		expect(uses({ use_for: { feed: false, auto_search: false, hand_search: false } })).toBe('not used');
 	});
 
 	it('round-trips a saved Source through the form', () => {
 		const b = formBody(formFrom(saved));
 		expect(b.api_key).toBe('••••••••');
-		expect(b.limits).toEqual({ searches_per_window: 100, window_seconds: 7200, gap_ms: 0, timeout_ms: 15000 });
+		expect(b.limits).toEqual({ searches_per_window: 100, window_seconds: 7200, gap_ms: 0, timeout_ms: 15000, seed_goal: {} });
 		expect(b.use_for).toEqual({ feed: true, auto_search: false, hand_search: true });
 		expect(b.priority).toBe(10);
 		expect(b.proxy).toBe('socks5://me@10.0.0.2:1080');
@@ -127,6 +127,31 @@ describe('a built-in site that asks for a user id', async () => {
 		expect(formBody(f)).not.toHaveProperty('site_user');
 		expect(builtInSites.filter((s) => s.user).map((s) => s.id)).toEqual(['iptorrents']);
 	});
+	it('signs in to TorrentDay with the browser cookie and its user agent only', async () => {
+		const { builtInSites, cookieSite } = await import('./api.ts');
+		expect(builtInSites.filter((s) => cookieSite(s.id)).map((s) => s.id)).toEqual(['torrentday', 'torrentleech']);
+		expect(cookieSite('nope')).toBe(false);
+		const f = emptyForm();
+		f.format = 'site';
+		pickSite(f, 'torrentday');
+		f.api_key = 'uid=1; pass=x';
+		f.site_agent = ' Mozilla/5.0 ';
+		const body = formBody(f);
+		expect(body).toMatchObject({ site: 'torrentday', url: 'https://www.torrentday.com', api_key: 'uid=1; pass=x', site_agent: 'Mozilla/5.0', protocol: 'torrent' });
+		expect(body).not.toHaveProperty('site_login');
+		expect(body).not.toHaveProperty('site_user');
+		expect(f).toMatchObject({ gap_ms: 3000, searches_per_window: 60, kinds: ['movie', 'tv', 'music'] });
+		pickSite(f, 'knaben');
+		expect(formBody(f)).not.toHaveProperty('site_agent');
+	});
+	it('offers YTS as a public movie source with its current API address', () => {
+		const f = emptyForm();
+		f.format = 'site';
+		pickSite(f, 'yts');
+		expect(f).toMatchObject({ name: 'YTS', site: 'yts', url: 'https://movies-api.accel.li', kinds: ['movie'], gap_ms: 2500, searches_per_window: 100 });
+		expect(formBody(f)).toMatchObject({ format: 'site', site: 'yts', protocol: 'torrent' });
+		expect(builtInSites.find((s) => s.id === 'yts')?.key).toBe(false);
+	});
 	it('shows the stored user id when a Source is edited', () => {
 		const view = { name: 'IPT', format: 'site', site: 'iptorrents', site_user: '2134', protocol: 'torrent', url: 'https://iptorrents.com', api_key: 'kept', priority: 25 } as unknown as SourceView;
 		expect(formFrom(view).site_user).toBe('2134');
@@ -149,5 +174,77 @@ describe('a built-in site that asks for a user id', async () => {
 		expect(formBody(f)).not.toHaveProperty('site_agent');
 		const view = { name: 'IPT', format: 'site', site: 'iptorrents', site_login: 'cookie', site_agent: 'UA', protocol: 'torrent', url: 'https://iptorrents.com', api_key: 'kept', priority: 25 } as unknown as SourceView;
 		expect(formFrom(view)).toMatchObject({ site_login: 'cookie', site_agent: 'UA' });
+	});
+});
+
+describe('seed goal (#948)', () => {
+	it('turns hours into minutes and drops empty parts', () => {
+		expect(seedGoalOf({ seed_ratio: 1.5, seed_hours: 72, pack_hours: '' })).toEqual({ ratio: 1.5, minutes: 4320 });
+		expect(seedGoalOf({ seed_ratio: '', seed_hours: null, pack_hours: 0 })).toEqual({});
+		expect(seedGoalOf({ seed_ratio: -1, seed_hours: 0.001, pack_hours: 168 })).toEqual({ minutes: 1, pack_minutes: 10080 });
+	});
+	it('reads a stored goal back as hours', () => {
+		const f = formFrom({ ...saved, limits: { seed_goal: { ratio: 2, minutes: 90, pack_minutes: 600 } } });
+		expect([f.seed_ratio, f.seed_hours, f.pack_hours]).toEqual([2, 1.5, 10]);
+		expect(formBody(f).limits).toMatchObject({ seed_goal: { ratio: 2, minutes: 90, pack_minutes: 600 } });
+	});
+	it('sends an empty goal for Usenet so none is kept', () => {
+		const f = { ...emptyForm(), protocol: 'usenet' as const, seed_ratio: 3 };
+		expect((formBody(f).limits as { seed_goal: unknown }).seed_goal).toEqual({});
+	});
+});
+
+it('keeps a pick limit set elsewhere when the form is saved (#1719)', () => {
+	const src = { ...saved, limits: { ...saved.limits, grabs_per_window: 7 } };
+	expect((formBody(formFrom(src)).limits as { grabs_per_window?: number }).grabs_per_window).toBe(7);
+	expect(formBody(formFrom(saved)).limits).not.toHaveProperty('grabs_per_window');
+});
+
+it('freeleech only is sent for torrent Torznab Sources and left out otherwise (#1289)', () => {
+	const on = { ...emptyForm(), freeleech_only: true };
+	expect((formBody(on).limits as { freeleech_only?: boolean }).freeleech_only).toBe(true);
+	expect(formBody({ ...on, protocol: 'usenet' as const }).limits).not.toHaveProperty('freeleech_only');
+	expect(formBody(emptyForm()).limits).not.toHaveProperty('freeleech_only');
+});
+
+describe('siteChoices', () => {
+	it('lists every built-in site, the suggested open ones first', async () => {
+		const { siteChoices, builtInSites } = await import('./api.ts');
+		const all = siteChoices([]);
+		expect(all.map((s) => s.id).sort()).toEqual(builtInSites.map((s) => s.id).sort());
+		const first = all.filter((s) => s.suggested);
+		expect(all.slice(0, first.length)).toEqual(first);
+		for (const s of first) expect(s).toMatchObject({ key: false, user: false });
+	});
+
+	it('drops sites already added, also when they came in through Prowlarr or Jackett', async () => {
+		const { siteChoices } = await import('./api.ts');
+		const ids = siteChoices([{ site: 'yts', name: 'Films' }, { name: 'ThePirateBay (Prowlarr)' }, { name: 'nyaa.si' }, { name: 'My own feed' }]).map((s) => s.id);
+		expect(ids).not.toContain('yts');
+		expect(ids).not.toContain('thepiratebay');
+		expect(ids).not.toContain('nyaa');
+		expect(ids).toContain('knaben');
+	});
+
+	it('files anime sites under Anime only, and the rest by what they serve', async () => {
+		const { siteChoices, siteFits } = await import('./api.ts');
+		const all = siteChoices([]);
+		const under = (f: 'movie' | 'tv' | 'music' | 'anime') => all.filter((s) => siteFits(s, f)).map((s) => s.id);
+		expect(under('anime')).toContain('nyaa');
+		expect(under('tv')).not.toContain('nyaa');
+		expect(under('tv')).toContain('eztv');
+		expect(under('movie')).toContain('yts');
+		expect(under('music')).not.toContain('yts');
+		expect(all.filter((s) => siteFits(s, 'all'))).toHaveLength(all.length);
+	});
+});
+
+describe('freeleech only', () => {
+	it('is offered for torrent Torznab feeds and UNIT3D trackers', async () => {
+		const { freeleechKnown } = await import('./api.ts');
+		expect(freeleechKnown({ format: 'site', protocol: 'torrent', site: 'unit3d' })).toBe(true);
+		expect(freeleechKnown({ format: 'torznab', protocol: 'torrent', site: '' })).toBe(true);
+		expect(freeleechKnown({ format: 'site', protocol: 'torrent', site: 'knaben' })).toBe(false);
+		expect(freeleechKnown({ format: 'torznab', protocol: 'usenet', site: '' })).toBe(false);
 	});
 });

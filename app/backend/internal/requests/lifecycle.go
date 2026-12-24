@@ -22,6 +22,8 @@ func (s *Service) event(ctx context.Context, e *domain.Event) {
 		log.Printf("asks: event %s: %v", e.Kind, err)
 		return
 	}
+	s.watchlistPush(ctx, e)
+	s.favouriteBack(ctx, e)
 	if s.Live == nil {
 		return
 	}
@@ -153,15 +155,17 @@ func (s *Service) Withdraw(ctx context.Context, id int64, p Person, staff bool) 
 	if err != nil {
 		return err
 	}
+	gone := ids // who no longer has the ask: p only when the others keep it
+	if left {
+		gone = []int64{p.UserID}
+	}
 	s.event(ctx, &domain.Event{Actor: p.actor(), Kind: domain.EventAskWithdrawn, Summary: p.Name + " took back the ask for " + label(a),
-		Data: map[string]any{"ask_id": a.ID}, GroupKey: groupKey(a.ID)})
+		Data: map[string]any{"ask_id": a.ID, "gone_ids": gone}, GroupKey: groupKey(a.ID)})
 	if s.Live != nil {
 		s.Live.PublishApprovers("ask_removed", map[string]any{"id": id})
 		// The people who asked see it go from their own open pages too:
 		// only p when the others keep the ask, else everyone on it.
-		gone := ids
 		if left {
-			gone = []int64{p.UserID}
 			s.changed(ctx, id)
 		}
 		for _, u := range gone {
@@ -178,10 +182,33 @@ func (s *Service) CheckReady(ctx context.Context) (int, error) {
 	if _, err := s.TellMovieFollows(ctx); err != nil {
 		log.Printf("asks: followed movies ready: %v", err)
 	}
-	// A 4K ask is ready once its 4K copy (the Version with the 4K mark) is in.
-	as, err := database.Select[domain.Ask](ctx, s.Store.Read(), "asks", checkReadySQL)
+	// An ask is ready once its own copy is in: the 4K copy for a 4K ask,
+	// a line's own copy for a line kept apart, else the plain copy.
+	found, err := database.Select[domain.Ask](ctx, s.Store.Read(), "asks", checkReadySQL)
 	if err != nil {
 		return 0, err
+	}
+	as := []domain.Ask{}
+	if len(found) > 0 {
+		own, err := ownCopyLines(ctx, s.Store.Read(), "movie")
+		if err != nil {
+			return 0, err
+		}
+		for _, a := range found {
+			vid, err := copyFor(ctx, s.Store.Read(), *a.TitleID, askTarget(a), own)
+			if err != nil {
+				return 0, err
+			}
+			var n int
+			if vid != 0 {
+				if err := s.Store.Read().QueryRowContext(ctx, copyReadySQL, vid).Scan(&n); err != nil {
+					return 0, err
+				}
+			}
+			if n > 0 {
+				as = append(as, a)
+			}
+		}
 	}
 	if err := s.applySongPicks(ctx); err != nil {
 		return 0, err
@@ -261,11 +288,12 @@ func groupKey(id int64) string { return "ask:" + strconv.FormatInt(id, 10) }
 
 // person is someone who asked, with where Alerts reach them.
 type person struct {
-	ID        int64
-	Name      string
-	Email     string
-	DiscordID string
-	AskedAt   time.Time
+	ID          int64
+	Name        string
+	Email       string
+	DiscordID   string
+	PushoverKey string
+	AskedAt     time.Time
 	// FromWatchlist: they asked (or joined) from their Plex watchlist.
 	FromWatchlist bool
 }
@@ -299,7 +327,7 @@ func (s *Service) people(ctx context.Context, askID int64) ([]person, error) {
 	for rows.Next() {
 		var p person
 		var at string
-		if err := rows.Scan(&p.ID, &p.Name, &p.Email, &p.DiscordID, &at, &p.FromWatchlist); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Email, &p.DiscordID, &p.PushoverKey, &at, &p.FromWatchlist); err != nil {
 			return nil, err
 		}
 		p.AskedAt, _ = time.Parse(database.TimeLayout, at)
@@ -324,16 +352,37 @@ func (s *Service) tell(ctx context.Context, a domain.Ask, people []person, momen
 	if err != nil {
 		log.Printf("asks: messages: %v", err)
 	}
-	m := alerts.Message{Moment: moment, Subject: subject, Text: text}
+	m := askMessage(a, moment, subject, text)
+	m.AskedBy = names(people)
 	for _, p := range people {
-		m.People = append(m.People, alerts.Person{Name: p.Name, Email: p.Email, DiscordID: p.DiscordID})
+		m.People = append(m.People, alerts.Person{Name: p.Name, Email: p.Email, DiscordID: p.DiscordID, PushoverKey: p.PushoverKey})
 	}
 	s.send(ctx, m)
 }
 
-func (s *Service) tellStaff(ctx context.Context, a domain.Ask, by Person) {
-	s.send(ctx, alerts.Message{Moment: alerts.MomentWaiting, Subject: by.Name + " asked for " + label(a),
-		Text: by.Name + " asked for " + label(a) + ". Approve or turn it down on the Requests page."})
+// tellStaff tells the staff a request waits; about is the title's
+// description, when known.
+func (s *Service) tellStaff(ctx context.Context, a domain.Ask, by Person, about string) {
+	m := askMessage(a, alerts.MomentWaiting, by.Name+" asked for "+label(a),
+		by.Name+" asked for "+label(a)+". Approve or turn it down on the Requests page.")
+	m.About = about
+	s.send(ctx, m)
+}
+
+// askMessage is an Alert message about a request, with what its picture is
+// found by.
+func askMessage(a domain.Ask, moment, subject, text string) alerts.Message {
+	m := alerts.Message{Moment: moment, Subject: subject, Text: text, Poster: a.Poster}
+	if a.TitleID != nil {
+		m.TitleID = *a.TitleID
+	}
+	if a.Kind == "artist" {
+		m.ArtistMBID = a.SourceIDs["musicbrainz"]
+		if len(a.Albums) == 1 {
+			m.AlbumMBID = a.Albums[0].MBID
+		}
+	}
+	return m
 }
 
 // send hands the message to the Alerts in the background, so a slow mail

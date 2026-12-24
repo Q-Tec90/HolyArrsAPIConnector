@@ -71,6 +71,8 @@ type EventFilter struct {
 	// own.
 	SourceID         int64
 	SourceReleaseIDs []int64
+	// SourceOldIDs are ids folded into the Source, which older Events name.
+	SourceOldIDs []int64
 	// HideFeed drops the routine feed checks.
 	HideFeed bool
 	// HideKinds drops Events of these exact kinds (from the list and the
@@ -216,12 +218,21 @@ func (s *Store) Events(ctx context.Context, f EventFilter) ([]Event, int, error)
 		args = append(args, f.PartID, f.PartID)
 	}
 	if f.SourceID > 0 {
-		ids, err := json.Marshal(append([]int64{}, f.SourceReleaseIDs...))
+		named, err := json.Marshal(append([]int64{f.SourceID}, f.SourceOldIDs...))
 		if err != nil {
 			return nil, 0, err
 		}
-		where = append(where, "(json_extract(data, '$.release_id') IN (SELECT value FROM json_each(?)) OR json_extract(data, '$.source_id') = ?)")
-		args = append(args, string(ids), f.SourceID)
+		if len(f.SourceReleaseIDs) == 0 {
+			where = append(where, "json_extract(data, '$.source_id') IN (SELECT value FROM json_each(?))")
+			args = append(args, string(named))
+		} else {
+			ids, err := json.Marshal(append([]int64{}, f.SourceReleaseIDs...))
+			if err != nil {
+				return nil, 0, err
+			}
+			where = append(where, "(json_extract(data, '$.release_id') IN (SELECT value FROM json_each(?)) OR json_extract(data, '$.source_id') IN (SELECT value FROM json_each(?)))")
+			args = append(args, string(ids), string(named))
+		}
 	}
 	if len(f.HideKinds) > 0 {
 		where = append(where, "kind NOT IN ("+strings.TrimSuffix(strings.Repeat("?,", len(f.HideKinds)), ",")+")")
@@ -242,13 +253,14 @@ func (s *Store) Events(ctx context.Context, f EventFilter) ([]Event, int, error)
 	if len(where) > 0 {
 		cond = strings.Join(where, " AND ")
 	}
-	var total int
-	if err := s.readEv.QueryRowContext(ctx, "SELECT count(*) FROM events WHERE "+cond, args...).Scan(&total); err != nil {
-		return nil, 0, err
+	queryLimit := f.Limit
+	if f.Offset == 0 {
+		// Fetch one extra row so small first pages can report total without a separate COUNT(*).
+		queryLimit = f.Limit + 1
 	}
 	var e Event
 	rows, err := s.readEv.QueryContext(ctx, "SELECT "+SelectList(&e)+" FROM events WHERE "+cond+" ORDER BY at DESC, id DESC LIMIT ? OFFSET ?",
-		append(args, f.Limit, f.Offset)...)
+		append(args, queryLimit, f.Offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -261,7 +273,20 @@ func (s *Store) Events(ctx context.Context, f EventFilter) ([]Event, int, error)
 		}
 		out = append(out, e)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if f.Offset == 0 && len(out) <= f.Limit {
+		return out, len(out), nil
+	}
+	if f.Offset == 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	var total int
+	if err := s.readEv.QueryRowContext(ctx, "SELECT count(*) FROM events WHERE "+cond, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 // BumpFailedSignIn adds one to the newest failed sign-in row from the same
@@ -313,4 +338,21 @@ func (s *Store) LastEventID(ctx context.Context) (int64, error) {
 	var id sql.NullInt64
 	err := s.readEv.QueryRowContext(ctx, "SELECT max(id) FROM events").Scan(&id)
 	return id.Int64, err
+}
+
+// HasEventFor reports whether History holds an Event of the kind whose data
+// names this Release.
+func (s *Store) HasEventFor(ctx context.Context, kind string, releaseID int64) (bool, error) {
+	var seen bool
+	err := s.readEv.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM events WHERE kind = ? AND json_extract(data, '$.release_id') = ?)", kind, releaseID).Scan(&seen)
+	return seen, err
+}
+
+// EventFlagSince says whether an Event of kind since the given time names the
+// Release (data.release_id) and carries flag set to true in its data.
+func (s *Store) EventFlagSince(ctx context.Context, kind, flag string, releaseID int64, since time.Time) (bool, error) {
+	var seen bool
+	err := s.readEv.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM events WHERE kind = ? AND at >= ?
+		AND json_extract(data, '$.release_id') = ? AND json_extract(data, '$.' || ?) = 1)`, kind, FormatTime(since), releaseID, flag).Scan(&seen)
+	return seen, err
 }

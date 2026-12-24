@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -61,20 +62,25 @@ func nameSearches(ti mediafiles.Title, hand bool) int {
 // older movie app does.
 type nameAsk struct {
 	n      int
-	wanted int // how many of the asked names are in the Version's wanted languages
+	script map[string]bool // lower-cased wanted-language names kept in their own script
+	wanted int             // how many of the asked names are in the Version's wanted languages
 	shared func(ctx context.Context, name string) (shared, sameYear bool)
 }
 
-// wantedNames are the title's kept names in the Version's wanted audio
-// languages and the title language set in naming, other than English, as
-// the older movie app adds the translations of a profile's wanted languages
-// to every search: a French copy is released under the French name.
-func wantedNames(ti mediafiles.Title, langs []string, titleLang string) []string {
+// wantedNames are the title's English name (when it differs from its own
+// name), then its kept names in the Version's wanted audio languages and the
+// title language set in naming. The older movie app adds the translations of
+// a profile's wanted languages to every search: a French copy is released
+// under the French name. english says the list starts with the English name.
+func wantedNames(ti mediafiles.Title, langs []string, titleLang string) (names []string, english bool) {
 	tmdb := ti.SourceIDs["tmdb"]
 	if mediafiles.TitleNamer == nil || tmdb == "" || (ti.Kind != "movie" && ti.Kind != "show") {
-		return nil
+		return nil, false
 	}
-	var codes []string
+	// The English name first: for a show TMDB names in romaji ("Tengoku no
+	// Hoshi") it is what English releases carry ("Star of Heaven"); when it is
+	// the title's own name, seen below drops it.
+	codes := []string{"en"}
 	for _, l := range append(append([]string{}, langs...), titleLang) {
 		switch l = strings.ToLower(strings.TrimSpace(l)); l {
 		case "", "en", "und":
@@ -88,15 +94,15 @@ func wantedNames(ti mediafiles.Title, langs []string, titleLang string) []string
 			codes = append(codes, l)
 		}
 	}
-	var out []string
 	seen := map[string]bool{strings.ToLower(ti.Name): true}
-	for _, c := range codes {
+	for i, c := range codes {
 		if n := strings.TrimSpace(mediafiles.TitleNamer(ti.Kind, tmdb, c)); n != "" && !seen[strings.ToLower(n)] {
 			seen[strings.ToLower(n)] = true
-			out = append(out, n)
+			names = append(names, n)
+			english = english || i == 0
 		}
 	}
-	return out
+	return names, english
 }
 
 // titleLanguage is the title language set in naming ("" when unset or
@@ -113,13 +119,89 @@ func (s *Searcher) titleLanguage(ctx context.Context) string {
 }
 
 // withWanted puts the wanted-language names first in q's other names and
-// makes sure each is asked, up to maxNameSearches.
-func withWanted(q *Query, wanted []string) {
+// makes sure each is asked, up to maxNameSearches. When english says the
+// first is the English name, it is asked on top of the other names the
+// search would ask anyway: it takes none of their places.
+func withWanted(q *Query, wanted []string, english bool) {
 	if len(wanted) == 0 {
 		return
 	}
 	q.Aliases = append(append([]string{}, wanted...), q.Aliases...)
 	q.other.wanted = min(len(wanted), maxNameSearches)
+	// A wanted-language name is searched in its own script: the sites of
+	// that language release the title under it.
+	q.other.script = map[string]bool{}
+	for _, n := range wanted {
+		q.other.script[strings.ToLower(n)] = true
+	}
+	if english {
+		q.other.n = max(q.other.n, q.other.wanted-1) + 1
+		return
+	}
+	q.other.n = max(q.other.n, q.other.wanted)
+}
+
+// addNames puts the names a search of the title asks first into q: the
+// wanted-language names and the original name.
+func (s *Searcher) addNames(ctx context.Context, q *Query, ti mediafiles.Title, langs []string) {
+	wanted, english := wantedNames(ti, langs, s.titleLanguage(ctx))
+	withWanted(q, wanted, english)
+	withOriginalName(q, originalName(ti), english)
+}
+
+// originalName is the title's name in its original language ("" when that is
+// English or not known, or the name is the title's own).
+func originalName(ti mediafiles.Title) string {
+	tmdb := ti.SourceIDs["tmdb"]
+	if mediafiles.TitleNamer == nil || tmdb == "" || ti.OriginalLanguage == nil || (ti.Kind != "movie" && ti.Kind != "show") {
+		return ""
+	}
+	lang := strings.ToLower(*ti.OriginalLanguage)
+	switch lang {
+	case "", "en", "und":
+		return ""
+	case "pt":
+		lang = "pt-pt"
+	case "zh", "cn":
+		lang = "zh-cn"
+	case "no":
+		lang = "nb"
+	}
+	// Texts kept before they held the original name have it under its
+	// language.
+	for _, key := range []string{"original", lang} {
+		if n := strings.TrimSpace(mediafiles.TitleNamer(ti.Kind, tmdb, key)); n != "" {
+			if strings.EqualFold(n, ti.Name) {
+				return ""
+			}
+			return n
+		}
+	}
+	return ""
+}
+
+// withOriginalName asks the original name too, as written, after the English
+// one. The older movie app sends it with every search. It takes no wanted
+// language's place.
+func withOriginalName(q *Query, name string, english bool) {
+	if name == "" || q.other.script[strings.ToLower(name)] {
+		return
+	}
+	at := 0
+	if english {
+		at = 1
+	}
+	q.Aliases = slices.Insert(slices.Clone(q.Aliases), at, name)
+	if q.other.script == nil {
+		q.other.script = map[string]bool{}
+	}
+	q.other.script[strings.ToLower(name)] = true
+	q.other.wanted++
+	// A name in plain Latin letters was already among the names asked; one in
+	// another script was left out, so it is asked on top.
+	if plainName(name) == "" {
+		q.other.n++
+	}
 	q.other.n = max(q.other.n, q.other.wanted)
 }
 
@@ -264,12 +346,34 @@ const searchShare = 0.3
 
 // searchNamed is Search plus what the Source holds under the title's other
 // names, up to max of them. A Source asked by an id names the title however a
-// release is named, also when it holds nothing, so only a word search asks
-// the other names.
+// release is tagged, so only a word search asks the other names, except the
+// wanted-language names, which are asked after an id answer too.
 func (c *Client) searchNamed(ctx context.Context, q Query, max int) (items []Item, slowed, err error) {
 	items, byID, err := c.search(ctx, q)
-	if err != nil || byID {
+	if err != nil {
 		return items, nil, err
+	}
+	if byID {
+		// An id answer holds only releases the Source tagged with the id; a
+		// dubbed release is often not tagged. So the wanted-language names
+		// are also asked by words, and what is new is added.
+		if q.other.wanted <= 0 {
+			return items, nil, nil
+		}
+		wq := q
+		wq.Aliases = q.Aliases[:min(q.other.wanted, len(q.Aliases))] // withWanted puts them first
+		more, slowed := searchOtherNames(ctx, c, wq, nil, min(max, q.other.wanted))
+		have := map[string]bool{}
+		for _, it := range items {
+			have[it.GUID] = true
+		}
+		for _, it := range more {
+			if it.GUID == "" || !have[it.GUID] {
+				have[it.GUID] = true
+				items = append(items, it)
+			}
+		}
+		return items, slowed, nil
 	}
 	items, slowed = searchOtherNames(ctx, c, q, items, max)
 	return items, slowed, nil
@@ -296,14 +400,14 @@ func searchOtherNames(ctx context.Context, c *Client, q Query, items []Item, max
 		for _, n := range q.Aliases {
 			shared, sameYear := q.other.shared(ctx, n)
 			if shared && !sameYear {
-				other[plainName(n)] = true
+				other[searchName(n, q.other.script)] = true
 			}
 			if !sameYear {
 				names = append(names, n)
 			}
 		}
 	}
-	for _, text := range otherNameTexts(q.Title, names, max) {
+	for _, text := range otherNameTextsScript(q.Title, names, max, q.other.script) {
 		if ctx.Err() != nil || !c.hasRoom() {
 			break
 		}
@@ -350,11 +454,18 @@ func (c *Client) hasRoom() bool {
 // leaving out a name that holds all the words of the title or of another name
 // (a word search for the longer one only finds less), up to max.
 func otherNameTexts(title string, aliases []string, max int) []string {
+	return otherNameTextsScript(title, aliases, max, nil)
+}
+
+// otherNameTextsScript is otherNameTexts where the names in script (lower
+// case) keep their own letters in any script instead of being left out.
+func otherNameTextsScript(title string, aliases []string, max int, script map[string]bool) []string {
 	own := strings.Fields(plainName(title))
 	var names []string
 	seen := map[string]bool{}
 	for _, a := range aliases {
-		if t := plainName(a); len(strings.ReplaceAll(t, " ", "")) >= minNameLetters && !seen[t] {
+		t := searchName(a, script)
+		if len(strings.ReplaceAll(t, " ", "")) >= minNameLetters && !seen[t] {
 			seen[t] = true
 			names = append(names, t)
 		}
@@ -405,18 +516,31 @@ func holdsAll(words, want []string) bool {
 // ("L'Auberge", "d'Amélie").
 var letterApostrophe = regexp.MustCompile("(^|[^\\pL\\pN])(\\pL)['’‘`]")
 
+// searchName is plainName, except that a name in script (lower case), a
+// name in a wanted language, keeps letters of its own script: the sites of
+// that language release the title under it, as written.
+func searchName(name string, script map[string]bool) string {
+	if script[strings.ToLower(name)] {
+		return wordName(name, true)
+	}
+	return plainName(name)
+}
+
 // plainName is a name as a word search sends it: lower case, accents and
 // marks gone, a one-letter word before an apostrophe kept apart, and empty
 // when it holds a letter outside plain Latin, which most sites cannot search,
 // or is too long to be a name.
-func plainName(name string) string {
+func plainName(name string) string { return wordName(name, false) }
+
+// wordName is plainName; anyScript keeps letters outside plain Latin.
+func wordName(name string, anyScript bool) string {
 	name = letterApostrophe.ReplaceAllString(name, "$1$2 ")
 	clean := releasename.CleanName(strings.NewReplacer("'", "", "’", "", "‘", "", "`", "", "´", "", "＇", "").Replace(name))
 	if len(clean) > maxNameLen {
 		return ""
 	}
 	for _, r := range clean {
-		if r > unicode.MaxASCII {
+		if !anyScript && r > unicode.MaxASCII {
 			return ""
 		}
 	}

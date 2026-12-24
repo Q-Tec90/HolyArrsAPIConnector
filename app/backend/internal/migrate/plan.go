@@ -18,8 +18,16 @@ type builder struct {
 	items    map[string]*Group
 	keys     map[string]bool
 	folders  []FolderPlan      // every folder planned (for title placement)
+	here     []FolderPlan      // Library folders already on this server (Path, Kind)
 	presets  map[string]string // app + profile id -> preset
 	imported map[string]bool   // Pick rules names made from a profile, not ready-made
+	// fourK says, per app profile, whether its cutoff aims for 2160p;
+	// titleSrc keeps the read each planned title's copy came from, so a
+	// second Radarr's 4K copy of a movie merges into one title.
+	fourK    map[string]bool
+	titleSrc map[string]titleCopy
+	// unplaced keeps a movie copy that could not be placed, by title key.
+	unplaced map[string]unplacedCopy
 	// snapRules are the Pick rules made from the current Snapshot's
 	// profiles; its default wait goes into them.
 	snapRules  []*RulesPlan
@@ -34,12 +42,18 @@ type builder struct {
 	listNames map[string]bool // Outside list names planned (lower case)
 	app       Kind
 	snapID    int64
+	addr      string // the current read's app address
 	noFormats bool
 	rename    bool // the owner chose NamesRename
 	// label names the app's address after its rule names when more than
 	// one copy of that app is imported ("" otherwise).
 	label string
 	paths []pathRow // usable path rewrites from every app, placed by pathMaps
+	srcs  []srcSeen // Sources planned, to find the same one from another app
+	// outsideAdded counts folders planned for titles outside root folders.
+	outsideAdded int
+	roots        []FolderPlan // every app's root folders (OldPath, Kind)
+	parents      []string     // the current app's outside parent folders (old paths)
 }
 
 // waitFrom is one app's untagged default wait rule as Pick rules waits.
@@ -107,6 +121,13 @@ func under(p, base string) bool {
 // wins); without a match the path stays as it is. ok is false when the
 // path is not usable (relative, or climbing out of itself).
 func MapPath(rules []PathRule, p string) (string, bool) {
+	return mapPathFor(rules, "", p)
+}
+
+// mapPathFor maps an old path of the app read at app through the rules
+// for all apps and those for that app alone; for the same From, the one
+// for the app wins. A rule for another app never applies.
+func mapPathFor(rules []PathRule, app, p string) (string, bool) {
 	op := oldPath(p)
 	if op == "" {
 		return "", false
@@ -114,11 +135,15 @@ func MapPath(rules []PathRule, p string) (string, bool) {
 	best, bestLen := -1, -1
 	for i, r := range rules {
 		from := oldPath(r.From)
-		if from == "" || oldPath(r.To) == "" {
+		if from == "" || oldPath(r.To) == "" || r.App != "" && (app == "" || ruleApp(r.App) != app) {
 			continue
 		}
-		if under(op, from) && len(from) > bestLen {
-			best, bestLen = i, len(from)
+		rank := 2 * len(from)
+		if r.App != "" {
+			rank++
+		}
+		if under(op, from) && rank > bestLen {
+			best, bestLen = i, rank
 		}
 	}
 	if best < 0 {
@@ -132,6 +157,11 @@ func MapPath(rules []PathRule, p string) (string, bool) {
 	return path.Clean(to + "/" + strings.TrimPrefix(rest, "/")), true
 }
 
+// ruleApp is an app address as rules and reads compare it.
+func ruleApp(a string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(a), "/"))
+}
+
 // ValidRules checks the owner's path rules: both sides absolute paths
 // that never climb out of themselves, at most 100 rules.
 func ValidRules(rules []PathRule) error {
@@ -141,6 +171,9 @@ func ValidRules(rules []PathRule) error {
 	for _, r := range rules {
 		if oldPath(r.From) == "" || oldPath(r.To) == "" {
 			return &RuleError{fmt.Sprintf("path rule %q to %q: both sides must be full paths without ..", clip(r.From, 100), clip(r.To, 100))}
+		}
+		if len(r.App) > maxPath {
+			return &RuleError{"a path rule's app address is too long"}
 		}
 	}
 	return nil
@@ -157,10 +190,11 @@ func BuildPlan(in []Input, ch Choices) *Plan {
 	p := &Plan{covered: map[string]bool{}, Snapshots: []int64{}, Apps: []string{}, NotMoved: []NotMoved{}, NeedsInput: []string{}, Paths: []string{}}
 	b := &builder{p: p, rules: ch.PathRules, skip: map[string]bool{}, items: map[string]*Group{}, keys: map[string]bool{},
 		presets: map[string]string{}, imported: map[string]bool{}, noFormats: ch.NoFormats, rename: ch.Names == NamesRename, titles: map[string]string{}, planned: map[string]bool{}, personRefs: map[string]string{}, choices: ch.People,
-		waits: map[string][]waitFrom{}, listNames: map[string]bool{}}
+		waits: map[string][]waitFrom{}, listNames: map[string]bool{}, fourK: map[string]bool{}, titleSrc: map[string]titleCopy{}, unplaced: map[string]unplacedCopy{}}
 	for _, s := range ch.Skip {
 		b.skip[s] = true
 	}
+	b.here = ch.Libraries
 	b.leave = map[string]bool{}
 	for _, f := range ch.LeaveFolders {
 		if op := oldPath(f); op != "" {
@@ -188,6 +222,11 @@ func BuildPlan(in []Input, ch Choices) *Plan {
 	copies := map[Kind]map[string]bool{}
 	for _, x := range sorted {
 		if x.Snap != nil {
+			for _, f := range x.Snap.Folders {
+				if op := oldPath(f.Path); op != "" {
+					b.roots = append(b.roots, FolderPlan{OldPath: op, Kind: libraryKind(x.Snap.Kind)})
+				}
+			}
 			if copies[x.Snap.Kind] == nil {
 				copies[x.Snap.Kind] = map[string]bool{}
 			}
@@ -198,7 +237,7 @@ func BuildPlan(in []Input, ch Choices) *Plan {
 		if x.Snap == nil {
 			continue
 		}
-		b.app, b.snapID, b.label = x.Snap.Kind, x.ID, ""
+		b.app, b.snapID, b.label, b.addr = x.Snap.Kind, x.ID, "", ruleApp(x.Snap.Address)
 		if len(copies[x.Snap.Kind]) > 1 {
 			b.label = instanceLabel(x.Snap.Address)
 		}
@@ -206,6 +245,8 @@ func BuildPlan(in []Input, ch Choices) *Plan {
 		p.Apps = append(p.Apps, string(x.Snap.Kind))
 		b.snapshot(x.Snap)
 	}
+	b.fourKClashes()
+	b.dropUnmergedFiles()
 	b.waitItems()
 	b.pathMaps()
 	p.NeedsInput = noteList(p.NeedsInput)

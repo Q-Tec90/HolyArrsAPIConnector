@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { reducedMotion } from '#lib/core/motion.ts';
 	// The sign-in page's edge frame and panel portals. A solid frame sits inset on every browser edge. From 11 s in, a hole tears open in the sign-in panel's glass near one corner, inside its padding. The page's media symbols (film frame, music note, play; pixel-trail.ts) rise out of it, run along the padding band to a hole at the next corner (counter-clockwise from top right, one leg every 5 s) and dive in; both holes seal. Phones use the floating card the same way. One canvas, time based; the clock stops while the tab is hidden or the user is signing in; off with reduced motion.
 	import { MASKS } from './pixel-trail.ts';
 	import { IDLE_MS } from './signin-art.ts';
@@ -275,7 +276,7 @@
 		let clock = 0, last = 0, raf = 0, lastInput = -1e9;
 		function loop(now: number) {
 			raf = 0;
-			if (document.hidden || motion.matches) return;
+			if (document.hidden || reducedMotion()) return;
 			const dt = last ? Math.min(0.05, (now - last) / 1000) : 0;
 			last = now;
 			// Pause only while the user types; it resumes IDLE_MS after the last key.
@@ -292,7 +293,7 @@
 		// Phones skip the portals: the card is small and the run would crowd the fields.
 		const phone = () => window.innerWidth <= 600;
 		function start() {
-			if (!symbols || raf || document.hidden || motion.matches || phone()) return;
+			if (!symbols || raf || document.hidden || reducedMotion() || phone()) return;
 			last = 0;
 			raf = requestAnimationFrame(loop);
 		}
@@ -305,7 +306,7 @@
 			else start();
 		}
 		function onMotion() {
-			if (motion.matches) {
+			if (reducedMotion()) {
 				stop();
 				ctx!.setTransform(1, 0, 0, 1, 0, 0);
 				ctx!.clearRect(0, 0, cv.width, cv.height);
@@ -374,7 +375,7 @@
 
 <style>
 	/* Frame width: 14 px phone, 18 at 601, 22 at 1280, 24 at 1440, 32 at 1920, 40 at 2560. */
-	.edge, .portals { --frame: 14px; --frame-r: 22px; position: fixed; inset: 0; pointer-events: none; z-index: 2; }
+	.edge, .portals { --frame: 14px; --frame-r: calc(22px * var(--radius-scale, 1)); position: fixed; inset: 0; pointer-events: none; z-index: 2; }
 	/* Clipped in script to the viewport minus a rounded window (radius in the panel's family). Solid: the page background token --bg. Glass: the panel's own material, with the same blur, saturation and tint. */
 	.edge { background: var(--bg); }
 	.edge.glass {
@@ -394,12 +395,12 @@
 	}
 	/* Phones: full-bleed art, no frame (the portals still run in the card). */
 	@media (max-width: 600px) { .edge { display: none; } }
-	@media (min-width: 601px) { .edge, .portals { --frame: 18px; --frame-r: 26px; } }
+	@media (min-width: 601px) { .edge, .portals { --frame: 18px; --frame-r: calc(26px * var(--radius-scale, 1)); } }
 	/* Its own compositor layer, so redrawing it never touches the panel's blur. */
 	.portals { width: 100%; height: 100%; will-change: transform; transform: translateZ(0); }
-	@media (min-width: 1280px) { .edge, .portals { --frame: 22px; --frame-r: 30px; } }
-	@media (min-width: 1440px) { .edge, .portals { --frame: 24px; --frame-r: 34px; } }
-	@media (min-width: 1920px) { .edge, .portals { --frame: 32px; --frame-r: 38px; } }
-	@media (min-width: 2560px) { .edge, .portals { --frame: 40px; --frame-r: 44px; } }
+	@media (min-width: 1280px) { .edge, .portals { --frame: 22px; --frame-r: calc(30px * var(--radius-scale, 1)); } }
+	@media (min-width: 1440px) { .edge, .portals { --frame: 24px; --frame-r: calc(34px * var(--radius-scale, 1)); } }
+	@media (min-width: 1920px) { .edge, .portals { --frame: 32px; --frame-r: calc(38px * var(--radius-scale, 1)); } }
+	@media (min-width: 2560px) { .edge, .portals { --frame: 40px; --frame-r: calc(44px * var(--radius-scale, 1)); } }
 	@media (prefers-reduced-motion: reduce) { .portals { display: none; } }
 </style>

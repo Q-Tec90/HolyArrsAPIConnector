@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 )
 
 // Proxy limits, per plugin.
@@ -65,7 +67,7 @@ type ProxyHandle struct {
 	p      *Proxy
 	id     string
 	hosts  []string
-	owner  map[string]int // owner-added host -> its extra port (0: none)
+	owner  map[string]map[int]bool // owner-added host -> its extra ports (every pair kept)
 	token  string
 	ln     net.Listener
 	closed atomic.Bool
@@ -91,25 +93,34 @@ func (p *Proxy) Register(id string, hosts, owner []string) (*ProxyHandle, error)
 		ln.Close()
 		return nil, err
 	}
-	h := &ProxyHandle{p: p, id: id, token: hex.EncodeToString(b), ln: ln, owner: map[string]int{},
+	h := &ProxyHandle{p: p, id: id, token: hex.EncodeToString(b), ln: ln, owner: map[string]map[int]bool{},
 		routes: map[int]int{}, changed: make(chan struct{}), logged: map[string]time.Time{}}
 	for _, x := range hosts {
 		h.hosts = append(h.hosts, strings.ToLower(x))
 	}
 	for _, o := range owner {
 		if n, port, ok := ParseOwnerHost(o); ok {
-			h.owner[n] = port
+			if h.owner[n] == nil {
+				h.owner[n] = map[int]bool{}
+			}
+			if port != 0 {
+				h.owner[n][port] = true
+			}
 		}
 	}
 	p.mu.Lock()
 	if p.plugins == nil {
 		p.plugins = map[string]*ProxyHandle{}
 	}
-	if old := p.plugins[id]; old != nil {
-		old.Close()
-	}
+	// After a quick stop and start the stopped run's handle can still be here:
+	// it closes in the background once its process ended. Close takes p.mu, so
+	// it is called after the unlock.
+	old := p.plugins[id]
 	p.plugins[id] = h
 	p.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	go h.serve()
 	return h, nil
 }
@@ -339,7 +350,35 @@ func (h *ProxyHandle) handle(c net.Conn) {
 			out.Close()
 			return
 		}
-		h.pipe(c, br, out, nil)
+		// The tunnel's own content must name the host too: the server name
+		// of a TLS hello is the one asked for, a plain HTTP Host is listed.
+		b, err := br.Peek(1)
+		if err != nil {
+			out.Close()
+			return
+		}
+		if b[0] == 0x16 {
+			sni, err := peekSNI(br)
+			if err != nil || sni == "" || normalizeHost(sni) != normalizeHost(host) {
+				h.block(sni, port, "server name differs from the host asked for")
+				out.Close()
+				return
+			}
+			h.pipe(c, br, out, nil)
+			return
+		}
+		inner, err := http.ReadRequest(br)
+		if err != nil {
+			out.Close()
+			return
+		}
+		if !h.nameOK(inner.Host) {
+			h.block(inner.Host, port, "not on its list")
+			io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			out.Close()
+			return
+		}
+		h.forward(c, br, out, inner)
 		return
 	}
 	host, port := r.Host, 80
@@ -359,15 +398,75 @@ func (h *ProxyHandle) handle(c net.Conn) {
 		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
+	h.forward(c, br, out, r)
+}
+
+// forward sends one plain HTTP request on. One request per connection, so a
+// later request on it cannot ride to this host under another name; an
+// upgrade (a websocket, Tailscale's control protocol) keeps the connection
+// only once the far side answers 101.
+func (h *ProxyHandle) forward(c net.Conn, br *bufio.Reader, out net.Conn, r *http.Request) {
 	r.Header.Del("Proxy-Authorization")
 	r.Header.Del("Proxy-Connection")
-	// One request per connection, so a later request on it cannot ride to
-	// this host under another name; an upgrade (a websocket, Tailscale's
-	// control protocol) keeps the connection as it is.
 	if !realUpgrade(r.Header) {
+		// No protocol switch here (h2c and the like), and nothing the plugin
+		// sends after this request goes on; only the answer comes back.
+		r.Header.Del("Upgrade")
+		r.Header.Del("Connection")
+		r.Header.Del("HTTP2-Settings")
 		r.Close = true
+		defer out.Close()
+		_ = c.SetDeadline(time.Time{})
+		done := make(chan struct{})
+		go func() {
+			copyIdle(c, out, out)
+			closeWrite(c)
+			close(done)
+		}()
+		if err := r.Write(out); err != nil {
+			out.Close()
+		}
+		<-done
+		return
 	}
-	h.pipe(c, br, out, r)
+	defer out.Close()
+	_ = c.SetDeadline(time.Now().Add(proxyIdle))
+	_ = out.SetDeadline(time.Now().Add(proxyIdle))
+	if err := r.Write(out); err != nil {
+		return
+	}
+	ob := bufio.NewReader(out)
+	resp, err := http.ReadResponse(ob, r)
+	if err != nil {
+		return
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Close = true
+		_ = resp.Write(c)
+		resp.Body.Close()
+		return
+	}
+	if err := resp.Write(c); err != nil {
+		return
+	}
+	_ = out.SetDeadline(time.Time{})
+	h.pipe(c, br, out, ob)
+}
+
+// nameOK reports whether host (a port may follow) is a name on the list.
+func (h *ProxyHandle) nameOK(host string) bool {
+	if hh, _, ok := splitHostPortNum(host); ok {
+		host = hh
+	}
+	if isIPLiteral(host) {
+		return false
+	}
+	name := normalizeHost(host)
+	if name == "" {
+		return false
+	}
+	_, isOwner := h.owner[name]
+	return isOwner || matchHost(h.hosts, name)
 }
 
 // realUpgrade reports whether a request asks for a protocol switch we know
@@ -401,6 +500,16 @@ func splitHostPortNum(s string) (string, int, bool) {
 	return host, port, true
 }
 
+// ownerPort says whether name is an owner host and, if so, whether port is
+// allowed for it: 80, 443 or any port the owner saved with that name.
+func (h *ProxyHandle) ownerPort(name string, port int) (owner, ok bool) {
+	ports, owner := h.owner[name]
+	if !owner {
+		return false, false
+	}
+	return true, port == 443 || port == 80 || ports[port]
+}
+
 // dial checks the name and port, resolves the name, refuses unsafe answers
 // and dials the checked address. It returns the reason when it refuses.
 func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
@@ -411,10 +520,10 @@ func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
 	if name == "" {
 		return nil, "bad name"
 	}
-	ownerPort, isOwner := h.owner[name]
+	isOwner, portOK := h.ownerPort(name, port)
 	switch {
 	case isOwner:
-		if port != 443 && port != 80 && port != ownerPort {
+		if !portOK {
 			return nil, "port not allowed"
 		}
 	case matchHost(h.hosts, name):
@@ -423,6 +532,9 @@ func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
 		}
 	default:
 		return nil, "not on its list"
+	}
+	if outbound.OfflineRefused(net.JoinHostPort(name, strconv.Itoa(port))) != nil {
+		return nil, "offline mode is on"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), proxyDialTimeout)
 	defer cancel()
@@ -462,15 +574,10 @@ func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
 }
 
 // pipe copies both ways until either side ends or stays idle too long.
-// first, when set, is a plain HTTP request to send on before the rest.
-func (h *ProxyHandle) pipe(c net.Conn, br *bufio.Reader, out net.Conn, first *http.Request) {
+// ob, when set, holds bytes already read from out.
+func (h *ProxyHandle) pipe(c net.Conn, br *bufio.Reader, out net.Conn, ob *bufio.Reader) {
 	defer out.Close()
 	_ = c.SetDeadline(time.Time{})
-	if first != nil {
-		if err := first.Write(out); err != nil {
-			return
-		}
-	}
 	done := make(chan struct{}, 2)
 	go func() {
 		copyIdle(out, io.MultiReader(io.LimitReader(br, int64(br.Buffered())), c), c)
@@ -478,7 +585,11 @@ func (h *ProxyHandle) pipe(c net.Conn, br *bufio.Reader, out net.Conn, first *ht
 		done <- struct{}{}
 	}()
 	go func() {
-		copyIdle(c, out, out)
+		var from io.Reader = out
+		if ob != nil {
+			from = io.MultiReader(io.LimitReader(ob, int64(ob.Buffered())), out)
+		}
+		copyIdle(c, from, out)
 		closeWrite(c)
 		done <- struct{}{}
 	}()

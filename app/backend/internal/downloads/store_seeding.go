@@ -9,15 +9,51 @@ import (
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 )
 
+const (
+	seedCandidatesWhere = `state = 'finished' AND release_id IS NOT NULL AND (removal_pending IS NULL OR removal_pending = ?) AND downloader_id IN (
+		SELECT id FROM downloaders WHERE protocol = 'torrent' AND after_import = 'remove' AND removed = 0 AND state != 'disabled'
+	) ORDER BY downloader_id, id`
+	seedRefusedSQL = "SELECT id FROM downloads WHERE state = 'finished' AND removal_pending = ?"
+	// Repeating activeStates lets SQLite match the downloads_downloader_active partial index without ANALYZE.
+	deadCandidatesWhere = `state IN (` + activeStates + `) AND state IN ('downloading', 'stalled') AND downloader_id IN (
+		SELECT id FROM downloaders WHERE protocol = 'torrent' AND removed = 0) ORDER BY downloader_id, id`
+)
+
 // seedCandidates lists the finished torrents HolyArrs grabbed, on Downloaders
-// set to remove after seeding. Whether their import is done is asked of
-// mediafiles.ImportSettled.
-func seedCandidates(ctx context.Context, db *sql.DB) ([]domain.Download, error) {
-	return database.Select[domain.Download](ctx, db, "downloads", `id IN (
-		SELECT d.id FROM downloads d JOIN downloaders r ON r.id = d.downloader_id
-		WHERE d.state = 'finished' AND d.release_id IS NOT NULL AND d.removal_pending IS NULL
-		  AND r.protocol = 'torrent' AND r.after_import = 'remove' AND r.removed = 0 AND r.state != 'disabled'
-	) ORDER BY downloader_id, id`)
+// set to remove after seeding, and which of them were refused
+// (removalAfterSeeding). Whether their import is done is asked of
+// mediafiles.ImportSettled, or ImportRefused for the refused ones.
+func seedCandidates(ctx context.Context, db *sql.DB) ([]domain.Download, map[int64]bool, error) {
+	list, err := database.Select[domain.Download](ctx, db, "downloads", seedCandidatesWhere, removalAfterSeeding)
+	if err != nil || len(list) == 0 {
+		return list, nil, err
+	}
+	rows, err := db.QueryContext(ctx, seedRefusedSQL, removalAfterSeeding)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	refused := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, nil, err
+		}
+		refused[id] = true
+	}
+	return list, refused, rows.Err()
+}
+
+// markRefusedTx marks a finished torrent whose import was refused for Remove
+// after seeding. It reports false when the row is no longer finished or a
+// removal is already under way.
+func markRefusedTx(tx *sql.Tx, id int64) (bool, error) {
+	res, err := tx.Exec("UPDATE downloads SET removal_pending = ? WHERE id = ? AND state = 'finished' AND removal_pending IS NULL", removalAfterSeeding, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // markSeeded ends a finished download as cleaned, with the client removal
@@ -37,8 +73,7 @@ func markSeeded(tx *sql.Tx, next *domain.Download, deleteFiles bool) (bool, erro
 // deadCandidates lists the torrents still downloading on Downloaders that may
 // change what they hold.
 func deadCandidates(ctx context.Context, db *sql.DB) ([]domain.Download, error) {
-	return database.Select[domain.Download](ctx, db, "downloads", `state IN ('downloading', 'stalled') AND downloader_id IN (
-		SELECT id FROM downloaders WHERE protocol = 'torrent' AND removed = 0) ORDER BY downloader_id, id`)
+	return database.Select[domain.Download](ctx, db, "downloads", deadCandidatesWhere)
 }
 
 // categoryMoved reports whether the download was already moved to its

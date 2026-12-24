@@ -168,7 +168,8 @@
 	});
 	$effect(() => {
 		if (oldRows.some((p) => !needFolders.includes(p) && (folderProblem(p, picks[p] ?? '', others[p]) !== '' || goneFor(p) || shared[p]))) open = true;
-		if (extraErrors.some((e) => e !== '')) {
+		// A rule for one app (a 4K app's own folder, found by its files) is shown, not hidden.
+		if (extraErrors.some((e) => e !== '') || extra.some((r) => !!r.app)) {
 			open = true;
 			advOpen = true;
 		}
@@ -204,11 +205,18 @@
 		void n;
 		return { text: '', warn: false };
 	}
+	// The old indexers that come over as this Source: "the same as Nyaa.si (Prowlarr) in Sonarr and Radarr".
+	function sameAs(it: PlanItem): string {
+		const byName = new Map<string, string[]>();
+		for (const x of it.source?.same_as ?? []) byName.set(x.name, [...(byName.get(x.name) ?? []), appName(x.app)]);
+		if (byName.size === 0) return '';
+		return t('migrate.sameSource', { list: andList([...byName].map(([name, apps]) => t('migrate.nameInApps', { name, apps: andList(apps) }))) });
+	}
 	function itemRow(it: PlanItem) {
 		const traits = it.rules?.traits?.length ? t('migrate.formatTraits', { list: it.rules.traits.map((x) => `${x.name} ${x.points > 0 ? '+' : ''}${x.points}`).join(', ') }) : '';
 		const left = it.rules?.skipped?.length ? t('migrate.formatsLeftOut', { list: it.rules.skipped.map((x) => `${x.name} (${serverWords(x.reason)})`).join('; ') }) : '';
 		const lead = it.rules?.body ? [serverWords(it.detail), serverWords(it.why)] : [serverWords(it.why || it.detail)];
-		const hint = [...lead, traits, left, it.needs ? t('migrate.needs', { what: serverWords(it.needs) }) : ''].filter(Boolean).join(' · ');
+		const hint = [...lead, sameAs(it), traits, left, it.needs ? t('migrate.needs', { what: serverWords(it.needs) }) : ''].filter(Boolean).join(' · ');
 		const check = toCheck.get(it.key);
 		if (check) return { key: it.key, name: check.name, hint: serverWords(check.detail), pill: { word: t('migrate.needsALook'), tone: 'warn' as const }, look: true };
 		return { key: it.key, name: serverWords(it.name), hint };
@@ -291,6 +299,7 @@
 			<span class="arrow" aria-hidden="true">→</span>
 			<label class="sr-only" for="move-rule-to-{i}">{t('migrate.pathHere')}</label>
 			<input id="move-rule-to-{i}" dir="ltr" class="input mono half" value={r.to} placeholder="/data/movies" aria-invalid={err ? 'true' : undefined} aria-describedby={err ? `move-rule-${i}-err` : undefined} oninput={(e) => onextra(extra.map((x, j) => (j === i ? { ...x, to: e.currentTarget.value } : x)))} onblur={oncommit} onkeydown={keyDone} />
+			{#if r.app}<span class="mono rule-app" dir="ltr">{r.app}</span>{/if}
 			<IconButton icon="x" label={t('migrate.removePathRule', { n: i + 1 })} onclick={() => (onextra(extra.filter((_, j) => j !== i)), oncommit())} />
 			{#if err}<div class="below"><p class="form-error" id="move-rule-{i}-err">{err}</p></div>{/if}
 		</li>
@@ -492,7 +501,7 @@
 	.nm-row { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 16px; border: 0; background: none; color: var(--text); font: var(--t-callout); text-align: left; cursor: pointer; }
 	.nm-row b { flex: 1; font-weight: 600; }
 	.nm-row:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
-	.nm-row:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 12px; }
+	.nm-row:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--r-card); }
 	li + li > .nm-row { border-top: 1px solid var(--line); }
 	.nm-back { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 10px; }
 	.cards { display: grid; gap: 10px; }
@@ -500,19 +509,19 @@
 	.gnote { margin-left: 10px; color: var(--text-muted); font: var(--t-footnote); }
 	.gnote.warn { color: var(--wait-text); }
 	.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-	.tile { padding: 14px 16px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+	.tile { padding: 14px 16px; border-radius: var(--r-panel); background: var(--surface-2); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 	.num { font: 700 26px/1.1 var(--font-ui); color: var(--text); }
 	.also { margin: 8px 2px 0; }
 	.still { margin-top: 12px; }
 	.kgroups { display: flex; flex-direction: column; gap: 6px; padding-bottom: 8px; }
 	.khead { margin: 8px 2px 2px; color: var(--text-muted); font: var(--t-footnote); }
 	.chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
-	.chip { padding: 7px 12px; border-radius: 10px; background: var(--surface-2); font: 500 14px/1.2 var(--font-ui); color: var(--text); }
+	.chip { padding: 7px 12px; border-radius: var(--r-btn); background: var(--surface-2); font: 500 14px/1.2 var(--font-ui); color: var(--text); }
 	.cneed { margin-left: 6px; color: var(--text-muted); font-weight: 400; font-size: 13px; }
 	.choose { display: contents; }
 	.dim :global(.ui-settings .body) { opacity: 0.6; transition: opacity var(--dur-fast) var(--ease-out); }
 
-	.box { margin: 0; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); }
+	.box { margin: 0; border-radius: var(--r-panel); background: var(--surface-2); border: 1px solid var(--line); }
 	.list { list-style: none; padding: 0 16px; }
 	.head { margin: 18px 0 8px; font: var(--t-subhead); font-weight: 600; color: var(--text); }
 	.sub { color: var(--text-muted); font: var(--t-footnote); font-weight: 400; }
@@ -529,6 +538,7 @@
 	.count { color: var(--text-muted); margin-left: 8px; }
 	.path { font-size: 13px; color: var(--text); }
 	.arrow { flex: none; color: var(--text-muted); }
+	.rule-app { flex: 1 1 100%; order: 9; color: var(--text-muted); font-size: var(--text-sm, 0.8125rem); overflow-wrap: anywhere; }
 	.sw-word { color: var(--text-muted); font: var(--t-footnote); white-space: nowrap; }
 	.switch { flex: none; }
 	.pick { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
@@ -544,7 +554,7 @@
 	.quiet { flex: none; border: 0; padding: 4px 0; background: none; color: var(--text-muted); font: 500 13px/1.2 var(--font-ui); cursor: pointer; }
 	.quiet:hover:not(:disabled) { color: var(--text); }
 	.quiet:disabled { opacity: 0.5; cursor: default; }
-	.quiet:focus-visible, .adv summary:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 6px; }
+	.quiet:focus-visible, .adv summary:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--r-sm); }
 	.more { display: inline-flex; align-items: center; gap: 4px; margin-top: 14px; }
 	.all { margin-top: 10px; }
 	.tail { margin-top: 10px; }

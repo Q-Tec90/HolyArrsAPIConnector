@@ -138,6 +138,7 @@ type MusicAlbum struct {
 	MBID           string `json:"mbid"`
 	Monitored      bool   `json:"monitored"`
 	WatchedEdition string `json:"watched_edition,omitempty"`
+	Name           string `json:"name,omitempty"`
 }
 
 // Season is one season of a show and whether it is watched.
@@ -250,6 +251,10 @@ type SubtitleProfile struct {
 type SubtitleLanguage struct {
 	Language string `json:"language"`
 	Forced   bool   `json:"forced"`
+	// Bazarr's audio conditions: search only without, or only with, the
+	// language among the audio tracks.
+	AudioExclude bool `json:"audio_exclude,omitempty"`
+	AudioOnly    bool `json:"audio_only_include,omitempty"`
 	HI       bool   `json:"hi"`
 }
 

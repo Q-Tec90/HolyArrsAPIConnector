@@ -17,6 +17,8 @@ export interface Snapshot {
 export interface PathRule {
 	from: string;
 	to: string;
+	/** The one app read (its address) the rule is for; unset: every app. */
+	app?: string;
 }
 
 export interface PersonPlan {
@@ -40,6 +42,8 @@ export interface PlanItem {
 	person?: PersonPlan;
 	folder?: { old_path: string; path: string; kind: string; label: string; unseen?: boolean; checked?: number; found?: number; suggest?: string; missing?: boolean; read_only?: boolean };
 	title?: { kind: string; library: string; folder: string };
+	/** Set for a Source; same_as are the other old indexers that come over as this one. */
+	source?: { format: string; url: string; same_as?: { app: string; name: string; url?: string }[] };
 	/** Set for a profile; body and traits only when it becomes its own Pick rules. */
 	rules?: { app: string; profile: string; preset: string; name?: string; body?: unknown; traits?: { name: string; points: number }[]; skipped?: { name: string; reason: string }[] };
 }
@@ -537,7 +541,7 @@ export function moveCounts(m: Pick<Move, 'state' | 'report'>): string {
 }
 
 export function cleanRules(rules: PathRule[]): PathRule[] {
-	return rules.map((r) => ({ from: r.from.trim(), to: r.to.trim() })).filter((r) => r.from !== '' || r.to !== '');
+	return rules.map((r) => ({ from: r.from.trim(), to: r.to.trim(), ...(r.app ? { app: r.app } : {}) })).filter((r) => r.from !== '' || r.to !== '');
 }
 
 export function ruleProblem(r: PathRule): string {
@@ -591,7 +595,8 @@ export function rulesFrom(picks: Record<string, string>, others: Record<string, 
 		const to = folderTo(pick, others[from]);
 		if (to) out.push({ from, to });
 	}
-	for (const r of cleanRules(extra)) if (!out.some((x) => x.from === r.from)) out.push(r);
+	// A rule for one app sits beside the folder pick for every app.
+	for (const r of cleanRules(extra)) if (!out.some((x) => x.from === r.from && x.app === r.app)) out.push(r);
 	return out;
 }
 
@@ -610,12 +615,13 @@ export function stepGate(s: GateState): { ok: boolean; reason: string } {
 			return s.picked > 0 ? { ok: true, reason: '' } : { ok: false, reason: t('migrate.turnOnAtLeast') };
 		case 'choose':
 			if (s.picked === 0) return { ok: false, reason: t('migrate.turnOnAtLeast') };
-			if (s.planning || !s.planned) return { ok: false, reason: (s.planning && s.progress) || t('migrate.updating') };
+			if (!s.planned) return { ok: false, reason: (s.planning && s.progress) || t('migrate.updating') };
 			if ((s.folderErrors ?? 0) > 0) return { ok: false, reason: t('migrate.fixTheFolderMarked') };
 			if ((s.ruleErrors ?? 0) > 0) return { ok: false, reason: t('migrate.fixThePathRule') };
 			if ((s.groupsWithItems ?? 0) === 0) return { ok: false, reason: t('migrate.nothingNewToMove') };
 			if ((s.groupsOn ?? 0) === 0) return { ok: false, reason: t('migrate.turnOnAtLeast2') };
-			return { ok: true, reason: '' };
+			// A replan running (a field just lost focus) does not turn the button off: a click then waits for it, so the first click is never lost.
+			return { ok: true, reason: s.planning ? s.progress || t('migrate.updating') : '' };
 		case 'move': {
 			if (s.moving) return { ok: false, reason: '' };
 			if (s.trying) return { ok: false, reason: s.progress || (s.tried ? t('migrate.updating') : t('migrate.tryingTheMove')) };

@@ -15,6 +15,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/jobs"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 )
 
 // Register adds the subtitle Job kinds to q and lets the Service use the
@@ -25,10 +26,17 @@ func (s *Service) Register(q *jobs.Queue) {
 	q.Handle(KindBetter, s.handleBetter)
 	q.Handle(KindLook, s.handleLook)
 	q.Handle(KindTranslate, s.handleTranslate)
+	q.Handle(KindMake, s.handleMake)
 	q.Handle(KindClean, s.handleClean)
 	if s.Enqueue == nil {
 		s.Enqueue = func(ctx context.Context, kind string, subj *domain.Subject, params map[string]any, key string) error {
 			_, _, err := q.Enqueue(ctx, kind, subj, params, key, domain.System)
+			return err
+		}
+	}
+	if s.EnqueueAt == nil {
+		s.EnqueueAt = func(ctx context.Context, kind string, subj *domain.Subject, params map[string]any, key string, at time.Time) error {
+			_, _, err := q.EnqueueAt(ctx, kind, subj, params, key, domain.System, at)
 			return err
 		}
 	}
@@ -57,7 +65,13 @@ func (s *Service) handleSearch(ctx context.Context, r *jobs.Run) error {
 		days = int(d)
 	}
 	res, err := s.Search(ctx, r.Job.Subject.ID, SearchOptions{Better: better, BetterDays: days}, jobActor(r))
-	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotMain) || errors.Is(err, ErrMusic) {
+	if errors.Is(err, mediafiles.ErrLookOnly) {
+		// Nothing is saved in a look-only folder, but what is there is listed.
+		if _, lerr := s.Look(ctx, r.Job.Subject.ID, jobActor(r)); lerr != nil {
+			return lerr
+		}
+	}
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNotMain) || errors.Is(err, ErrMusic) || errors.Is(err, mediafiles.ErrLookOnly) {
 		r.SetResult(map[string]any{"skipped": err.Error()})
 		return nil
 	}
@@ -82,14 +96,20 @@ func (s *Service) handleMissing(ctx context.Context, r *jobs.Run) error {
 	if err != nil {
 		return err
 	}
+	// Its searches are marked, so a make waits while they run (sweepRunning).
 	for _, id := range ids {
-		if err := s.Queue(ctx, id, nil); err != nil {
+		if err := s.Queue(ctx, id, map[string]any{"sweep": true}); err != nil {
 			return err
 		}
 	}
 	r.SetResult(map[string]any{"queued": len(ids)})
 	return nil
 }
+
+// ofOffKinds selects the Files of the kinds switched off in settings. Its two
+// arguments are SearchMovies and SearchShows.
+const ofOffKinds = `SELECT s.file_id FROM slots s JOIN items i ON i.id = s.item_id
+		WHERE s.file_id IS NOT NULL AND ((i.kind = 'movie' AND NOT ?) OR (i.kind = 'episode' AND NOT ?))`
 
 // onRemoved matches the subtitles rows of Files whose title was removed.
 const onRemoved = `file_id IN (SELECT f.id FROM files f JOIN slots sl ON sl.id = json_extract(f.slot_ids, '$[0]')
@@ -111,8 +131,13 @@ func (s *Service) dueFiles(ctx context.Context, batch int) ([]int64, error) {
 	db := s.Store.Read()
 	var out []int64
 	seen := map[int64]bool{}
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT file_id FROM subtitles WHERE place = 'wish' AND state IN ('wanted', 'none_good_enough')
-		AND (next_try_at IS NULL OR next_try_at <= ?) ORDER BY next_try_at IS NOT NULL, next_try_at LIMIT ?`, database.FormatTime(now()), batch)
+	// Only present main Files with a slot, the ones a search reads (see load):
+	// a search skips any other File without setting a retry time, so its wish
+	// would stay first in line and take a place in every batch.
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT s.file_id FROM subtitles s JOIN files f ON f.id = s.file_id
+		WHERE s.place = 'wish' AND s.state IN ('wanted', 'none_good_enough') AND (s.next_try_at IS NULL OR s.next_try_at <= ?)
+		AND f.role = 'main' AND f.state = 'present' AND json_array_length(f.slot_ids) > 0
+		ORDER BY s.next_try_at IS NOT NULL, s.next_try_at LIMIT ?`, database.FormatTime(now()), batch)
 	if err != nil {
 		return nil, err
 	}
@@ -124,18 +149,31 @@ func (s *Service) dueFiles(ctx context.Context, batch int) ([]int64, error) {
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(out) >= batch {
 		return out, nil
 	}
 	return s.staleFiles(ctx, batch, out, seen)
 }
 
-// staleFiles appends to out, up to limit, Files that were never looked at or
-// were looked at under a different wish than they have now.
+// videoReplaced says, for a File f and its look l, that the video was replaced
+// in place since the look: its details were read again later and name another
+// size or modified time. The look's built-in rows are the old video's.
+const videoReplaced = `COALESCE(l.looked_at <= f.updated_at AND (l.video_size IS NOT CAST(json_extract(f.media_info, '$.inspection_size') AS INTEGER)
+			OR l.video_modified IS NOT CAST(json_extract(f.media_info, '$.inspection_modified') AS INTEGER))
+			AND json_extract(f.media_info, '$.inspection_modified') IS NOT NULL, 0)`
+
+// staleFiles appends to out, up to limit, Files that were never looked at,
+// were looked at under a different wish than they have now, or whose video
+// was replaced in place since. Those are looked at also without a wish, so a
+// track that is gone is no longer listed. One look settles each.
 func (s *Service) staleFiles(ctx context.Context, limit int, out []int64, seen map[int64]bool) ([]int64, error) {
 	db := s.Store.Read()
-	// Files never looked at, or looked at under another wish.
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT f.id, i.title_id, f.version_id, i.id, l.wish FROM files f
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT f.id, i.title_id, f.version_id, i.id, l.wish,
+		json_extract(f.media_info, '$.audio_languages'), json_extract(f.media_info, '$.audio_unknown'),
+		`+videoReplaced+` FROM files f
 		JOIN slots s ON s.file_id = f.id JOIN items i ON i.id = s.item_id
 		JOIN titles t ON t.id = i.title_id LEFT JOIN subtitle_looks l ON l.file_id = f.id
 		WHERE f.role = 'main' AND f.state = 'present' AND t.state != 'removed' AND i.kind IN ('movie', 'episode') ORDER BY l.looked_at IS NOT NULL, l.looked_at, f.id`)
@@ -144,16 +182,22 @@ func (s *Service) staleFiles(ctx context.Context, limit int, out []int64, seen m
 	}
 	type cand struct {
 		file, title, version, item int64
-		wish                       sql.NullString
+		wish, audio                sql.NullString
+		unknown                    sql.NullBool
+		replaced                   bool
 	}
 	var cs []cand
 	for rows.Next() {
 		var c cand
-		if rows.Scan(&c.file, &c.title, &c.version, &c.item, &c.wish) == nil {
+		if rows.Scan(&c.file, &c.title, &c.version, &c.item, &c.wish, &c.audio, &c.unknown, &c.replaced) == nil {
 			cs = append(cs, c)
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	res := newWishResolver(ctx, db)
 	for _, c := range cs {
 		if len(out) >= limit {
 			break
@@ -161,12 +205,22 @@ func (s *Service) staleFiles(ctx context.Context, limit int, out []int64, seen m
 		if seen[c.file] {
 			continue
 		}
-		w, err := WishFor(ctx, db, c.title, c.version, c.item)
+		if c.replaced {
+			seen[c.file] = true
+			out = append(out, c.file)
+			continue
+		}
+		w, err := res.For(ctx, c.title, c.version, c.item)
 		if err != nil || len(w.Wants) == 0 {
 			continue
 		}
-		b, _ := json.Marshal(w.Wants)
-		if c.wish.Valid && c.wish.String == string(b) {
+		var list []any
+		_ = json.Unmarshal([]byte(c.audio.String), &list)
+		info := map[string]any{"audio_languages": list}
+		if c.unknown.Valid {
+			info["audio_unknown"] = c.unknown.Bool
+		}
+		if c.wish.Valid && c.wish.String == lookKey(w.Wants, audioOf(info)) {
 			continue
 		}
 		seen[c.file] = true
@@ -175,9 +229,8 @@ func (s *Service) staleFiles(ctx context.Context, limit int, out []int64, seen m
 	return out, nil
 }
 
-// QueueLook asks for a look at every File whose wish changed or that was never
-// looked at. A look reads what is on disk and lists the missing subtitles
-// without asking any site. Only one look Job runs at a time.
+// QueueLook asks for a look at every File staleFiles names. A look reads what
+// is on disk and lists the missing subtitles without asking any site. Only one look Job runs at a time.
 func (s *Service) QueueLook(ctx context.Context) error {
 	if s.Enqueue == nil {
 		return errors.New("no job queue")
@@ -234,6 +287,9 @@ func (s *Service) handleBetter(ctx context.Context, r *jobs.Run) error {
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	// Machine-made subtitles of any age get a look for a file made by a person
 	// once a week, in the room the batch has left.
 	if room := set.Batch - len(ids); room > 0 {
@@ -275,11 +331,11 @@ func (s *Service) OnEvent(e domain.Event) {
 				log.Printf("subtitles: queue search for file %d: %v", newID, err)
 			}
 		}
-	case "adopted":
-		// Files adopted from disk get their missing subtitles listed now; the
-		// schedule searches for them later.
+	case "adopted", domain.EventLibraryRescanned:
+		// Files adopted from disk, and videos replaced in place, get their
+		// subtitles listed now; the schedule searches for missing ones later.
 		if err := s.QueueLook(ctx); err != nil {
-			log.Printf("subtitles: queue look after adopting: %v", err)
+			log.Printf("subtitles: queue look after %s: %v", e.Kind, err)
 		}
 	case "import_done", "import_partly_done":
 		for _, id := range s.placedFiles(ctx, e) {
@@ -406,8 +462,19 @@ type MissingFilter struct {
 	TitleID  int64  // limits the list to one movie or show
 }
 
+const missingWhere = `s.place = 'wish' AND s.state IN ('wanted', 'none_good_enough') AND f.state = 'present' AND t.state != 'removed'`
+
 const missingFrom = ` FROM subtitles s JOIN files f ON f.id = s.file_id JOIN slots sl ON sl.id = json_extract(f.slot_ids, '$[0]')
-		JOIN items i ON i.id = sl.item_id JOIN titles t ON t.id = i.title_id WHERE s.place = 'wish' AND s.state IN ('wanted', 'none_good_enough') AND f.state = 'present' AND t.state != 'removed'`
+		JOIN items i ON i.id = sl.item_id JOIN titles t ON t.id = i.title_id WHERE ` + missingWhere
+
+func missingTitlesFrom(selection mediafiles.TitleSelection) string {
+	if selection.HasIDs() {
+		return ` FROM titles t NOT INDEXED CROSS JOIN items i ON i.title_id = t.id CROSS JOIN slots sl ON sl.item_id = i.id
+		CROSS JOIN files f ON f.version_id = sl.version_id AND sl.id = json_extract(f.slot_ids, '$[0]')
+		CROSS JOIN subtitles s ON s.file_id = f.id WHERE ` + missingWhere + selection.And("t.id")
+	}
+	return missingFrom + selection.And("t.id")
+}
 
 // MissingTitle is a movie or show missing at least one subtitle.
 type MissingTitle struct {
@@ -415,12 +482,18 @@ type MissingTitle struct {
 	Name  string `json:"name"`
 	Kind  string `json:"kind"`
 	Count int    `json:"count"`
+	// Year tells same-named titles apart in the filter; 0 when unknown.
+	Year int `json:"year,omitempty"`
 }
 
 // MissingTitles lists by name the movies and shows missing a wanted subtitle,
 // with a count for each. It feeds the title filter of the missing list.
-func MissingTitles(ctx context.Context, db *sql.DB) ([]MissingTitle, error) {
-	rows, err := db.QueryContext(ctx, "SELECT t.id, t.name, t.kind, count(*)"+missingFrom+" GROUP BY t.id ORDER BY t.sort_name, t.id")
+func MissingTitles(ctx context.Context, db database.Lister) ([]MissingTitle, error) {
+	return MissingTitlesFor(ctx, db, mediafiles.TitleSelection{})
+}
+
+func MissingTitlesFor(ctx context.Context, db database.Lister, selection mediafiles.TitleSelection) ([]MissingTitle, error) {
+	rows, err := db.QueryContext(ctx, "SELECT t.id, t.name, t.kind, count(*), COALESCE(t.year, 0)"+missingTitlesFrom(selection)+" GROUP BY t.id ORDER BY t.sort_name, t.id", selection.Args()...)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +501,7 @@ func MissingTitles(ctx context.Context, db *sql.DB) ([]MissingTitle, error) {
 	out := []MissingTitle{}
 	for rows.Next() {
 		var m MissingTitle
-		if err := rows.Scan(&m.ID, &m.Name, &m.Kind, &m.Count); err != nil {
+		if err := rows.Scan(&m.ID, &m.Name, &m.Kind, &m.Count, &m.Year); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -436,9 +509,7 @@ func MissingTitles(ctx context.Context, db *sql.DB) ([]MissingTitle, error) {
 	return out, rows.Err()
 }
 
-// MissingList lists wanted subtitles that are not present yet. It can narrow
-// to one language, kind or title, and sorts by title name, then episode.
-func MissingList(ctx context.Context, db *sql.DB, mf MissingFilter, limit, offset int) ([]MissingRow, int, error) {
+func missingFilterWhere(mf MissingFilter) (string, []any) {
 	where := ""
 	var args []any
 	if mf.Language != "" {
@@ -453,6 +524,33 @@ func MissingList(ctx context.Context, db *sql.DB, mf MissingFilter, limit, offse
 		where += " AND t.id = ?"
 		args = append(args, mf.TitleID)
 	}
+	return where, args
+}
+
+// MissingTitleIDs lists the distinct title IDs missing a wanted subtitle
+// matching mf, without counting rows or loading title names.
+func MissingTitleIDs(ctx context.Context, db database.Lister, mf MissingFilter) ([]int64, error) {
+	where, args := missingFilterWhere(mf)
+	rows, err := db.QueryContext(ctx, "SELECT DISTINCT i.title_id"+missingFrom+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// MissingList lists wanted subtitles that are not present yet. It can narrow
+// to one language, kind or title, and sorts by title name, then episode.
+func MissingList(ctx context.Context, db *sql.DB, mf MissingFilter, limit, offset int) ([]MissingRow, int, error) {
+	where, args := missingFilterWhere(mf)
 	from := missingFrom + where
 	var total int
 	if err := db.QueryRowContext(ctx, "SELECT count(*)"+from, args...).Scan(&total); err != nil {

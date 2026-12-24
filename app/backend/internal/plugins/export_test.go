@@ -1,6 +1,14 @@
 package plugins
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// The stand-in list servers here serve the amd64 names; engines that leave
+// Platform empty ask for the running machine's, so pin it (#2427: 74 tests
+// failed on arm64). TestInstallPicksPlatformBuild sets Platform itself.
+func init() { hostArch = "amd64" }
 
 // KeepCycle runs one round of the Keep loop for tests.
 func (l *Languages) KeepCycle(ctx context.Context, want []string) error {
@@ -22,3 +30,13 @@ func KeyForTest(e *Engine, id string) string {
 
 // KeepForwardingForTest runs the 1.3.0 upgrade step again.
 func KeepForwardingForTest(e *Engine) { e.keepForwarding() }
+
+// MayTokenForTest says whether a start here may get an API token.
+func MayTokenForTest(e *Engine) bool { return e.mayToken() }
+
+// SetRefreshAt sets when Refresh last fetched, to step past its limit.
+func SetRefreshAt(h *Handlers, at time.Time) {
+	h.refreshMu.Lock()
+	h.refreshAt = at
+	h.refreshMu.Unlock()
+}

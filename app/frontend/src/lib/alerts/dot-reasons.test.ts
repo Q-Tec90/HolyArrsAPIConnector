@@ -11,7 +11,7 @@ describe('dotReasons', () => {
 	});
 
 	it('names each Settings item with a link to its page, worst first', () => {
-		const bad: Attention = { text: 'Library folders: /media cannot be reached', href: '/settings/library-folders', group: 'library', severity: 'error' };
+		const bad: Attention = { text: 'Folders: /media cannot be reached', href: '/settings/library-folders', group: 'library', severity: 'error' };
 		const got = dotReasons({ ...none, settings: [kit, bad] });
 		expect(got.map((r) => [r.title, r.href, r.tone])).toEqual([
 			['/media cannot be reached', '/settings/library-folders', 'fail'],
@@ -30,5 +30,16 @@ describe('dotReasons', () => {
 	it('shows only new alerts to someone who does not manage', () => {
 		const got = dotReasons({ settings: [kit], decisions: 2, waiting: 3, unseen: 1, manager: false });
 		expect(got.map((r) => r.key)).toEqual(['alerts']);
+	});
+});
+
+describe('dotReasons notes (#1192)', () => {
+	const base = { decisions: 0, waiting: 0, unseen: 0, manager: true };
+	const note = { group: 'library', href: '/settings/tmdb', text: 'Details come from your own keys; some rows are off on this install', severity: 'info' as const };
+	it('an info note alone lights nothing', () => {
+		expect(dotReasons({ ...base, settings: [note] })).toEqual([]);
+	});
+	it('a warning beside a note still lights it, once', () => {
+		expect(dotReasons({ ...base, settings: [note, { ...note, text: 'No backup yet', severity: 'warning' }] })).toHaveLength(1);
 	});
 });

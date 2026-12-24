@@ -1,6 +1,9 @@
 import { cleanDisplayName, shownName } from './profile.ts';
 import { api } from '#lib/core/api.ts';
 import { isLocaleChoice, lang, setLang, type LocaleChoice } from '#lib/core/i18n/i18n.svelte.ts';
+import { asOpensOn, type OpensOn } from '#lib/core/opens-on.ts';
+import { session } from '#lib/core/session.svelte.ts';
+import { rememberLanguage } from '#lib/core/i18n/language-packs.svelte.ts';
 
 // My display name, shared by the settings side menu and the Profile card. Loaded once per visit; saving updates both at once.
 export const profile = $state<{ displayName: string; loaded: boolean }>({ displayName: '', loaded: false });
@@ -31,8 +34,17 @@ export async function saveDisplayName(typed: string): Promise<string> {
 
 /** Shows the app in `choice` now and keeps it on the account ('auto' clears it, so the browser decides). */
 export async function saveLanguage(choice: LocaleChoice): Promise<void> {
+	const was = lang.value;
 	await showIn(choice);
+	// Kept per person on this device: removing the language in use goes back to the one before.
+	if (choice !== 'auto') rememberLanguage(was, session.s.id), rememberLanguage(choice, session.s.id);
 	await api.put('/my/language', { language: choice === 'auto' ? '' : choice });
+}
+
+/** Keeps the page the app opens on, on the account, so every device opens there; answers the saved page. */
+export async function saveOpensOn(p: OpensOn): Promise<OpensOn> {
+	const r = await api.put<{ opens_on?: string }>('/my/opens-on', { opens_on: p });
+	return asOpensOn(r.opens_on);
 }
 
 // Answers kept from before carry titles and synopses in the old language, so they are dropped.

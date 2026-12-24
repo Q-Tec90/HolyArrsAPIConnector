@@ -33,6 +33,12 @@ func (m *Manager) doneRemovable(ctx context.Context, dr domain.Downloader, d dom
 	if readOnlyFor(dr) {
 		return ErrDownloaderReadOnly
 	}
+	return m.doneSettled(ctx, d, c)
+}
+
+// doneSettled refuses while an import places the files, and keeps an
+// imported download's Release from being turned down or searched again.
+func (m *Manager) doneSettled(ctx context.Context, d domain.Download, c *RemoveChoice) error {
 	if running, err := mediafiles.ImportRunning(ctx, m.Store.Read(), d.ID); err != nil {
 		return err
 	} else if running {
@@ -70,6 +76,11 @@ func (m *Manager) doneKeepWhy(ctx context.Context, dr domain.Downloader, d domai
 // removalCheckLater is the removal_pending value for files the person asked
 // to delete that may only go once the Downloader says where they are.
 const removalCheckLater = 2
+
+// removalAfterSeeding is the removal_pending value of a finished torrent
+// whose import was refused: Remove after seeding takes it, with its files,
+// once seeding is done, and the removal retries leave it alone.
+const removalAfterSeeding = 3
 
 // laterKeepWhy runs the keep check for a removal queued with
 // removalCheckLater. ok is false while the Downloader still cannot say.

@@ -22,8 +22,9 @@ import (
 const sourceCaps = `<?xml version="1.0"?><caps><limits max="50"/><searching><search available="yes" supportedParams="q"/>
 <movie-search available="yes" supportedParams="q,imdbid"/></searching><categories><category id="2000"/></categories></caps>`
 
-// fakeProwlarrApps keeps the apps written to it and, on a sync, does what
-// Prowlarr does: writes one site into each app through its arr API.
+// fakeProwlarrApps keeps the apps written to it and does what Prowlarr does:
+// writes one site into each app through its arr API, by itself when the app
+// is added or changed, and on a sync, into an app that does not have it yet.
 type fakeProwlarrApps struct {
 	*httptest.Server
 	mu           sync.Mutex
@@ -51,7 +52,7 @@ func newFakeProwlarrApps(t *testing.T, feedURL string) *fakeProwlarrApps {
 			_ = json.NewEncoder(w).Encode(map[string]any{"appName": "Prowlarr", "version": "2.6.5.5623"})
 		case r.URL.Path == "/api/v1/applications/schema":
 			var out []map[string]any
-			for _, impl := range []string{"Sonarr", "Radarr"} {
+			for _, impl := range []string{"Sonarr", "Radarr", "Lidarr"} {
 				out = append(out, map[string]any{"implementation": impl, "configContract": impl + "Settings", "fields": []any{
 					map[string]any{"name": "prowlarrUrl"}, map[string]any{"name": "baseUrl"}, map[string]any{"name": "apiKey"}, map[string]any{"name": "syncCategories", "value": []any{2000, 5000}}}})
 			}
@@ -68,6 +69,7 @@ func newFakeProwlarrApps(t *testing.T, feedURL string) *fakeProwlarrApps {
 			}
 			a["id"] = len(p.apps) + 1
 			p.apps = append(p.apps, a)
+			p.pushed[appField(a, "baseUrl")] = pushIndexer(t, appField(a, "baseUrl"), appField(a, "apiKey"), appField(a, "prowlarrUrl"))
 			_ = json.NewEncoder(w).Encode(a)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/applications/") && r.Method == http.MethodDelete:
 			id := strings.TrimPrefix(r.URL.Path, "/api/v1/applications/")
@@ -78,12 +80,19 @@ func newFakeProwlarrApps(t *testing.T, feedURL string) *fakeProwlarrApps {
 				}
 			}
 		case strings.HasPrefix(r.URL.Path, "/api/v1/applications/") && r.Method == http.MethodPut:
+			var a map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&a)
+			if base := appField(a, "baseUrl"); p.pushed[base] == 0 {
+				p.pushed[base] = pushIndexer(t, base, appField(a, "apiKey"), appField(a, "prowlarrUrl"))
+			}
 			_, _ = w.Write([]byte("{}"))
 		case r.URL.Path == "/api/v1/command":
 			p.syncs++
 			for _, a := range p.apps {
 				base, key := appField(a, "baseUrl"), appField(a, "apiKey")
-				p.pushed[base] += pushIndexer(t, base, key, appField(a, "prowlarrUrl"))
+				if p.pushed[base] == 0 {
+					p.pushed[base] = pushIndexer(t, base, key, appField(a, "prowlarrUrl"))
+				}
 			}
 			_, _ = w.Write([]byte(`{"id":1}`))
 		default:
@@ -105,8 +114,13 @@ func appField(a map[string]any, name string) string {
 }
 
 // pushIndexer writes one Torznab site into an app the way Prowlarr's sync does.
+// Lidarr answers under /api/v1 and takes music categories; the other two /api/v3.
 func pushIndexer(t *testing.T, base, key, feedURL string) int {
-	req, _ := http.NewRequest("GET", base+"/api/v3/indexer/schema", nil)
+	api, cats := "/api/v3", []any{2000, 5000}
+	if strings.HasSuffix(base, "/lidarr") {
+		api, cats = "/api/v1", []any{3000}
+	}
+	req, _ := http.NewRequest("GET", base+api+"/indexer/schema", nil)
 	req.Header.Set("X-Api-Key", key)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != 200 {
@@ -120,10 +134,10 @@ func pushIndexer(t *testing.T, base, key, feedURL string) int {
 		if tm["implementation"] != "Torznab" {
 			continue
 		}
-		body := fillIndexer(t, tm, "Lab Tracker (Prowlarr)", feedURL+"/1/", map[string]any{"categories": []any{2000, 5000}})
+		body := fillIndexer(t, tm, "Lab Tracker (Prowlarr)", feedURL+"/1/", map[string]any{"categories": cats})
 		body["priority"], body["enableRss"], body["tags"] = 25, true, []any{}
 		b, _ := json.Marshal(body)
-		req, _ := http.NewRequest("POST", base+"/api/v3/indexer", bytes.NewReader(b))
+		req, _ := http.NewRequest("POST", base+api+"/indexer", bytes.NewReader(b))
 		req.Header.Set("X-Api-Key", key)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
@@ -207,21 +221,22 @@ func TestBridgeProwlarrConnectUsesTheOldAppSync(t *testing.T) {
 	// The setup session inside its hour connects with no fresh password proof.
 	exec("UPDATE sessions SET created_at = ? WHERE family LIKE 'setup.%'", database.FormatTime(time.Now().Add(-50*time.Minute)))
 	// Connect: the arr API turns on, a key is made per side, HolyArrs is
-	// added to Prowlarr on both sides, and Prowlarr's sync writes the Sources.
+	// added to Prowlarr on each side, and Prowlarr writes the Sources. No sync
+	// is asked for on top: two runs at once write each site twice.
 	st, out = f.session("POST", "/api/v1/bridges", body)
 	if st != 201 {
 		t.Fatalf("connect %d %s", st, out)
 	}
 	var v sources.BridgeView
 	_ = json.Unmarshal([]byte(out), &v)
-	if v.Kind != "prowlarr" || v.Sources != 2 || v.CallbackURL != f.srv.URL || v.LastError != "" {
+	if v.Kind != "prowlarr" || v.Sources != 1 || v.CallbackURL != f.srv.URL || v.LastError != "" {
 		t.Fatalf("view %+v", v)
 	}
 	if st, body := f.session("GET", "/api/v1/settings/old-app-api", ""); st != 200 || !strings.Contains(body, `"enabled":true`) {
 		t.Fatalf("arr API not on: %s", body)
 	}
 	p.mu.Lock()
-	if len(p.apps) != 2 || p.syncs != 1 || p.pushed[f.srv.URL+"/sonarr"] != 1 || p.pushed[f.srv.URL+"/radarr"] != 1 {
+	if len(p.apps) != 3 || p.syncs != 0 || p.pushed[f.srv.URL+"/sonarr"] != 1 || p.pushed[f.srv.URL+"/radarr"] != 1 || p.pushed[f.srv.URL+"/lidarr"] != 1 {
 		t.Fatalf("prowlarr apps %d syncs %d pushed %v", len(p.apps), p.syncs, p.pushed)
 	}
 	for _, a := range p.apps {
@@ -234,9 +249,20 @@ func TestBridgeProwlarrConnectUsesTheOldAppSync(t *testing.T) {
 	if st, out := f.session("POST", "/api/v1/bridges", body); st != 409 || !strings.Contains(out, `"need":"keys"`) {
 		t.Fatalf("second connect %d %s", st, out)
 	}
+	// Prowlarr has the apps already: changing them makes it fill them, and
+	// no sync is asked for on top.
+	again := strings.Replace(body, "{", `{"new_keys":true,`, 1)
+	if st, out := f.session("POST", "/api/v1/bridges", again); st != 201 {
+		t.Fatalf("connect again %d %s", st, out)
+	}
+	p.mu.Lock()
+	if len(p.apps) != 3 || p.syncs != 0 {
+		t.Fatalf("connect again: apps %d syncs %d", len(p.apps), p.syncs)
+	}
+	p.mu.Unlock()
 	// Disconnect: HolyArrs leaves Prowlarr's apps, and the Sources Prowlarr
 	// wrote go here (Prowlarr does not remove them when an app goes).
-	if st, out := f.session("DELETE", fmt.Sprintf("/api/v1/bridges/%d", v.ID), ""); st != 200 || !strings.Contains(out, `"sources":2`) {
+	if st, out := f.session("DELETE", fmt.Sprintf("/api/v1/bridges/%d", v.ID), ""); st != 200 || !strings.Contains(out, `"sources":1`) {
 		t.Fatalf("delete %d %s", st, out)
 	}
 	p.mu.Lock()

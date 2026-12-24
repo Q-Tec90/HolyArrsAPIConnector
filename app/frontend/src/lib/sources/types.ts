@@ -13,6 +13,8 @@ export interface SearchSettings {
 	refuse_early_releases: boolean;
 	early_release_grace_hours: number;
 	refuse_tiny_releases: boolean;
+	turn_down_wrong_audio: boolean;
+	name_shows_audio: boolean;
 	import_min_video_mb: number;
 	import_min_track_kb: number;
 	import_size_floors: boolean;
@@ -40,6 +42,9 @@ export interface SourceLimits {
 	window_seconds?: number;
 	gap_ms?: number;
 	timeout_ms?: number;
+	freeleech_only?: boolean;
+	// seed_goal: when a torrent from this Source has seeded enough; missing uses the Downloader's goal.
+	seed_goal?: { ratio?: number; minutes?: number; pack_minutes?: number };
 }
 
 export interface SourceSummary {
@@ -48,6 +53,9 @@ export interface SourceSummary {
 	calls_24h: number;
 	failures_24h: number;
 	avg_ms_24h: number;
+	last_result?: string | null;
+	last_grab?: string | null;
+	grabs_30d?: number;
 }
 
 export interface SourceView {
@@ -69,11 +77,15 @@ export interface SourceView {
 	min_seeders: number | null;
 	limits: SourceLimits;
 	tags?: string[];
+	// only_if_empty: asked for movies and shows only when the others find nothing.
+	only_if_empty?: boolean;
 	// multi_languages: language codes a MULTi release carries on this Source.
 	multi_languages?: string[];
 	// no_language_languages: language codes a release here carries when its name shows none.
 	no_language_languages?: string[];
 	downloader_id?: number;
+	// via: the app that made this Source (a Jackett bridge or Prowlarr's sync); absent when added here.
+	via?: 'jackett' | 'prowlarr';
 	state: string;
 	health: SourceHealth;
 	priority: number;

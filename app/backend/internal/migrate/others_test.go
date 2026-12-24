@@ -23,7 +23,7 @@ func TestLidarrAPIAndBackup(t *testing.T) {
 		"/api/v1/rootfolder":      []any{map[string]any{"id": 1, "name": "Music", "path": "/music", "defaultQualityProfileId": 1, "defaultMonitorOption": "all"}},
 		"/api/v1/qualityprofile":  []any{map[string]any{"id": 1, "name": "Lossless", "cutoff": 6, "items": []any{map[string]any{"quality": map[string]any{"id": 6, "name": "FLAC"}, "allowed": true}}}},
 		"/api/v1/metadataprofile": []any{map[string]any{"id": 2, "name": "Standard", "primaryAlbumTypes": []any{map[string]any{"name": "Album", "allowed": true, "apiKey": "S3CR3T_PROFILE"}}, "secondaryAlbumTypes": []any{map[string]any{"name": "Live", "allowed": true}}, "releaseStatuses": []any{map[string]any{"name": "Official", "allowed": true}}}},
-		"/api/v1/album": []any{map[string]any{"id": 8, "artistId": 3, "foreignAlbumId": "11111111-1111-1111-1111-111111111111", "monitored": false,
+		"/api/v1/album": []any{map[string]any{"id": 8, "artistId": 3, "foreignAlbumId": "11111111-1111-1111-1111-111111111111", "title": "Discovery", "monitored": false,
 			"releases": []any{map[string]any{"foreignReleaseId": "22222222-2222-2222-2222-222222222222", "monitored": true}}}},
 		"/api/v1/indexer": []any{map[string]any{"id": 1, "name": "Headphones", "implementation": "Headphones", "enableRss": true, "fields": []any{map[string]any{"name": "username", "value": "me"}, map[string]any{"name": "password", "value": "********", "privacy": "password"}}}},
 	})
@@ -32,7 +32,7 @@ func TestLidarrAPIAndBackup(t *testing.T) {
 	if dp.Kind != "artist" || dp.IDs["musicbrainz"] != "056e4f3e-d505-4dad-8ec1-d04f521cbb56" || dp.Profile != "Lossless" || dp.Extra["new_albums"] != "all" || dp.Extra["metadata_profile_id"] != int64(2) {
 		t.Fatalf("artist %+v", dp)
 	}
-	if len(dp.MusicAlbums) != 1 || dp.MusicAlbums[0].Monitored || dp.MusicAlbums[0].WatchedEdition != "22222222-2222-2222-2222-222222222222" {
+	if len(dp.MusicAlbums) != 1 || dp.MusicAlbums[0].Monitored || dp.MusicAlbums[0].WatchedEdition != "22222222-2222-2222-2222-222222222222" || dp.MusicAlbums[0].Name != "Discovery" {
 		t.Fatalf("artist albums %+v", dp.MusicAlbums)
 	}
 	if p, _ := musicPolicy(s, dp); p == nil || !slices.Equal(p.AlbumTypes, []string{"album"}) || !slices.Equal(p.SecondaryTypes, []string{"live"}) || !slices.Equal(p.ReleaseStatuses, []string{"official"}) {
@@ -138,7 +138,9 @@ func TestBazarr(t *testing.T) {
 		"/api/system/languages": []any{map[string]any{"name": "English", "code2": "en", "code3": "eng", "enabled": true},
 			map[string]any{"name": "French", "code2": "fr", "code3": "fra", "enabled": false}, map[string]any{"name": "Dutch", "code2": "nl", "code3": "nld", "enabled": true}},
 		"/api/system/languages/profiles": []any{map[string]any{"profileId": 1, "name": "English", "cutoff": 1, "tag": "en",
-			"items": []any{map[string]any{"id": 1, "language": "en", "forced": "False", "hi": "True", "audio_exclude": "False"}}}},
+			"items": []any{map[string]any{"id": 1, "language": "en", "forced": "False", "hi": "True", "audio_exclude": "False"},
+				map[string]any{"id": 2, "language": "fr", "forced": "False", "hi": "False", "audio_exclude": "True"},
+				map[string]any{"id": 3, "language": "nl", "forced": "True", "hi": "False", "audio_only_include": "True"}}}},
 		"/api/system/settings": settings,
 	})
 	s := read(t, api(Bazarr, srv.URL, key))
@@ -146,6 +148,9 @@ func TestBazarr(t *testing.T) {
 	if s.Version != "1.5.3" || !slices.Equal(sub.Languages, []string{"en", "nl"}) || len(sub.Profiles) != 1 || sub.Profiles[0].Cutoff != "en" ||
 		!sub.Profiles[0].Languages[0].HI || sub.Profiles[0].Languages[0].Forced || sub.Defaults["serie_default_profile"] != int64(1) {
 		t.Fatalf("bazarr %+v", sub)
+	}
+	if w := profileWants(sub.Profiles[0]); len(w) != 3 || w[0].Audio != "" || w[1].Audio != "missing" || w[2].Audio != "present" {
+		t.Fatalf("audio conditions %+v", w)
 	}
 	if len(sub.Providers) != 2 || sub.Providers[0].Name != "opensubtitlescom" || sub.Providers[0].Settings["username"] != "bob" ||
 		!hasReentry(s, `subtitle site "opensubtitlescom": password`) || sub.Providers[1].Settings["verify_ssl"] != true {

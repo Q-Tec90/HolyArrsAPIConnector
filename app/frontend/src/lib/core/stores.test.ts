@@ -3,7 +3,7 @@ import { createLive, type SourceFactory } from './live.svelte.ts';
 import { createToasts } from './toasts.svelte.ts';
 import { createSession } from './session.svelte.ts';
 import { createViews } from './views.svelte.ts';
-import { createClient } from './api.ts';
+import { ApiError, createClient } from './api.ts';
 import { watchedNow } from '../mediafiles/watched.svelte.ts';
 import { watchedIndex } from '../mediafiles/watched.ts';
 
@@ -106,6 +106,21 @@ describe('toasts', () => {
 		expect(t.counts.waiting).toBe(1);
 		vi.advanceTimersByTime(5001);
 		expect(t.list.map((x) => x.text)).toEqual(['c']);
+	});
+
+	it('keeps the page a toast opens, on screen and in the alerts list', () => {
+		const t = createToasts(1000);
+		t.push('Searching for Copper Valley', 'info', { body: 'S01E02 · Flood', href: '/library/7?season=1' });
+		t.record('Copper Valley added', 'ok', { href: '/library/7' });
+		expect(t.list[0].href).toBe('/library/7?season=1');
+		expect(t.past.map((p) => p.href)).toEqual(['/library/7', '/library/7?season=1']);
+	});
+
+	it('does not merge the same words about two titles', () => {
+		const t = createToasts(1000);
+		t.push('Searching for a Release', 'info', { href: '/library/1' });
+		t.push('Searching for a Release', 'info', { href: '/library/2' });
+		expect(t.list.map((x) => x.href)).toEqual(['/library/1', '/library/2']);
 	});
 
 	it('refreshes the same message instead of stacking it', () => {
@@ -228,6 +243,44 @@ describe('session', () => {
 		expect(await s.load()).toBe('signed_in');
 		expect(s.s.name).toBe('luis');
 		expect(c.csrf()).toBe('abc');
+	});
+
+	it('says the cookie was lost when a sign-in is accepted but the next call is signed out (#1350)', async () => {
+		const routes = { 'GET /auth/me': json(401, { error: 'sign in first' }), 'GET /auth/state': json(200, {}) };
+		for (const [key, call] of [
+			['POST /auth/login', (s: ReturnType<typeof createSession>) => s.login('luis', 'pw')],
+			['POST /auth/login/two-factor', (s: ReturnType<typeof createSession>) => s.loginCode('t', '123456')]
+		] as const) {
+			const s = createSession(server({ ...routes, [key]: json(200, { csrf: 'abc', name: 'luis' }) }));
+			const err = await call(s).catch((e: unknown) => e);
+			expect(err).toBeInstanceOf(ApiError);
+			expect((err as ApiError).message).toContain('proxy');
+			expect(s.s.state).toBe('signed_out');
+		}
+		// A wrong password still says so; only an accepted sign-in gets the cookie hint.
+		const wrong = createSession(server({ ...routes, 'POST /auth/login': json(401, { error: 'wrong name or password' }) }));
+		expect(((await wrong.login('luis', 'x').catch((e: unknown) => e)) as ApiError).message).toBe('wrong name or password');
+		// A /auth/me that fails for another reason keeps its own message.
+		const down = createSession(server({ 'POST /auth/login': json(200, { csrf: 'abc' }), 'GET /auth/me': json(500, { error: 'database is busy' }), 'GET /auth/state': json(200, {}) }));
+		expect(((await down.login('luis', 'pw').catch((e: unknown) => e)) as ApiError).message).toBe('database is busy');
+	});
+
+	it('hides the Finish setup card at once when the owner presses X', async () => {
+		let hidden = 0;
+		const c = server({
+			'GET /auth/me': json(200, { name: 'luis', via: 'session', csrf: 'abc', role: 'owner', setup_skipped: true }),
+			'POST /auth/setup/hide-card': () => {
+				hidden++;
+				return new Response(null, { status: 204 });
+			}
+		});
+		const s = createSession(c);
+		await s.load();
+		expect(s.s.setupSkipped).toBe(true);
+		const done = s.hideSetupCard();
+		expect(s.s.setupSkipped).toBe(false);
+		await done;
+		expect(hidden).toBe(1);
 	});
 
 	it('knows the server runs in safe mode, signed in or out', async () => {
@@ -472,6 +525,30 @@ describe('session', () => {
 		expect(s.s.name).toBe('ana');
 		expect(s.s.authMethod).toBe('oidc');
 		expect(c.csrf()).toBe('oidc-csrf');
+	});
+
+	it('asks for proof at the address the provider answers at, and comes back to the page it was asked on there', async () => {
+		const assign = vi.fn();
+		vi.stubGlobal('window', { location: { assign } });
+		vi.stubGlobal('sessionStorage', { setItem: vi.fn() });
+		try {
+			const answers = [{ 'POST /auth/oidc/start': json(200, { continue_at: 'https://media.example.test/login?sso=start&fresh=1' }) }, { 'POST /auth/oidc/start': json(200, { auth_url: 'https://id.example.test/authorize' }) }];
+			const me = { 'GET /auth/me': json(200, { name: 'ana', via: 'session', csrf: 'c', auth_method: 'oidc' }) };
+			const goto = vi.fn();
+			let s = createSession(server({ ...me, ...answers[0] }));
+			await s.load();
+			await s.signInAgain('/settings/users?x=1', goto, (p) => p);
+			expect(assign).toHaveBeenLastCalledWith('https://media.example.test/login?sso=start&fresh=1&next=%2Fsettings%2Fusers%3Fx%3D1');
+			expect(sessionStorage.setItem).not.toHaveBeenCalled();
+			s = createSession(server({ ...me, ...answers[1] }));
+			await s.load();
+			await s.signInAgain('/settings/users', goto, (p) => p);
+			expect(assign).toHaveBeenLastCalledWith('https://id.example.test/authorize');
+			expect(sessionStorage.setItem).toHaveBeenCalledWith('holyarrs-sso-next', '/settings/users');
+			expect(goto).not.toHaveBeenCalled();
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 
 	it('does not let a stale initial load overwrite a finished OIDC sign-in', async () => {

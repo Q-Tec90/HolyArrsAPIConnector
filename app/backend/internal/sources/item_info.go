@@ -9,6 +9,45 @@ import (
 // stored Release, so the search screens can open it.
 const infoURLKey = "info_url"
 
+// fileCountKey keeps how many files a Source says a torrent holds with a
+// stored Release.
+const fileCountKey = "file_count"
+
+// freeleechKey marks a stored torrent Release its Source called freeleech.
+const freeleechKey = "freeleech"
+
+// doubleUploadKey marks a stored torrent Release its Source gives double upload credit for.
+const doubleUploadKey = "double_upload"
+
+// runtimeKey marks a stored Release with how long everything in it runs, in minutes.
+const runtimeKey = "runtime_minutes"
+
+// estimatedBitrate is the whole Release's average in bits per second, from its
+// size and runtime; 0 when either is not known.
+func estimatedBitrate(size int64, parsed map[string]any) int64 {
+	var minutes float64
+	switch m := parsed[runtimeKey].(type) {
+	case int:
+		minutes = float64(m)
+	case float64:
+		minutes = m
+	}
+	if size <= 0 || minutes <= 0 {
+		return 0
+	}
+	return int64(float64(size) * 8 / (minutes * 60))
+}
+
+// storedFileCount reads back the count kept with a Release: 0 when the Source
+// gave none. Usenet counts are not files on disk, so only torrents keep one.
+func storedFileCount(parsed map[string]any) int {
+	n, _ := parsed[fileCountKey].(float64)
+	if n < 1 {
+		return 0
+	}
+	return int(n)
+}
+
 // webLink returns s when it is an http or https address with a host, and ""
 // for anything else, so no script or data link reaches a screen.
 func webLink(s string) string {

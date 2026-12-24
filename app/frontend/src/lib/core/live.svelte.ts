@@ -1,7 +1,8 @@
 // Server event stream with reconnect, resync and one stream shared across tabs.
 
 import { to } from './paths.ts';
-import { api } from './api.ts';
+import { api, ApiError } from './api.ts';
+import { session } from './session.svelte.ts';
 import { backoff } from './loader.ts';
 
 export type LiveState = 'off' | 'connecting' | 'live' | 'reconnecting';
@@ -34,6 +35,11 @@ type Relay =
 
 // Only one tab holds this lock and owns the stream; the others get events relayed.
 const LOCK = 'holyarrs-live';
+
+// Sent every second or two while something downloads.
+const PROGRESS = new Set(['dl', 'download']);
+// Pages fetched ahead of a click. Download progress changes nothing in them, so it leaves them alone.
+const AHEAD = ['/metadata/', '/titles/lookup', '/shows/lookup', '/explore/']; // API path
 
 // Builds a stream; the factory and shared parts can be swapped so tests can fake them.
 export function createLive(factory: SourceFactory = (u) => new EventSource(u) as unknown as SourceLike, shared?: Shared) {
@@ -74,7 +80,7 @@ export function createLive(factory: SourceFactory = (u) => new EventSource(u) as
 		}
 		if (typeof msg.topic !== 'string') return;
 		status.last = Date.now();
-		api.forget();
+		api.forget(PROGRESS.has(msg.topic) ? AHEAD : undefined);
 		emit(msg.topic, msg.data);
 	}
 
@@ -186,6 +192,27 @@ export function createLive(factory: SourceFactory = (u) => new EventSource(u) as
 		if (!hidden()) lead();
 	}
 
+	// EventSource hides the status, so an ended session looks like a dropped line. On each
+	// error ask the server who we are (one ask at a time); a 401 stops retrying and signs out.
+	let checking = false;
+	async function checkSession() {
+		if (checking) return;
+		checking = true;
+		try {
+			await api.get('/auth/me');
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 401) {
+				clearTimeout(retry);
+				src?.close();
+				src = null;
+				setState('off');
+				session.lost();
+			}
+		} finally {
+			checking = false;
+		}
+	}
+
 	function open(again = false) {
 		if (src) return;
 		if (!again) setState('connecting');
@@ -226,6 +253,7 @@ export function createLive(factory: SourceFactory = (u) => new EventSource(u) as
 			retry = setTimeout(() => {
 				if ((quiet ? status.state === 'live' : status.state === 'reconnecting') && (!shared || status.leader)) open(true);
 			}, quiet ? 0 : backoff(tries));
+			void checkSession();
 			tries++;
 		};
 		src.onmessage = (e: MessageEvent) => {

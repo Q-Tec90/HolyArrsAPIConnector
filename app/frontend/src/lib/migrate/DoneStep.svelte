@@ -42,7 +42,7 @@
 	const undoFailed = $derived(move.undo_state === 'failed' && !undone);
 	const lines = $derived(rep?.lines ?? []);
 	const detail = $derived(progressWords(note));
-	const plainNext = $derived(!rep || !!rep.undo || rep.lines.length === 0);
+	const plainNext = $derived(!rep || !!rep.undo || (rep.lines ?? []).length === 0);
 	const noFolder = $derived(noFolderCount(lines));
 	const seasons = $derived(seasonsShows(lines));
 	const look = $derived(doneLook(counts.failed ?? 0, seasons.length));
@@ -78,7 +78,7 @@
 	{#if plainNext || renameNext || noFolder > 0 || openChoices > 0 || (counts.failed ?? 0) > 0 || seasons.length > 0}
 	<SettingsCard id="move-todo" title={t('migrate.needsYou')}>
 		{#if plainNext}
-			{#each rep.next as n (n)}
+			{#each rep.next ?? [] as n (n)}
 				<div class="srow"><p class="txt">{serverWords(n)}</p></div>
 			{/each}
 		{:else}
@@ -128,12 +128,12 @@
 	.when { grid-column: 1 / -1; padding-top: 6px; }
 	p.txt { margin: 0; grid-column: 1 / -1; font: var(--t-callout); }
 	.cards { display: grid; gap: 10px; }
-	.box { margin: 0; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); }
+	.box { margin: 0; border-radius: var(--r-panel); background: var(--surface-2); border: 1px solid var(--line); }
 	.card1 { display: flex; align-items: center; gap: 12px; padding: 14px 16px; }
 	.txt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; font: var(--t-callout); color: var(--text); }
 	.sub { color: var(--text-muted); font: var(--t-footnote); }
 	.quiet { flex: none; border: 0; padding: 4px 0; background: none; color: var(--text-muted); font: 500 13px/1.2 var(--font-ui); cursor: pointer; text-decoration: none; }
 	.quiet:hover { color: var(--text); }
-	.quiet:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 6px; }
+	.quiet:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--r-sm); }
 	@media (pointer: coarse) { .quiet { min-height: 44px; padding: 0 8px; margin: 0 -8px; display: inline-flex; align-items: center; } }
 </style>

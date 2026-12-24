@@ -9,13 +9,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/doctor"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/secrets"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
 )
 
 var (
@@ -27,10 +30,12 @@ var (
 	ErrDelugeLabel = errors.New("Deluge labels use only lowercase letters, digits, _ - and .")
 	ErrAria2Folder = errors.New("aria2 keeps each category in a folder, so the category must be a plain folder name")
 	ErrPriority    = errors.New("priority must be 1 to 50 (1 is used first)")
-	ErrPathMap     = errors.New("each path map needs both paths, each starting with / or a drive letter")
+	ErrPathMap     = errors.New("each path map needs both paths, each starting with /, a drive letter or \\\\server\\share")
 	ErrUsername    = errors.New("the sign-in name must be at most 100 characters")
 	ErrKeyNeed     = errors.New("SABnzbd needs its API key (SABnzbd: Config > General)")
-	ErrQbitKey     = errors.New("qBittorrent needs an API key (qBittorrent 5.2 or newer: Options > Web UI > API key) or a user name and password")
+	ErrQbitKey     = errors.New("switching qBittorrent between an API key and a user name needs the new key or password typed, so a password is never sent as a key")
+	ErrQbitPass    = errors.New("a qBittorrent user name needs its password; leave both empty when qBittorrent lets HolyArrs in without signing in")
+	ErrBuiltInKey  = errors.New("HolyArrs Built-in needs the engine token (HOLYARRS_ENGINE_TOKEN)")
 	ErrKeyAgain    = errors.New("the address changed to another host; type the key or password again so it is never sent to a new host by itself")
 	ErrNoVault     = errors.New("keys cannot be stored: the secrets vault is not open")
 	// ErrAfterImportCategory means a category after import was asked of a
@@ -63,9 +68,18 @@ type Input struct {
 	// AfterSeeding: left out, the choice stays as it is.
 	AfterSeeding *SeedingChoice `json:"after_seeding"`
 	// CategoryAfterImport: "" clears it; qBittorrent only.
-	CategoryAfterImport *string `json:"category_after_import"`
+	CategoryAfterImport       *string `json:"category_after_import"`
+	AfterImportPerType        *bool   `json:"after_import_per_type"`
+	CategoryAfterImportMovies *string `json:"category_after_import_movies"`
+	CategoryAfterImportShows  *string `json:"category_after_import_shows"`
+	CategoryAfterImportMusic  *string `json:"category_after_import_music"`
+	// CategoryAfterReplace: "" clears it; qBittorrent only.
+	CategoryAfterReplace *string `json:"category_after_replace"`
 	// OwnOnly: show and change only HolyArrs's own items.
 	OwnOnly *bool `json:"own_only"`
+	// Protocol is the download type of a "plugin" Downloader, one its
+	// plugin declares; other kinds ignore it.
+	Protocol string `json:"protocol"`
 }
 
 // HealthView is the stored health of a Downloader as shown to users.
@@ -83,11 +97,21 @@ func Add(ctx context.Context, s *database.Store, v *secrets.Vault, in Input, by 
 	if err := fill(in, &d, true); err != nil {
 		return d, err
 	}
+	// A key is trimmed, a password never is: only these two adapters keep a key here.
+	if d.Adapter == "sabnzbd" || d.Adapter == "aria2" {
+		in.Secret = strings.TrimSpace(in.Secret)
+	}
 	if d.Adapter == "sabnzbd" && in.Secret == "" {
 		return d, ErrKeyNeed
 	}
-	if d.Adapter == "qbittorrent" && in.Secret == "" {
-		return d, ErrQbitKey
+	// qBittorrent needs no key or password when it trusts HolyArrs' address
+	// (Bypass authentication for whitelisted subnets or localhost); the
+	// engine then sends none, and Health says so if the client does ask.
+	if d.Adapter == "qbittorrent" && d.Username != "" && in.Secret == "" {
+		return d, ErrQbitPass
+	}
+	if isBuiltInAdapter(d.Adapter) && in.Secret == "" {
+		return d, ErrBuiltInKey
 	}
 	err := s.Write(ctx, func(tx *sql.Tx) error {
 		if err := nameUsed(tx, d.Name, 0); err != nil {
@@ -107,6 +131,9 @@ func Add(ctx context.Context, s *database.Store, v *secrets.Vault, in Input, by 
 		}
 		return nil
 	})
+	if err == nil {
+		importer.NoteLinkPairs([]domain.Downloader{d})
+	}
 	return d, err
 }
 
@@ -130,6 +157,9 @@ func Change(ctx context.Context, s *database.Store, v *secrets.Vault, id int64, 
 		if err := fill(in, &d, false); err != nil {
 			return err
 		}
+		if d.Adapter == "sabnzbd" || d.Adapter == "aria2" {
+			in.Secret = strings.TrimSpace(in.Secret)
+		}
 		if hostOf(d.URL) != oldHost || !sameCategory(strings.Join(mainCategories(d), "/"), oldCat) {
 			n, err := activeCount(tx, id)
 			if err != nil {
@@ -146,14 +176,20 @@ func Change(ctx context.Context, s *database.Store, v *secrets.Vault, id int64, 
 			if d.Adapter == "sabnzbd" && in.Secret == "" {
 				return ErrKeyNeed
 			}
-			if d.Adapter == "qbittorrent" && in.Secret == "" {
-				return ErrQbitKey
+			if isBuiltInAdapter(d.Adapter) && in.Secret == "" {
+				return ErrBuiltInKey
 			}
 			if err := dropSecret(tx, &d); err != nil {
 				return err
 			}
 		}
-		if d.Adapter == "qbittorrent" && (d.Username != "") != oldLogin && in.Secret == "" {
+		// A user name needs its password, also when none was stored before.
+		if d.Adapter == "qbittorrent" && d.Username != "" && d.SecretRef == nil && in.Secret == "" {
+			return ErrQbitPass
+		}
+		// Switching between key and user name keeps no stored secret, so a
+		// password is never sent as a key; clearing it means no sign-in.
+		if d.Adapter == "qbittorrent" && (d.Username != "") != oldLogin && in.Secret == "" && !in.ClearSecret {
 			return ErrQbitKey
 		}
 		if hostOf(d.URL) != oldHost && d.SecretRef != nil && in.Secret == "" {
@@ -168,6 +204,9 @@ func Change(ctx context.Context, s *database.Store, v *secrets.Vault, id int64, 
 		}
 		return database.Update(tx, "downloaders", &d, by)
 	})
+	if err == nil {
+		importer.NoteLinkPairs([]domain.Downloader{d})
+	}
 	return d, err
 }
 
@@ -206,7 +245,24 @@ func Remove(ctx context.Context, s *database.Store, id int64, by domain.Actor) e
 		}
 		d.Removed, d.State = true, "disabled"
 		d.Name = d.Name + " (removed " + strconv.FormatInt(id, 10) + ")"
-		return database.Update(tx, "downloaders", &d, by)
+		if err := database.Update(tx, "downloaders", &d, by); err != nil {
+			return err
+		}
+		// A failed or vanished download has nothing left to change in a removed
+		// Downloader and no button could end it, so it is closed with it. A download
+		// that failed for dangerous files keeps its reason: Sources still blocks it by that.
+		// Slots that already left those downloads behind let them go, whatever
+		// reason the closed row keeps.
+		if _, err := tx.Exec(`UPDATE slots SET active_download_id = NULL
+			WHERE state NOT IN ('downloading', 'stalled', 'importing', 'needs_a_decision')
+			AND active_download_id IN (SELECT id FROM downloads WHERE downloader_id = ? AND state IN ('failed', 'vanished'))`, id); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE downloads SET state = 'cleaned', cleaned_at = ?, updated_at = ?,
+			state_reason = CASE WHEN state_reason LIKE 'dangerous files%' THEN state_reason ELSE ? END
+			WHERE downloader_id = ? AND state IN ('failed', 'vanished')`,
+			database.FormatTime(time.Now()), database.FormatTime(time.Now()), DownloaderRemovedReason, id)
+		return err
 	})
 }
 
@@ -259,6 +315,16 @@ func HealthOf(d domain.Downloader, now time.Time) HealthView {
 	return HealthView{"working", "Working", "", ""}
 }
 
+// StalledHealth turns a Working health into Stalled while d's Downloads
+// stalled and nothing on it moved since (StalledDownloaders); until is when
+// that wait ends. Any other health says more and is kept.
+func StalledHealth(h HealthView, until time.Time) HealthView {
+	if h.State != "working" || until.IsZero() {
+		return h
+	}
+	return HealthView{"stalled", "Stalled", "Downloads on it stalled and nothing on it has moved since. Until " + until.UTC().Format("15:04 UTC") + ", HolyArrs tries other Downloaders first, or holds new downloads if there is none.", ""}
+}
+
 func hostOf(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -268,7 +334,7 @@ func hostOf(raw string) string {
 }
 
 func absPath(p string) bool {
-	return strings.HasPrefix(p, "/") || len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\\`) || len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
 }
 
 func fill(in Input, d *domain.Downloader, isNew bool) error {
@@ -278,15 +344,25 @@ func fill(in Input, d *domain.Downloader, isNew bool) error {
 	}
 	d.Name = name
 	if isNew || in.Adapter != "" {
-		switch in.Adapter {
-		case "qbittorrent", "transmission", "deluge", "rtorrent", "aria2":
-			d.Protocol = "torrent"
-		case "sabnzbd", "nzbget", "plugin-usenet":
-			d.Protocol = "usenet"
-		case "plugin-torrent":
-			d.Protocol = "torrent"
-		default:
-			return ErrAdapter
+		if protocol, ok := builtInProtocol(in.Adapter); ok {
+			d.Protocol = protocol
+		} else {
+			switch in.Adapter {
+			case "qbittorrent", "transmission", "deluge", "rtorrent", "aria2":
+				d.Protocol = "torrent"
+			case "sabnzbd", "nzbget", "plugin-usenet":
+				d.Protocol = "usenet"
+			case "plugin-torrent":
+				d.Protocol = "torrent"
+			case "plugin":
+				if isNew {
+					d.Protocol = in.Protocol
+				} else if in.Protocol != "" && in.Protocol != d.Protocol {
+					return ErrAdapter
+				}
+			default:
+				return ErrAdapter
+			}
 		}
 		if !isNew && in.Adapter != d.Adapter {
 			return ErrAdapter
@@ -298,10 +374,16 @@ func fill(in Input, d *domain.Downloader, isNew bool) error {
 			return ErrURL
 		}
 		d.URL = raw
+		if id, _ := PluginID(d.URL); d.Adapter == "plugin" && !sources.PluginTypeOK(id, d.Protocol) {
+			return ErrAdapter
+		}
 	} else if raw != "" || isNew {
 		u, err := url.Parse(raw)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
 			return ErrURL
+		}
+		if err := outbound.HostErr(u.Host, ErrURL); err != nil {
+			return err
 		}
 		d.URL = strings.TrimRight(raw, "/")
 	}
@@ -383,6 +465,37 @@ func fill(in Input, d *domain.Downloader, isNew bool) error {
 		}
 		d.CategoryAfterImport = c
 	}
+	if in.AfterImportPerType != nil {
+		d.AfterImportPerType = *in.AfterImportPerType
+	}
+	if in.CategoryAfterImportMovies != nil {
+		c, err := checkCategory(*in.CategoryAfterImportMovies, d.Adapter)
+		if err != nil {
+			return err
+		}
+		d.CategoryAfterImportMovies = c
+	}
+	if in.CategoryAfterImportShows != nil {
+		c, err := checkCategory(*in.CategoryAfterImportShows, d.Adapter)
+		if err != nil {
+			return err
+		}
+		d.CategoryAfterImportShows = c
+	}
+	if in.CategoryAfterImportMusic != nil {
+		c, err := checkCategory(*in.CategoryAfterImportMusic, d.Adapter)
+		if err != nil {
+			return err
+		}
+		d.CategoryAfterImportMusic = c
+	}
+	if in.CategoryAfterReplace != nil {
+		c, err := checkCategory(*in.CategoryAfterReplace, d.Adapter)
+		if err != nil {
+			return err
+		}
+		d.CategoryAfterReplace = c
+	}
 	if err := checkAfterImport(*d); err != nil {
 		return err
 	}
@@ -456,14 +569,19 @@ func checkCategory(raw, adapter string) (string, error) {
 // checkAfterImport refuses a category after import on anything but
 // qBittorrent, and one that is a main category.
 func checkAfterImport(d domain.Downloader) error {
-	if d.CategoryAfterImport == "" {
-		return nil
+	for _, c := range []string{d.CategoryAfterImport, d.CategoryAfterImportMovies, d.CategoryAfterImportShows, d.CategoryAfterImportMusic, d.CategoryAfterReplace} {
+		if c == "" {
+			continue
+		}
+		if d.Adapter != "qbittorrent" {
+			return ErrAfterImportCategory
+		}
+		if hasCategory(mainCategories(d), c) {
+			return ErrAfterImportSame
+		}
 	}
-	if d.Adapter != "qbittorrent" {
+	if d.AfterImportPerType && d.Adapter != "qbittorrent" {
 		return ErrAfterImportCategory
-	}
-	if hasCategory(mainCategories(d), d.CategoryAfterImport) {
-		return ErrAfterImportSame
 	}
 	return nil
 }
@@ -471,5 +589,7 @@ func checkAfterImport(d domain.Downloader) error {
 // mainCategories are the categories new items go to, without the one after import.
 func mainCategories(d domain.Downloader) []string {
 	d.CategoryAfterImport = ""
+	d.CategoryAfterImportMovies, d.CategoryAfterImportShows, d.CategoryAfterImportMusic = "", "", ""
+	d.CategoryAfterReplace = ""
 	return d.Categories()
 }

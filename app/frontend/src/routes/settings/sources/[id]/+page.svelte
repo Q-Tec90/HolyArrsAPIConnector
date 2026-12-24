@@ -9,7 +9,10 @@
 	import TestTag from '#lib/ui/TestTag.svelte';
 	import ConnectHelp from '#lib/ui/ConnectHelp.svelte';
 	import { barHeight, ms, opWords, uses, healthTone, healthWord, pausedUntil } from '#lib/sources/index.ts';
-	import type { SourceCall, SourceDay, SourceView } from '#lib/sources/index.ts';
+	import type { SourceCall, SourceDay, SourceHealth, SourceView } from '#lib/sources/index.ts';
+	import { recheckSettingsStatus } from '#lib/alerts/index.ts';
+	import { live } from '#lib/core/live.svelte.ts';
+	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { to } from '#lib/core/paths.ts';
 	import { api } from '#lib/core/api.ts';
@@ -36,6 +39,7 @@
 		} finally {
 			trying = false;
 			await load();
+			void recheckSettingsStatus('source');
 		}
 	}
 
@@ -55,6 +59,14 @@
 		load();
 	});
 
+	onMount(() => live.on('source', (data) => {
+		const event = data as { id?: number; health?: SourceHealth };
+		if (!trying && src && event?.id === src.id) {
+			if (event.health?.state === 'working' && tried && !tried.ok) tried = null;
+			void load();
+		}
+	}));
+
 	const most = $derived(Math.max(0, ...days.map((d) => d.calls)));
 	const slowest = $derived(Math.max(0, ...days.map((d) => d.avg_ms)));
 	const totals = $derived({
@@ -63,6 +75,9 @@
 		grabs: days.reduce((n, d) => n + d.grabs, 0)
 	});
 	const dayLabel = (d: string) => new Date(d + 'T12:00:00Z').toLocaleDateString(appLocale(), { month: 'short', day: 'numeric' });
+	// A failed call's kind (sources/client.go Kind*), in the app's language; an unknown kind reads as the server wrote it.
+	const kindKeys: Record<string, string> = { down: 'down', rate_limited: 'rateLimited', login_refused: 'loginRefused', broken_definition: 'brokenDefinition', blocked: 'blocked', failed: 'failed' };
+	const kindWord = (k: string) => (kindKeys[k] ? t(`settings.sourceDetail.kind.${kindKeys[k]}`) : words(k));
 </script>
 
 <svelte:head><title>{t('settings.sourceDetail.pageTitle', { name: src?.name ?? t('settings.sourceDetail.source') })} · HolyArrs</title></svelte:head>
@@ -70,7 +85,7 @@
 <PageHeader
 	back={{ href: to('/settings/sources'), label: t('settings.sourceDetail.sources') }}
 	title={src?.name ?? t('settings.sourceDetail.source')}
-	subtitle={src ? t('settings.sourceDetail.subtitle', { format: src.format === 'rss' ? 'RSS' : words(src.format), protocol: words(src.protocol), priority: src.priority, uses: uses(src) }) : undefined}
+	subtitle={src ? t('settings.sourceDetail.subtitle', { format: src.format === 'rss' ? 'RSS' : src.format === 'site' ? t('settings.sources.badgeBuiltIn') : words(src.format), protocol: words(src.protocol), priority: src.priority, uses: uses(src) }) : undefined}
 >
 	{#snippet actions()}
 		{#if src}
@@ -91,13 +106,18 @@
 		<div class="card tile">
 			<span class="label">{t('settings.sourceDetail.state')}</span>
 			<span class="big">{healthWord(src.health)}</span>
-			<span class="xs muted">{[serverWords(src.health.text), pausedUntil(src.health) ? `${pausedUntil(src.health)}.` : ''].filter(Boolean).join(' ')}</span>
+			<span class="xs muted" data-testid="source-text">{[serverWords(src.health.text), pausedUntil(src.health) ? `${pausedUntil(src.health)}.` : ''].filter(Boolean).join(' ')}</span>
 			{#if tried}<span class="testline" data-testid="source-tried"><TestTag ok={tried.ok} text={tried.text} hover={tried.hover} extra={tried.extra} />{#if !tried.ok}<span class="xs bad-text">{serverWords(tried.text)}<ConnectHelp text={tried.text} /></span>{/if}</span>{/if}
 		</div>
 		<div class="card tile">
 			<span class="label">{t('settings.sourceDetail.lastAnswer')}</span>
 			<span class="big" data-testid="last-success">{src.summary.last_success ? ago(src.summary.last_success) : t('settings.sourceDetail.never')}</span>
 			<span class="xs muted">{src.summary.last_failure ? t('settings.sourceDetail.lastFailure', { ago: ago(src.summary.last_failure) }) : t('settings.sourceDetail.noFailures')}</span>
+		</div>
+		<div class="card tile">
+			<span class="label">{t('settings.sourceDetail.lastResult')}</span>
+			<span class="big" data-testid="last-result">{src.summary.last_result ? ago(src.summary.last_result) : t('settings.sourceDetail.never')}</span>
+			<span class="xs muted">{src.summary.last_grab ? t('settings.sourceDetail.lastPick', { ago: ago(src.summary.last_grab) }) : t('settings.sourceDetail.noPick')}</span>
 		</div>
 		<div class="card tile">
 			<span class="label">{t('settings.sourceDetail.today')}</span>
@@ -166,7 +186,7 @@
 							<tr data-testid="call">
 								<td>{ago(c.at)}</td>
 								<td>{opWords[c.op] ?? c.op}</td>
-								<td class:bad-text={!c.ok}>{c.ok ? t('settings.sourceDetail.answeredCell') : words(c.error_kind || 'failed')}</td>
+								<td class:bad-text={!c.ok}>{c.ok ? t('settings.sourceDetail.answeredCell') : kindWord(c.error_kind || 'failed')}</td>
 								<td>{ms(c.ms)}</td>
 							</tr>
 						{/each}
@@ -211,7 +231,7 @@
 		display: inline-block;
 		width: 10px;
 		height: 10px;
-		border-radius: 2px;
+		border-radius: calc(2px * var(--radius-scale, 1));
 		margin: 0 4px 0 8px;
 		vertical-align: middle;
 	}

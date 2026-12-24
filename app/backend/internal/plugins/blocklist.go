@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"log"
 	"os"
 	"path/filepath"
@@ -12,15 +13,15 @@ import (
 	"time"
 )
 
-// Run checks the blocklist every BlockEvery until ctx ends.
+// Run checks the blocklist every BlockEvery until ctx ends. With "Add-on
+// updates" off it still fetches the blocklist (a safety list, not an
+// update) but not the plugin list; offline mode stops both.
 func (e *Engine) Run(ctx context.Context) {
 	every := e.BlockEvery
 	if every <= 0 {
 		every = DefaultBlockEvery
 	}
-	if err := e.CheckBlocklist(ctx); err != nil {
-		log.Printf("plugins: blocklist check: %v", err)
-	}
+	e.autoCheck(ctx)
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -28,16 +29,35 @@ func (e *Engine) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := e.CheckBlocklist(ctx); err != nil {
-				log.Printf("plugins: blocklist check: %v", err)
-			}
+			e.autoCheck(ctx)
 		}
+	}
+}
+
+// autoCheck is one of Run's checks. Offline mode skips it; with "Add-on
+// updates" off only the blocklist is fetched and the cached plugin list used.
+func (e *Engine) autoCheck(ctx context.Context) {
+	if outbound.Offline() {
+		return
+	}
+	if err := e.checkLists(ctx, AutoUpdatesEnv()); err != nil {
+		log.Printf("plugins: blocklist check: %v", err)
+	} else {
+		e.startAfterCheck()
 	}
 }
 
 // CheckBlocklist fetches both lists and stops and disables every enabled
 // plugin they no longer allow. A fetch or signature failure changes nothing.
+// With nothing installed it still refreshes the cached lists, so newly
+// published plugins show on the Plugins page.
 func (e *Engine) CheckBlocklist(ctx context.Context) error {
+	return e.checkLists(ctx, true)
+}
+
+// checkLists is CheckBlocklist; withList false fetches only the blocklist
+// and checks against the cached plugin list (none cached: nothing changes).
+func (e *Engine) checkLists(ctx context.Context, withList bool) error {
 	if err := e.init(); err != nil {
 		return err
 	}
@@ -45,16 +65,14 @@ func (e *Engine) CheckBlocklist(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(st.Plugins) == 0 || len(e.Keys) == 0 {
+	if len(e.Keys) == 0 {
 		return nil
 	}
-	listRaw, err := e.fetch(ctx, ListName(e.platform()))
-	if err != nil {
-		return err
-	}
-	l, key, err := e.verify(listRaw, KindPlugins, st.ListCounter)
-	if err != nil {
-		return fmt.Errorf("plugin list: %w", err)
+	var listRaw []byte
+	if withList {
+		if listRaw, err = e.fetch(ctx, ListName(e.platform())); err != nil {
+			return err
+		}
 	}
 	blockRaw, err := e.fetch(ctx, "blocklist.json")
 	if err != nil {
@@ -63,6 +81,15 @@ func (e *Engine) CheckBlocklist(ctx context.Context) error {
 	block, _, err := e.verify(blockRaw, KindBlocklist, st.BlockCounter)
 	if err != nil {
 		return fmt.Errorf("blocklist: %w", err)
+	}
+	if !withList {
+		if listRaw, err = os.ReadFile(filepath.Join(e.Dir, e.cacheListName())); err != nil {
+			return fmt.Errorf("cached plugin list: %w", err)
+		}
+	}
+	l, key, err := e.verify(listRaw, KindPlugins, st.ListCounter)
+	if err != nil {
+		return fmt.Errorf("plugin list: %w", err)
 	}
 	testRaw := e.testList(ctx, st, true)
 	// The cache is written before the counters, so a failed write never
@@ -167,11 +194,16 @@ func (e *Engine) testList(ctx context.Context, st *State, fresh bool) []byte {
 
 // verify checks raw with each pinned key and returns the key that signed it.
 func (e *Engine) verify(raw []byte, kind string, last uint64) (*List, ed25519.PublicKey, error) {
-	if len(e.Keys) == 0 {
+	return verifyWith(e.Keys, raw, kind, last)
+}
+
+// verifyWith checks raw with each of keys and returns the key that signed it.
+func verifyWith(keys []ed25519.PublicKey, raw []byte, kind string, last uint64) (*List, ed25519.PublicKey, error) {
+	if len(keys) == 0 {
 		return nil, nil, ErrNoKey
 	}
 	var first error
-	for _, k := range e.Keys {
+	for _, k := range keys {
 		l, err := VerifyList(k, raw, kind, last)
 		if err == nil {
 			return l, k, nil
@@ -236,4 +268,82 @@ func (e *Engine) startInput() (StartInput, error) {
 	}
 	test, _ := os.ReadFile(filepath.Join(e.Dir, e.cacheTestListName()))
 	return StartInput{PublicKey: key, List: list, Blocklist: block, TestList: test}, nil
+}
+
+// reasonListsUnreachable is the plain reason shown while the cached lists
+// fail their check (an older signing key, a missing or damaged file) and the
+// fresh ones have not been fetched yet.
+const reasonListsUnreachable = "Couldn't check the plugin list. Plugins start again once the plugin list can be reached."
+
+// cacheOK says whether the cached lists pass their check. When they do not,
+// the enabled plugins wait with the plain reason instead of failing on the
+// old lists, and the first check in Run (seconds later, in the background)
+// starts them; start-up itself never waits on the network.
+func (e *Engine) cacheOK() bool {
+	e.mu.Lock()
+	in, err := e.startInput()
+	e.mu.Unlock()
+	if err == nil {
+		// startInput lets a bad plugin list through for CheckStart to refuse;
+		// here it counts as a bad cache too.
+		var st *State
+		if st, err = e.store.Load(); err == nil {
+			_, _, err = e.verify(in.List, KindPlugins, st.ListCounter)
+		}
+	}
+	if err == nil {
+		return true
+	}
+	log.Printf("plugins: cached lists not usable, waiting for a fresh check: %v", err)
+	e.parkForLists()
+	return false
+}
+
+// listsReason says whether a plugin was turned off only because the lists
+// could not be read or checked (never one the owner stopped).
+func listsReason(r string) bool {
+	return r == reasonListsUnreachable || strings.HasPrefix(r, "cached blocklist:") || strings.HasPrefix(r, "cached plugin lists:") || strings.HasPrefix(r, "plugin list:")
+}
+
+// parkForLists turns off the enabled plugins with the plain reason; they
+// start again by startAfterCheck.
+func (e *Engine) parkForLists() {
+	if e.Runner == nil {
+		return // nothing starts here anyway; leave the flags as they are
+	}
+	st, err := e.store.Load()
+	if err != nil {
+		return
+	}
+	for id, p := range st.Plugins {
+		if p.Enabled && !(p.Dev) {
+			_ = e.store.SetEnabled(id, false, reasonListsUnreachable)
+		}
+	}
+}
+
+// startAfterCheck starts the plugins that were turned off only because the
+// lists could not be checked, once a check has worked.
+func (e *Engine) startAfterCheck() {
+	if e.Runner == nil {
+		return
+	}
+	st, err := e.store.Load()
+	if err != nil {
+		return
+	}
+	for id, p := range st.Plugins {
+		if p.Enabled || !listsReason(p.DisabledReason) {
+			continue
+		}
+		e.opMu.Lock()
+		serr := e.store.SetEnabled(id, true, "")
+		if serr == nil {
+			serr = e.start(id)
+		}
+		e.opMu.Unlock()
+		if serr != nil {
+			log.Printf("plugins: %s not started after list check: %v", id, serr)
+		}
+	}
 }

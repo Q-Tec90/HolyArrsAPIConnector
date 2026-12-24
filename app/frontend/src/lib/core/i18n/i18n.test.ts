@@ -17,8 +17,7 @@ async function readWords(dir: string): Promise<Words> {
 	const names = (await readdir(dir)).filter((f) => f.endsWith('.json'));
 	return Object.assign({}, ...(await Promise.all(names.map(async (f) => JSON.parse(await readFile(join(dir, f), 'utf8')) as Words))));
 }
-const langs = new Map(await Promise.all((await readdir(messages)).map(async (l) => [l, await readWords(join(messages, l))] as const)));
-const en = langs.get('en') ?? {};
+const en = await readWords(join(messages, 'en'));
 
 async function sourceFiles(dir: string): Promise<string[]> {
 	const found = await Promise.all(
@@ -32,11 +31,6 @@ async function sourceFiles(dir: string): Promise<string[]> {
 }
 const sources = await Promise.all((await sourceFiles(src)).map(async (f) => ({ f, text: await readFile(f, 'utf8') })));
 
-// A line without "{" or "<" can hold no placeholder or marker, so most lines skip the regex.
-const placeholders = (line: string) => (line.includes('{') ? [...line.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join() : '');
-const markers = (line: string) => (line.includes('<') ? [...line.matchAll(/<\/?(b|strong|em|code|mono|a\d?)>/g)].map((m) => m[0]).sort().join() : '');
-const shape = new Map(Object.entries(en).map(([k, line]) => [k, { holes: placeholders(line), marks: markers(line) }]));
-
 describe('message keys', () => {
 	it('every literal key in the code has an English line', () => {
 		expect(Object.keys(en).length).toBeGreaterThan(0);
@@ -47,36 +41,18 @@ describe('message keys', () => {
 		}
 		expect(missing).toEqual([]);
 	});
-
-	// A line one language lacks shows in English there, so every line (server lines too) ships in every language.
-	it('every language has every English line', () => {
-		const missing: string[] = [];
-		for (const [l, words] of langs) {
-			if (l === 'en') continue;
-			for (const k of Object.keys(en)) if (typeof words[k] !== 'string') missing.push(`${l}: ${k}`);
-		}
-		expect(missing).toEqual([]);
-	});
-
-	it('other languages only use English keys, with the same placeholders and markers', () => {
-		expect(langs.size).toBeGreaterThan(1);
-		const wrong: string[] = [];
-		for (const [l, words] of langs) {
-			if (l === 'en') continue;
-			for (const [k, line] of Object.entries(words)) {
-				const want = shape.get(k);
-				if (!want) wrong.push(`${l}: ${k} is not an English key`);
-				else if (placeholders(line) !== want.holes) wrong.push(`${l}: ${k} placeholders differ`);
-				else if (markers(line) !== want.marks) wrong.push(`${l}: ${k} markers differ`);
-			}
-		}
-		expect(wrong).toEqual([]);
-	});
 });
 
 describe('browserLocale', () => {
 	it('maps browser languages to the closest one the app has', () => {
 		expect(browserLocale(['pt-PT'])).toBe('pt-pt');
+		expect(browserLocale(['es'])).toBe('es');
+		expect(browserLocale(['es-ES'])).toBe('es');
+		expect(browserLocale(['es-MX'])).toBe('es-419');
+		expect(browserLocale(['es-AR'])).toBe('es-419');
+		expect(browserLocale(['es-US'])).toBe('es-419');
+		expect(browserLocale(['es-419'])).toBe('es-419');
+		expect(browserLocale(['eu-ES'])).toBe('eu');
 		expect(browserLocale(['pt-BR'])).toBe('pt-br');
 		expect(browserLocale(['pt'])).toBe('pt-br');
 		expect(browserLocale(['zh-TW'])).toBe('zh-tw');
@@ -97,6 +73,11 @@ describe('browserLocale', () => {
 		expect(browserLocale(['nl-BE'])).toBe('nl');
 		expect(browserLocale(['pl-PL'])).toBe('pl');
 		expect(browserLocale(['tr-TR'])).toBe('tr');
+		expect(browserLocale(['bs-Latn-BA'])).toBe('bs');
+		expect(browserLocale(['sl-SI'])).toBe('sl');
+		expect(browserLocale(['hr-BA'])).toBe('hr');
+		expect(browserLocale(['sr-Latn-BA'])).toBe('sr');
+		expect(browserLocale(['sh'])).toBe('sr');
 		expect(browserLocale(['xx'])).toBe('en');
 		expect(browserLocale(['xx', 'de-AT'])).toBe('de');
 	});
@@ -132,6 +113,28 @@ describe('readPack', () => {
 	it('refuses a pack built for other keys', async () => {
 		answer(200, { lang: 'fr', app: '1.2.1', fit: 'not-this-build', values: [] });
 		expect(await readPack('/api/v1/languages/fr/pack')).toBeNull();
+	});
+
+	it('takes every line a pack names even when this build has moved on', async () => {
+		answer(200, { lang: 'fr', app: '1.0.0', fit: 'older-build', keys: ['gone.key', Object.keys(en).sort()[0]], values: ['Perdu', 'Bonjour'] });
+		const words = await readPack('/api/v1/languages/fr/pack');
+		expect(words?.[Object.keys(en).sort()[0]]).toBe('Bonjour');
+		expect(words?.['gone.key']).toBeUndefined();
+		expect(Object.keys(words ?? {}).length).toBe(Object.keys(en).length);
+	});
+
+	it('says when a pack without keys is for another build', async () => {
+		answer(200, { lang: 'fr', app: '1.3.6', fit: 'not-this-build', values: [] });
+		const stale = vi.fn();
+		expect(await readPack('/api/v1/languages/fr/pack', stale)).toBeNull();
+		expect(stale).toHaveBeenCalledOnce();
+	});
+
+	it('does not call a missing pack stale', async () => {
+		answer(404);
+		const stale = vi.fn();
+		await readPack('/api/v1/languages/fr/pack', stale);
+		expect(stale).not.toHaveBeenCalled();
 	});
 
 	it('fills the lines a pack lacks with English', async () => {

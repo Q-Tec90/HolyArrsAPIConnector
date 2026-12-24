@@ -41,7 +41,7 @@ func (im *Importer) ReviewFile(ctx context.Context, downloadID int64) string {
 	cands, _ := candidates(root, d.FilesSeen)
 	found := ""
 	for _, c := range cands {
-		ext := strings.ToLower(filepath.Ext(c.Path))
+		ext := candidateExt(c.Path)
 		p := releasename.Parse(filepath.Base(c.Path), releasename.Hints{Size: c.Size})
 		if !videoExt[ext] || programExt[ext] || p.Has("double_extension") || isSample(c.Path, p) {
 			continue
@@ -54,7 +54,9 @@ func (im *Importer) ReviewFile(ctx context.Context, downloadID int64) string {
 	if found == "" {
 		return ""
 	}
-	if fi, err := os.Lstat(found); err != nil || !fi.Mode().IsRegular() {
+	if fi, err := os.Lstat(found); err != nil {
+		return ""
+	} else if _, isLink := LinkedFile(found); !fi.Mode().IsRegular() && !isLink {
 		return ""
 	}
 	return found
@@ -132,7 +134,7 @@ func (im *Importer) ImportReviewFile(ctx context.Context, slotID, downloadID int
 		return ByHandResult{}, err
 	}
 	it := ByHandItem{Path: src, SlotID: slotID, Replace: replace, fromDownload: downloadID}
-	r, err := im.importOneByHand(ctx, db, ns, folders, ByHandPlaces{}, it, by)
+	r, err := im.importOneByHand(ctx, db, ns, folders, src, it, by)
 	if err != nil {
 		// The system's words of a fault that is not a placing go to the log, never onto the card.
 		log.Printf("importer: review import of slot %d: %v", slotID, err)

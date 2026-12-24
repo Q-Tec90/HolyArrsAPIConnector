@@ -16,7 +16,7 @@ const (
 	dropTitleNotLooking = "title_not_looking" // names a Title with nothing wanted (episode not listed yet, all held or not kept)
 	dropSourceTags      = "source_tags"       // the Source's tags do not serve that Title
 	dropNoSlot          = "no_slot_looking"   // the Title stopped looking during the check
-	dropNotKept         = "not_kept"          // a show whose looking episodes are not kept up to date in this Version
+	dropNotKept         = "not_kept"          // a show or movie whose looking Slots are not kept up to date
 )
 
 // dropExamples is how many names per reason the event keeps. Names that
@@ -61,7 +61,8 @@ func matchFeedItem(it Item, refs []mediafiles.TitleRef, hasShow, hasArtist bool)
 	m := mediafiles.MatchRelease(releasename.Parse(it.Title, releasename.Hints{Size: it.Size}), refs)
 	if m.Title == nil && hasShow {
 		// Read again as a show name ("Part 2" before tags, "- 12").
-		m = mediafiles.MatchRelease(releasename.Parse(it.Title, releasename.Hints{Size: it.Size, Show: true}), refs)
+		// A season may be named by its name ("Show Rising 1-6") instead of "S02".
+		m = mediafiles.MatchRelease(mediafiles.ParseForLibrary(it.Title, releasename.Hints{Size: it.Size, Show: true}, refs), refs)
 	}
 	if m.Title == nil && hasArtist {
 		// Read again as an album name ("Artist - Album (Year) [FLAC]").
@@ -74,7 +75,7 @@ func matchFeedItem(it Item, refs []mediafiles.TitleRef, hasShow, hasArtist bool)
 func titleRefs(titles []mediafiles.Title) []mediafiles.TitleRef {
 	refs := make([]mediafiles.TitleRef, 0, len(titles))
 	for _, title := range titles {
-		ref := mediafiles.TitleRef{ID: title.ID, Name: title.Name, Aliases: title.Aliases, Tags: title.Tags}
+		ref := mediafiles.TitleRef{ID: title.ID, Name: title.SearchName(), Aliases: title.SearchAliases(), Tags: title.Tags}
 		if title.Year != nil {
 			ref.Year = *title.Year
 		}

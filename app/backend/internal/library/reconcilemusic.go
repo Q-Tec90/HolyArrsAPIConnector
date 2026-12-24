@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"path/filepath"
 	"sort"
@@ -35,8 +36,8 @@ func (s *Service) reconcileFoundTracks(ctx context.Context, lf mediafiles.Librar
 func (s *Service) reconcileFoundTracksOf(ctx context.Context, lf mediafiles.LibraryFolder, v mediafiles.Version, cross bool, by domain.Actor) (int, error) {
 	db := s.Store.Read()
 	found, err := database.Select[mediafiles.File](ctx, db, "files",
-		`version_id = ? AND origin = 'found' AND state = 'present' AND role = 'main' AND protected = 0 AND (leftover_reason IS NULL OR substr(leftover_reason, 1, 6) = 'music_')
-		AND leftover_dismissed = 0 AND slot_ids = '[]'`, v.ID)
+		`version_id = ? AND origin = 'found' AND state = 'present' AND role = 'main' AND protected = 0 AND (leftover_reason IS NULL OR leftover_reason = 'missing_from_disk' OR substr(leftover_reason, 1, 6) = 'music_')
+		AND leftover_dismissed = 0 AND slot_ids = '[]' AND NOT `+mediafiles.FillsListed("files"), v.ID)
 	if err != nil || len(found) == 0 {
 		return 0, err
 	}
@@ -57,6 +58,11 @@ func (s *Service) reconcileFoundTracksOf(ctx context.Context, lf mediafiles.Libr
 	if err != nil {
 		return 0, err
 	}
+	if ns.MusicReadTags {
+		if err := s.followFoundPressings(ctx, lf, v, files, by); err != nil {
+			return 0, err
+		}
+	}
 	if err := importer.MatchFoundMusic(ctx, db, t, v.ID, ns.MusicReadTags, files); err != nil {
 		return 0, err
 	}
@@ -69,7 +75,7 @@ func (s *Service) reconcileFoundTracksOf(ctx context.Context, lf mediafiles.Libr
 	if cross {
 		var owners *importer.MusicOwners
 		for _, ff := range files {
-			if ff.Reason != importer.FoundNoAlbum || ff.Tags.Empty() {
+			if !importer.NoAlbum(ff.Reason) || ff.Tags.Empty() {
 				continue
 			}
 			if owners == nil {
@@ -84,6 +90,16 @@ func (s *Service) reconcileFoundTracksOf(ctx context.Context, lf mediafiles.Libr
 			if to != 0 {
 				passOn[ff.Path] = to
 			}
+		}
+	}
+	empty, err := mediafiles.EmptySlotIDs(ctx, db, v.ID)
+	if err != nil {
+		return 0, err
+	}
+	formats := make(map[string]string, len(files))
+	for _, ff := range files {
+		if ff.SlotID != 0 && empty[ff.SlotID] {
+			formats[ff.Path] = adoptedFormat(ff.Path, strings.ToLower(path.Ext(ff.Path)))
 		}
 	}
 	linked, unmatched, newly := 0, 0, 0
@@ -138,7 +154,11 @@ func (s *Service) reconcileFoundTracksOf(ctx context.Context, lf mediafiles.Libr
 				continue
 			}
 			dir := path.Base(path.Dir(f.RelativePath))
-			release := dir + " [" + adoptedFormat(ff.Path, strings.ToLower(path.Ext(f.RelativePath))) + "]"
+			format := formats[ff.Path]
+			if format == "" {
+				format = adoptedFormat(ff.Path, strings.ToLower(path.Ext(ff.Path)))
+			}
+			release := dir + " [" + format + "]"
 			if err := mediafiles.SetReleaseNameTx(ctx, tx, f.ID, release); err != nil {
 				return err
 			}
@@ -197,7 +217,7 @@ func foundMusicFiles(ctx context.Context, db *sql.DB, lf mediafiles.LibraryFolde
 	}
 	refs := make([]albumRef, len(parts))
 	for i, p := range parts {
-		refs[i] = albumRef{ID: p.SourceIDs["musicbrainz"], Name: p.Name, PartID: p.ID, Included: p.Included}
+		refs[i] = albumRef{ID: p.SourceIDs["musicbrainz"], Name: p.Name, PartID: p.ID, Included: p.Included, Edition: p.Edition() != ""}
 		if p.ReleaseDate != nil {
 			refs[i].Year = p.ReleaseDate.Year()
 		}
@@ -234,4 +254,28 @@ func foundMusicFiles(ctx context.Context, db *sql.DB, lf mediafiles.LibraryFolde
 		files = append(files, ff)
 	}
 	return files, byPath, nil
+}
+
+// rematchArtist runs reconcileFoundTracks for one artist's own folders,
+// after its tracks changed (a refresh, a Pressing picked by hand), so found
+// files that now have a track are linked without a Library rescan.
+// Only files already recorded are read; nothing moves on disk.
+func (s *Service) rematchArtist(ctx context.Context, titleID int64, by domain.Actor) {
+	vs, err := database.Select[mediafiles.Version](ctx, s.Store.Read(), "versions", "title_id = ? ORDER BY id", titleID)
+	if err != nil {
+		log.Printf("library: rematch artist %d: %v", titleID, err)
+		return
+	}
+	for _, v := range vs {
+		if v.SharedFolder || v.FolderName == "" || !filepath.IsLocal(v.FolderName) {
+			continue
+		}
+		var lf mediafiles.LibraryFolder
+		if err := database.Get(ctx, s.Store.Read(), "library_folders", v.LibraryFolderID, &lf); err != nil || lf.Kind != "music" {
+			continue
+		}
+		if _, err := s.reconcileFoundTracks(ctx, lf, v, by); err != nil {
+			log.Printf("library: rematch artist %d: %v", titleID, err)
+		}
+	}
 }

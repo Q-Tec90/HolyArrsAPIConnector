@@ -39,7 +39,8 @@
         {
           "mbid": "s",
           "monitored": true,
-          "watched_edition": "s"
+          "watched_edition": "s",
+          "name": "s"
         }
       ],
       "extra": {
@@ -49,6 +50,9 @@
         {
           "name": "s",
           "quality": "s",
+          "scene_name": "s",
+          "release_group": "s",
+          "path": "s",
           "episodes": [
             {
               "season": 7,
@@ -224,6 +228,8 @@
           {
             "language": "s",
             "forced": true,
+            "audio_exclude": true,
+            "audio_only_include": true,
             "hi": true
           }
         ],

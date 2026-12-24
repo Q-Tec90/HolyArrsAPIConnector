@@ -39,12 +39,12 @@ type Deps struct {
 	// AnimeMap is the metadata server's anime ID mapping, nil when unset.
 	AnimeMap func(ctx context.Context, by, id string) (metadata.AnimeMap, error)
 	// KidMax is the signed-in person's age-rating limit ("" for none).
-	KidMax func(*http.Request) string
+	KidMax func(*http.Request) metadata.View
 	// KidLimited counts one Kid lookup against the Explore minute limit;
 	// true when it already answered 429.
 	KidLimited func(w http.ResponseWriter, r *http.Request) bool
 	// KidShows keeps the shows under max.
-	KidShows func(ctx context.Context, max string, shows []metadata.Show) []metadata.Show
+	KidShows func(ctx context.Context, max metadata.View, shows []metadata.Show) []metadata.Show
 	// KindsOn are the asked kinds whose part is on.
 	KindsOn func(kind string) []string
 	// LibraryRating is a Library title's rating and whether it is there.
@@ -57,6 +57,8 @@ type Deps struct {
 	Details func(ctx context.Context, d metadata.Discoverer, kind, id string) (*metadata.Details, error)
 	// OpenAsk is the person's open ask for a show, nil when none.
 	OpenAsk func(r *http.Request, ids map[string]string) (any, error)
+	// Copies are the request lines a Library show's copies answer.
+	Copies func(ctx context.Context, titleID int64) ([]string, error)
 	// Follow puts an added Title on the adder's calendar.
 	Follow func(r *http.Request, titleID int64) error
 	// Added is the title view of a just added Title, also sent to live pages.
@@ -77,6 +79,8 @@ type Deps struct {
 	// PackNext switches on the next episodes of a season pack fetched a few at
 	// a time, returning the Download and how many were switched on.
 	PackNext func(ctx context.Context, titleID int64, season int, by domain.Actor) (int64, int, error)
+	// CardArt is the picked card art of lookup results by TMDB id; nil leaves it out.
+	CardArt func(r *http.Request, kind string, backdrops map[string]string) map[string]metadata.CardArt
 }
 
 // Handlers serves the Shows routes. Its state fields are private and
@@ -99,8 +103,8 @@ func (h *Handlers) Routes(m *http.ServeMux) {
 		KidShows: func(r *http.Request, list []metadata.Show) []metadata.Show {
 			return h.KidShows(r.Context(), h.KidMax(r), list)
 		},
-		OpenAsk: h.OpenAsk, Defaults: h.showDefaults, Follow: h.Follow, Added: h.Added, Hidden: h.Hidden}).Routes(m)
-	(&EpisodeHandlers{Store: h.Store, Lib: h.Library, TitleID: h.TitleID, Fail: h.Error, StateLabels: h.StateLabels, Trim: h.Trim}).Routes(m)
+		OpenAsk: h.OpenAsk, Copies: h.Copies, Defaults: h.showDefaults, Follow: h.Follow, Added: h.Added, Hidden: h.Hidden, CardArt: h.CardArt}).Routes(m)
+	(&EpisodeHandlers{Store: h.Store, Lib: h.Library, Metadata: h.Metadata, TitleID: h.TitleID, Fail: h.Error, StateLabels: h.StateLabels, Trim: h.Trim}).Routes(m)
 	(&SeasonHandlers{Store: h.Store, Lib: h.Library, TitleID: h.TitleID, Fail: h.Error, PackNext: h.PackNext}).Routes(m)
 }
 
@@ -128,6 +132,9 @@ func (h *SeasonHandlers) Routes(m *http.ServeMux) {
 
 // KeepHelp is the help text for a keep_up_to_date change.
 const KeepHelp = `send {"keep_up_to_date": true or false}`
+
+// EpisodeKeepHelp is the body of PUT /episodes/{id}.
+const EpisodeKeepHelp = `send {"keep_up_to_date": true or false}, with optional "version_id" to choose for that Version alone ("keep_up_to_date": null follows the episode again)`
 
 // ShowID reads the {id} Title through titleID and answers 404 when it is not a show.
 func ShowID(titleID func(http.ResponseWriter, *http.Request) (mediafiles.Title, bool), w http.ResponseWriter, r *http.Request) (mediafiles.Title, bool) {
@@ -198,7 +205,7 @@ func (h *SeasonHandlers) setSeason(w http.ResponseWriter, r *http.Request) {
 		webserver.Fail(w, http.StatusBadRequest, KeepHelp)
 		return
 	}
-	if err := New(h.Lib).SetSeason(r.Context(), t.ID, n, *body.KeepUpToDate, actor(r)); err != nil {
+	if err := New(h.Lib).TickSeason(r.Context(), t.ID, n, *body.KeepUpToDate, actor(r)); err != nil {
 		h.Fail(w, err)
 		return
 	}

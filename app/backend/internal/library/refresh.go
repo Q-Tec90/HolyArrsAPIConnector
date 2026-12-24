@@ -65,9 +65,18 @@ func (s *Service) RefreshTitle(ctx context.Context, titleID int64, by domain.Act
 	if errors.Is(err, metadata.ErrNotFound) {
 		out.Dropped = true
 		first := t.DroppedAt == nil
+		// The lookup came back "not found": no details were fetched, so
+		// the fetch time is left as it was. Writing it here marked the
+		// movie fetched while it still had no artwork, and kept it out of
+		// the "never fetched" rule for good, so only a delete and re-add
+		// brought the poster back. Left nil, the next scheduled refresh
+		// picks it up again.
 		err := s.Store.Write(ctx, func(tx *sql.Tx) error {
-			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), refreshed_at = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-				database.FormatTime(now), database.FormatTime(now), database.FormatTime(now), ActorText(by), titleID)
+			if err := StillMatchedTx(ctx, tx, &t); err != nil {
+				return err
+			}
+			_, err := tx.Exec("UPDATE titles SET dropped_at = COALESCE(dropped_at, ?), updated_at = ?, updated_by = ? WHERE id = ?",
+				database.FormatTime(now), database.FormatTime(now), ActorText(by), titleID)
 			return err
 		})
 		if err == nil && first {
@@ -79,11 +88,11 @@ func (s *Service) RefreshTitle(ctx context.Context, titleID int64, by domain.Act
 	if err != nil {
 		return out, err
 	}
-	unlock := s.Store.LockFiles()
-	defer unlock()
+	// Only the database changes here, so a rescan holding the file lock
+	// never holds up a refresh.
 	var opened, closed []int64
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
-		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
+		if err := StillMatchedTx(ctx, tx, &t); err != nil {
 			return err
 		}
 		if t.State == "removed" {
@@ -92,12 +101,18 @@ func (s *Service) RefreshTitle(ctx context.Context, titleID int64, by domain.Act
 		if err := syncMovieCollection(ctx, tx, t.ID, m); err != nil {
 			return err
 		}
+		original := t.Original()
 		applyMovie(&t, m, now)
 		t.DroppedAt = nil
 		t.RefreshedAt = &now
 		t.GateDriver, t.GateOpensAt = Gate(t.ReleaseGate, t.GateDelayDays, DatesOf(t))
 		if err := database.Update(tx, "titles", &t, by); err != nil {
 			return err
+		}
+		if t.Original() != original {
+			if err := mediafiles.RepickMainAudioTx(ctx, tx, t, now, by); err != nil {
+				return err
+			}
 		}
 		if m.Runtime > 0 {
 			if _, err := tx.Exec("UPDATE items SET runtime = ? WHERE title_id = ? AND kind = 'movie'", m.Runtime, titleID); err != nil {
@@ -127,11 +142,15 @@ func (s *Service) RefreshTitle(ctx context.Context, titleID int64, by domain.Act
 
 func GroupKey(titleID int64) string { return "title:" + strconv.FormatInt(titleID, 10) }
 
+// gateSlotsSQL finds one title's gated Slots from its items. The + keeps
+// SQLite off the state index, which would walk every wanted Slot in the
+// Library once per title on a refresh of all titles (#1982).
+const gateSlotsSQL = "item_id IN (SELECT id FROM items WHERE title_id = ?) AND +state IN ('not_out_yet', 'wanted')"
+
 // applyGateTx moves the Title's Slots across its gate: not_out_yet to wanted
 // once open, and wanted back to not_out_yet when the gate moved later.
 func applyGateTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, now time.Time, by domain.Actor) (opened, closed []int64, err error) {
-	slots, err := database.Select[mediafiles.Slot](ctx, tx, "slots",
-		"item_id IN (SELECT id FROM items WHERE title_id = ?) AND state IN ('not_out_yet', 'wanted')", t.ID)
+	slots, err := database.Select[mediafiles.Slot](ctx, tx, "slots", gateSlotsSQL, t.ID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -187,6 +206,16 @@ func (s *Service) handleRefreshTitle(ctx context.Context, r *jobs.Run) error {
 	}
 	out, err := s.RefreshTitle(ctx, titleID, JobActor(r), &r.Job.ID)
 	if err != nil {
+		// The title already has its data from the add, so when the last try
+		// fails the chain (scan, search) still runs instead of being dropped.
+		// Not when the job was cancelled or the title is gone.
+		var fe interface{ Final() bool }
+		lastTry := r.Job.Attempt >= r.Job.MaxAttempts || (errors.As(err, &fe) && fe.Final())
+		if lastTry && ctx.Err() == nil && !errors.Is(err, database.ErrNotFound) {
+			if nerr := s.RunNextStep(ctx, r, titleID); nerr != nil {
+				log.Printf("library: next step after failed refresh of title %d: %v", titleID, nerr)
+			}
+		}
 		return fmt.Errorf("refresh: %w", err)
 	}
 	r.SetResult(map[string]any{"dropped": out.Dropped, "gate_driver": out.GateDriver, "gate_opens_at": out.GateOpensAt,
@@ -200,6 +229,11 @@ func (s *Service) CachePoster(ctx context.Context, titleID int64, poster string,
 	if s.Artwork == nil || poster == "" {
 		return
 	}
+	// A poster taken from Plex stays.
+	var pinned bool
+	if s.Store.Read().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM media_artwork WHERE title_id = ? AND kind = 'poster' AND pinned = 1)", titleID).Scan(&pinned) == nil && pinned {
+		return
+	}
 	src := strings.Replace(poster, "/w500/", "/w342/", 1)
 	name, err := s.Artwork.Fetch(ctx, src)
 	if err != nil {
@@ -207,6 +241,12 @@ func (s *Service) CachePoster(ctx context.Context, titleID int64, poster string,
 		return
 	}
 	art := `["poster:` + name + `"]`
+	// The public address goes to outside services (a Discord thumbnail);
+	// only an https one is kept.
+	public := ""
+	if strings.HasPrefix(src, "https://") {
+		public = src
+	}
 	changed := false
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		// A title that had a poster and gets another one changed its cover
@@ -216,7 +256,7 @@ func (s *Service) CachePoster(ctx context.Context, titleID int64, poster string,
 			return err
 		}
 		res, err := tx.Exec("UPDATE titles SET artwork = ?, poster_url = ?, updated_at = ?, updated_by = ? WHERE id = ? AND (artwork != ? OR poster_url != ?)",
-			art, src, database.FormatTime(s.now()), ActorText(by), titleID, art, src)
+			art, public, database.FormatTime(s.now()), ActorText(by), titleID, art, public)
 		if err != nil {
 			return err
 		}

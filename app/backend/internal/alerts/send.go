@@ -69,15 +69,21 @@ const (
 // staff; an Alert carries it only when the owner ticks it.
 const MomentPlugin = "plugin_message"
 
+// MomentSummary is one message a day of what came in and what failed, to
+// the staff; an Alert carries it only when the owner ticks it.
+const MomentSummary = "daily_summary"
+
 // Moments lists the moments in the order screens show them.
 var Moments = []string{MomentWaiting, MomentApproved, MomentTurnedDown, MomentReady, MomentNewEpisodes, MomentNewAlbums,
-	MomentReported, MomentFixed, MomentGrab, MomentDownloaded, MomentDownloadFailed, MomentImport, MomentRename, MomentAdd, MomentDelete, MomentArtwork, MomentHealth, MomentDecision, MomentSubtitle, MomentPlugin}
+	MomentReported, MomentFixed, MomentGrab, MomentDownloaded, MomentDownloadFailed, MomentImport, MomentRename, MomentAdd, MomentDelete, MomentArtwork, MomentHealth, MomentDecision, MomentSubtitle, MomentPlugin, MomentSummary}
 
 // Person is someone a message is about, with where Alerts reach them.
 type Person struct {
 	Name      string `json:"name"`
 	Email     string `json:"email,omitempty"`
 	DiscordID string `json:"discord_id,omitempty"`
+	// PushoverKey never leaves HolyArrs in a webhook or plugin message.
+	PushoverKey string `json:"-"`
 }
 
 // Message is one moment to tell.
@@ -102,6 +108,29 @@ type Message struct {
 	Tracks []Track
 	// Report is the problem report it is about, when there is one.
 	Report *Report
+	// Poster is the public https address of the title's picture (a movie
+	// or show poster, an album cover), shown by Discord, Telegram and ntfy; ""
+	// has none.
+	Poster string
+	// TitleID is the Library title a message without a Library Event is
+	// about; Send reads its missing Poster and About from it.
+	TitleID int64
+	// ArtistMBID and AlbumMBID name music not yet in the Library, for its
+	// picture.
+	ArtistMBID, AlbumMBID string
+	// About is the title's description and AskedBy who asked for it; both
+	// are added to Telegram and ntfy messages.
+	About   string
+	AskedBy []string
+	// titleKind, titleTMDB and titleIMDb are read from TitleID for link
+	// buttons when the message has no Movie or Show.
+	titleKind, titleTMDB, titleIMDb string
+	// head is the word a Library moment's subject starts with ("" is the
+	// moment's own word; an import that replaced a file says Upgraded).
+	head string
+	// pushed holds the personal Pushover keys already settled, so a new try
+	// never sends someone the same message twice.
+	pushed map[string]error
 }
 
 // Report names the problem report a message is about.
@@ -209,6 +238,9 @@ type Sender struct {
 	// Lang is the owner's app language for the fixed words of a message
 	// (nil or "" means English).
 	Lang func(context.Context) string
+	// Pictures is the metadata server's public picture address
+	// ({server}/metadata/v1/img) for album covers and artist photos; "" sends none.
+	Pictures string
 
 	wg sync.WaitGroup
 }
@@ -241,6 +273,7 @@ func (s *Sender) Send(ctx context.Context, m Message) error {
 	if err != nil {
 		return err
 	}
+	s.fillTitle(ctx, &m)
 	var errs []error
 	for _, a := range as {
 		if !slices.Contains(a.Moments, m.Moment) {
@@ -266,6 +299,7 @@ func (s *Sender) SendOne(ctx context.Context, a domain.Alert, m Message) error {
 	if waits == nil {
 		waits = DefaultBackoff
 	}
+	m.pushed = map[string]error{}
 	err = s.attempt(ctx, op, a, m)
 	for i := 0; err != nil && retryable(err) && i < len(waits); i++ {
 		t := time.NewTimer(max(waits[i], askedWait(err)))
@@ -425,23 +459,7 @@ func (s *Sender) discord(ctx context.Context, a domain.Alert, m Message) error {
 	if CheckDiscordURL(link, a.AllowLocal) != nil {
 		return ErrURL
 	}
-	var mentions, ids []string
-	if forPeople(m.Moment) {
-		for _, p := range m.People {
-			if validDiscordID(p.DiscordID) {
-				mentions = append(mentions, "<@"+p.DiscordID+">")
-				ids = append(ids, p.DiscordID)
-			}
-		}
-	}
-	content := "**" + m.Subject + "**\n" + m.Text
-	if len(mentions) > 0 {
-		content = strings.Join(mentions, " ") + " " + content
-	}
-	content = cutRunes(content, discordMax)
-	body, _ := json.Marshal(map[string]any{"username": "HolyArrs", "content": content,
-		"allowed_mentions": map[string]any{"parse": []string{}, "users": append([]string{}, ids...)}})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, link, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, link, bytes.NewReader(discordBody(m)))
 	if err != nil {
 		return ErrURL
 	}
@@ -474,6 +492,78 @@ func (s *Sender) discord(ctx context.Context, a domain.Alert, m Message) error {
 	return nil
 }
 
+// Embed colours by moment.
+const (
+	colorImport  = 0x2e9e5b // in the Library, ready
+	colorUpgrade = 0x7b5cd6 // an import that replaced a file
+	colorGrab    = 0x3b82c4 // sent to download, downloaded, approved
+	colorProblem = 0xd64545 // failed, broken, turned down, a report
+	colorOther   = 0x7a8591
+)
+
+func embedColor(m Message) int {
+	if m.head == "upgraded" {
+		return colorUpgrade
+	}
+	switch m.Moment {
+	case MomentImport, MomentReady, MomentNewEpisodes, MomentNewAlbums, MomentFixed:
+		return colorImport
+	case MomentGrab, MomentDownloaded, MomentApproved, MomentWaiting:
+		return colorGrab
+	case MomentDownloadFailed, MomentTurnedDown, MomentReported, MomentDecision:
+		return colorProblem
+	case MomentHealth:
+		if m.Event != nil && m.Event.Kind == domain.EventHealthBroken {
+			return colorProblem
+		}
+		return colorImport
+	}
+	return colorOther
+}
+
+// Discord's embed limits: a title of 256 letters, a description of 4096.
+const (
+	embedTitleMax = 256
+	embedTextMax  = 4096
+)
+
+// discordBody is the webhook body for m: one embed (subject as title,
+// text as description, a colour, the poster as thumbnail when it is a
+// public https picture). Mentions of the people who asked stay in
+// content, because Discord only pings from there.
+func discordBody(m Message) []byte {
+	var mentions, ids []string
+	if forPeople(m.Moment) {
+		for _, p := range m.People {
+			if validDiscordID(p.DiscordID) && !slices.Contains(ids, p.DiscordID) {
+				mentions = append(mentions, "<@"+p.DiscordID+">")
+				ids = append(ids, p.DiscordID)
+			}
+		}
+	}
+	embed := map[string]any{"title": cutRunes(clean(m.Subject), embedTitleMax), "color": embedColor(m)}
+	if strings.TrimSpace(m.Text) != "" {
+		embed["description"] = cutRunes(m.Text, embedTextMax) // Discord refuses an empty one
+	}
+	if publicPicture(m.Poster) {
+		embed["thumbnail"] = map[string]any{"url": m.Poster}
+	}
+	body := map[string]any{"username": "HolyArrs", "embeds": []any{embed},
+		"allowed_mentions": map[string]any{"parse": []string{}, "users": append([]string{}, ids...)}}
+	if len(mentions) > 0 {
+		body["content"] = cutRunes(strings.Join(mentions, " "), discordMax)
+	}
+	b, _ := json.Marshal(body)
+	return b
+}
+
+// publicPicture says u is an https address with a host, which Discord
+// fetches itself (never a local /api link or a plain http one).
+func publicPicture(u string) bool {
+	p, err := url.Parse(u)
+	return err == nil && p.Scheme == "https" && p.Host != "" && p.User == nil && len(u) <= 2000
+}
+
 func validDiscordID(id string) bool {
 	if len(id) < 5 || len(id) > 25 {
 		return false
@@ -494,6 +584,9 @@ func CheckDiscordURL(raw string, allowLocal bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || u.User != nil {
 		return ErrURL
+	}
+	if err := outbound.HostErr(u.Host, ErrURL); err != nil {
+		return err
 	}
 	if allowLocal {
 		if u.Scheme != "https" && u.Scheme != "http" {
@@ -561,6 +654,18 @@ func cutRunes(s string, n int) string {
 	}
 	r := []rune(s)
 	return strings.TrimRight(string(r[:n-1]), " \n") + "…"
+}
+
+// cutBytes is cutRunes for a limit in bytes; it never splits a letter.
+func cutBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	n -= len("…")
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.TrimRight(s[:n], " \n") + "…"
 }
 
 // subjectHeader writes a Subject value: no line breaks, at most subjectMax

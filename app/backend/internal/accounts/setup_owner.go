@@ -35,8 +35,23 @@ func (a *Auth) state(w http.ResponseWriter, r *http.Request) {
 	_, _, ok := a.owner(r.Context())
 	out := map[string]any{"needs_setup": !ok, "ways": a.ways(r.Context()), "safe_mode": a.safeMode,
 		"min_password_length": MinPasswordLength(r.Context(), a.s.Read())}
+	if a.discreetSignin != nil && a.discreetSignin(r.Context()) {
+		out["discreet_signin"] = true
+	}
 	if a.configUnmapped {
 		out["config_unmapped"] = true
+	}
+	// The sign-in, welcome and invite pages show the server's default theme.
+	def := a.defaultTheme(r)
+	out["theme"] = def
+	// An installed theme pack: its file rides along, so those pages paint it (built-ins ship with the app).
+	if _, built := BuiltInTheme(def.ID); !built {
+		if t, ok := a.packTheme(def.ID); ok {
+			out["theme_file"] = t.Theme
+		}
+	}
+	if a.customCSS(r.Context()) != "" {
+		out["custom_css"] = true
 	}
 	// Opened by a name saves are refused on: say so on arrival, not on the
 	// first save.
@@ -57,6 +72,19 @@ func (a *Auth) state(w http.ResponseWriter, r *http.Request) {
 		out["setup_ways"] = setupWaysNow()
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// insertFirstOwner makes the owner, or returns errOwnerExists when there is
+// one. The count runs in the same write, so two first runs cannot both win.
+func insertFirstOwner(ctx context.Context, tx *sql.Tx, name, hash string) (int64, error) {
+	n, err := countOwners(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		return 0, errOwnerExists
+	}
+	return insertUserTx(tx, &domain.User{Name: name, Role: "owner", PasswordHash: hash, State: "active", Perms: "[]"}, domain.System)
 }
 
 func readCreds(w http.ResponseWriter, r *http.Request) (creds, bool) {
@@ -115,14 +143,8 @@ func (a *Auth) setup(w http.ResponseWriter, r *http.Request) {
 	var id int64
 	var saved []string
 	err = a.s.WriteCore(r.Context(), func(tx *sql.Tx) error {
-		n, err := countOwners(r.Context(), tx)
-		if err != nil {
-			return err
-		}
-		if n > 0 {
-			return errOwnerExists
-		}
-		id, err = insertUserTx(tx, &domain.User{Name: c.Name, Role: "owner", PasswordHash: h, State: "active", Perms: "[]"}, domain.System)
+		var err error
+		id, err = insertFirstOwner(r.Context(), tx, c.Name, h)
 		if err == nil && display != "" {
 			err = putDisplayName(r.Context(), tx, id, display)
 		}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
@@ -290,25 +291,44 @@ func TestRemoveDoneRefusedWhileImporting(t *testing.T) {
 	}
 }
 
-// A read-only Downloader keeps its finished downloads.
+// A read-only Downloader keeps its finished downloads: Remove ends only
+// HolyArrs' record and hides the job from Downloads (#2547), even when the
+// person asked to delete the files. While the files are placed it waits.
 func TestRemoveDoneReadOnlyDownloader(t *testing.T) {
 	w, m, id, eng := seededDownload(t, "qbittorrent", `{}`, Job{Detail: "uploading"})
 	if err := execSQL(w, `UPDATE downloaders SET writable = 0`); err != nil {
 		t.Fatal(err)
 	}
 	m.Forget(w.download(t, id).DownloaderID)
-	if err := m.Remove(context.Background(), id, RemoveChoice{}, luis, "luis"); !errors.Is(err, ErrDownloaderReadOnly) || len(eng.removed) != 0 {
+	if err := execSQL(w, `UPDATE imports SET state = 'placing'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Remove(context.Background(), id, RemoveChoice{DeleteFiles: true}, luis, "luis"); !errors.Is(err, ErrImporting) {
+		t.Fatalf("while placing: %v", err)
+	}
+	if err := execSQL(w, `UPDATE imports SET state = 'done'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Remove(context.Background(), id, RemoveChoice{DeleteFiles: true, InClient: InClientRemove}, luis, "luis"); err != nil || len(eng.removed) != 0 {
 		t.Fatalf("%v %v", err, eng.removed)
 	}
-	if d := w.download(t, id); d.State != "finished" {
+	d := w.download(t, id)
+	if d.State != "cleaned" {
 		t.Fatalf("download %s", d.State)
+	}
+	var pending *int64
+	if err := m.Store.Read().QueryRow("SELECT removal_pending FROM downloads WHERE id = ?", id).Scan(&pending); err != nil || pending != nil && *pending != 0 {
+		t.Fatalf("a client removal was queued: %v %v", pending, err)
+	}
+	if !hiddenKeys(context.Background(), m.Store.Read())[clientKey{d.DownloaderID, strings.ToLower(d.ExternalID)}] {
+		t.Fatal("job not hidden")
 	}
 }
 
 // The Downloader refuses: the person is told at once, History says it, and
 // the remove is asked again on a later sync.
 func TestRemoveDoneClientRefusalSaidAndRetried(t *testing.T) {
-	_, m, id, se := seededDownload(t, "qbittorrent", `{}`, Job{Detail: "uploading"})
+	w, m, id, se := seededDownload(t, "qbittorrent", `{}`, Job{Detail: "uploading"})
 	eng := &diskEngine{seedEngine: se, fail: errors.New("qBittorrent said no")}
 	m.Engine = func(domain.Downloader) (Engine, error) { return eng, nil }
 	note, err := m.RemoveSaid(context.Background(), id, RemoveChoice{}, luis, "luis")
@@ -320,6 +340,11 @@ func TestRemoveDoneClientRefusalSaidAndRetried(t *testing.T) {
 		t.Fatalf("not waiting to retry: %v", err)
 	}
 	eng.fail = nil
+	m.retryRemovals(context.Background())
+	if len(se.removed) != 0 {
+		t.Fatalf("asked again before the wait was over: %v", se.removed)
+	}
+	w.advance(2 * time.Minute)
 	m.retryRemovals(context.Background())
 	if len(se.removed) != 1 {
 		t.Fatalf("retry removed %v", se.removed)
@@ -338,7 +363,7 @@ func TestDownloadsViewDoneRowRemovable(t *testing.T) {
 		t.Fatalf("owner %+v", r)
 	}
 	exec41(t, x.s, `UPDATE downloaders SET writable = 0`)
-	if r := viewAs(t, x, owner); len(r) != 1 || r[0].CanAct {
+	if r := viewAs(t, x, owner); len(r) != 1 || r[0].CanAct || !r[0].HideOnly {
 		t.Fatalf("read-only Downloader %+v", r)
 	}
 	exec41(t, x.s, `UPDATE downloaders SET writable = 1`)

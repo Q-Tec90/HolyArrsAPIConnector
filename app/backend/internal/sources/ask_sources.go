@@ -22,7 +22,8 @@ import (
 // for this search or not. When none has, the untagged Sources are asked too
 // and note says so. When they have but this search has no Source left to ask
 // (a Source taken through the Pick rules' tags counts), nobody is asked and
-// note is the line that says why (keptApart tells the two apart).
+// note is the line that says why (keptApart tells the two apart). RSS Sources
+// cannot be asked: what they still have for q.slots comes from feedLosers.
 func (s *Searcher) askAll(ctx context.Context, r *jobs.Run, q Query, hand, tv bool, ti mediafiles.Title, versionID int64, ruleTags []string) (all []found, failures []string, answered int, skipped []skippedSource, note string, err error) {
 	ruleTags = mediafiles.CleanTags(ruleTags) // Source tags are stored this way
 	now := time.Now().UTC()
@@ -34,12 +35,16 @@ func (s *Searcher) askAll(ctx context.Context, r *jobs.Run, q Query, hand, tv bo
 	if err != nil {
 		return nil, nil, 0, nil, "", err
 	}
+	lost, err := s.feedLosers(ctx, ti, versionID, q.slots, q.pass, ruleTags)
+	if err != nil {
+		return nil, nil, 0, nil, "", err
+	}
 	every := slices.Clone(srcs)
 	srcs = slices.DeleteFunc(srcs, func(src domain.Source) bool {
 		// Untagged Sources are no part of a search kept to tagged ones; nothing is said about them.
 		return src.State == "disabled" || cp.only && len(src.Tags) == 0 || src.Format == "rss" || hand && !src.UseFor.HandSearch || !hand && !src.UseFor.AutoSearch || tv && !handlesTV(src) || q.Music && !handlesMusic(src) || !tv && !q.Music && !handlesMovies(src)
 	})
-	if cp.only && !slices.ContainsFunc(srcs, func(src domain.Source) bool {
+	if cp.only && len(lost) == 0 && !slices.ContainsFunc(srcs, func(src domain.Source) bool {
 		return cp.takes(src.Tags, ruleTags) && mediafiles.RulesTakeSource(src.Tags, ruleTags) && !pausedNow(src, now)
 	}) {
 		if line := cp.keptApartLine(every, ti.Kind, hand, now); line != "" {
@@ -50,6 +55,9 @@ func (s *Searcher) askAll(ctx context.Context, r *jobs.Run, q Query, hand, tv bo
 		note = folderTagsNote
 	}
 	for i, src := range srcs {
+		if !q.pass.takes(src) {
+			continue
+		}
 		has := strings.Join(src.Tags, ", ")
 		if !cp.takes(src.Tags, ruleTags) {
 			skipped = append(skipped, skippedSource{ID: src.ID, Name: src.Name, Why: tagsWhy + has + ") are not on this title"})
@@ -92,6 +100,7 @@ func (s *Searcher) askAll(ctx context.Context, r *jobs.Run, q Query, hand, tv bo
 		if err == nil {
 			own := &dropTally{}
 			qq.drops = own
+			qq.hand = hand
 			items, slowed, err = cl.searchNamed(ctx, qq, qq.other.n)
 			q.drops.add(src.Name, own.take())
 		}
@@ -120,7 +129,8 @@ func (s *Searcher) askAll(ctx context.Context, r *jobs.Run, q Query, hand, tv bo
 			all = append(all, found{src: src, item: item, keys: secretValues(cl.cfg)})
 		}
 	}
-	return all, failures, answered, skipped, note, nil
+	// Last, so a Release a Source just listed wins over its stored copy.
+	return append(all, lost...), failures, answered, skipped, note, nil
 }
 
 // skippedSource is a Source a search could not use: paused, or failed this
@@ -165,6 +175,25 @@ func noAnswer(failures []string, answered int, skipped []skippedSource) (reason 
 		return "no Source takes this title's tags: " + strings.Join(failures, "; "), map[string]any{"sources": skipped}, true, false
 	}
 	return "no Source answered: " + strings.Join(failures, "; "), map[string]any{"sources": skipped}, true, failed
+}
+
+// endNoAnswer ends a search no Source answered. One HolyArrs runs on its own
+// asks again in a few minutes while a Source is only out of reach: a missed
+// nightly search runs as soon as the computer is on, before its VPN or
+// Prowlarr is up, and would otherwise wait for the next night. Its later
+// tries add nothing to History.
+func (s *Searcher) endNoAnswer(ctx context.Context, r *jobs.Run, by domain.Actor, titleID, slotID int64, reason string, data map[string]any, skipped []skippedSource, failed, person bool) error {
+	down := !person && slices.ContainsFunc(skipped, func(k skippedSource) bool { return k.Why == KindDown })
+	if !down || r.Job.Attempt <= 1 {
+		s.addEvent(ctx, by, &r.Job.ID, titleID, slotID, EventSearchFailed, reason, data)
+	}
+	switch {
+	case down && r.Job.Attempt < r.Job.MaxAttempts:
+		return r.Later(errors.New(reason))
+	case failed:
+		return errors.New(reason)
+	}
+	return nil
 }
 
 // folderTagsNote is what a search says when its Library folder asks only tagged

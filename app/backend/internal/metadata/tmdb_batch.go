@@ -15,7 +15,7 @@ import (
 // BatchTMDBPath is the metadata server's route for many TMDB reads in one
 // request. Servers before it answer the route with an error; the reads then
 // go one by one as before.
-const BatchTMDBPath = "/v1/batch/tmdb"
+const BatchTMDBPath = "/metadata/v1/batch/tmdb"
 
 // Batch limits: the server takes at most 40 reads a request, and a request
 // line of at most 4096 bytes.
@@ -63,12 +63,13 @@ func (t *TMDB) batchOff(now time.Time) bool {
 // Prefetch asks the metadata server for many reads in few requests and keeps
 // the answers as get would, so the reads that follow are answered here. It
 // returns how many reads it kept. Reads it could not get (refused, failed,
-// own key, an older server) are left alone: get asks for them one by one.
+// own key, an older server, the server down) are left alone: get asks for
+// them one by one.
 func (t *TMDB) Prefetch(ctx context.Context, reads []TMDBRead) int {
 	r := t.route(ctx)
 	base := r.base()
 	server, ok := strings.CutSuffix(base, TMDBPath)
-	if r.Off || !ok || r.Access == nil || noCache(ctx) || t.batchOff(time.Now()) {
+	if r.Off || !ok || r.Access == nil || noCache(ctx) || t.batchOff(time.Now()) || r.Fallback.down() {
 		return 0
 	}
 	var todo []TMDBRead

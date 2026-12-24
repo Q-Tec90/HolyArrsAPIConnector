@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chooseWarnings, facts, feedMinutesOk, keyReasons, languagesOf, listedName, pager, sortReleases, sourcesOf, verdict, verdictTone } from './releases.ts';
+import { allChosen, chooseWarnings, facts, feedMinutesOk, keyReasons, languagesOf, listedName, pager, releaseAge, sortReleases, sourcesOf, verdict, verdictTone } from './releases.ts';
 import type { ReleaseView } from '../core/types.ts';
 import type { SearchView } from '../core/types.ts';
 
@@ -14,13 +14,23 @@ function rel(over: Partial<ReleaseView> = {}): ReleaseView {
 describe('verdicts', () => {
 	it('names what happened', () => {
 		expect(verdict(rel())).toBe('Would be chosen');
-		expect(verdict(rel({ state: 'chosen' }))).toBe('Chosen');
+		expect(verdict(rel({ state: 'chosen' }))).toBe('Previously chosen');
 		expect(verdict(rel({ outcome: 'held' }))).toBe('Would be held');
 		expect(verdict(rel({ outcome: 'passed_over' }))).toBe('Passed over');
 		expect(verdict(rel({ outcome: 'refused', state: 'refused' }))).toBe('Turned away by the rules');
 		expect(verdict(rel({ outcome: 'refused', state: 'turned_down' }))).toBe('Turned down');
 		expect(verdict(rel({ outcome: 'held', state: 'held' }))).toBe('Held');
 		expect(verdict(rel({ outcome: '', state: 'seen' }))).toBe('Judged');
+	});
+	it('only counts saved choices, including forced picks, as previously chosen', () => {
+		const picked = rel({ state: 'chosen' });
+		const forced = rel({ state: 'chosen', passed: false, outcome: 'refused' });
+		expect(verdict(forced)).toBe('Previously chosen');
+		expect(allChosen([])).toBe(false);
+		expect(allChosen([picked, forced])).toBe(true);
+		expect(allChosen([picked, rel()])).toBe(false);
+		expect(allChosen([picked, rel({ outcome: 'passed_over' })])).toBe(false);
+		expect(allChosen([picked, rel({ state: 'refused', outcome: 'refused', passed: false })])).toBe(false);
 	});
 	it('colours them', () => {
 		expect(verdictTone(rel({ state: 'chosen' }))).toBe('red');
@@ -101,9 +111,9 @@ describe('albums', () => {
 
 describe('Choose a release filters and points sort (#539)', () => {
 	const list = [
-		rel({ id: 1, source_name: 'Usenet One', points: 10, rank: 1, read: { languages: ['fr'] } as ReleaseView['read'] }),
-		rel({ id: 2, source_name: 'Torrent Hub', points: 40, rank: 2, read: { languages: ['fr', 'en'] } as ReleaseView['read'] }),
-		rel({ id: 3, source_name: 'Torrent Hub', points: 25, passed: false, outcome: 'refused', rank: 0 }),
+		rel({ id: 1, source_id: 8, source_name: 'Usenet One', points: 10, rank: 1, read: { languages: ['fr'] } as ReleaseView['read'] }),
+		rel({ id: 2, source_id: 5, source_name: 'Torrent Hub', points: 40, rank: 2, read: { languages: ['fr', 'en'] } as ReleaseView['read'] }),
+		rel({ id: 3, source_id: 5, source_name: 'Torrent Hub', points: 25, passed: false, outcome: 'refused', rank: 0 }),
 		rel({ id: 4, source_name: '', points: -5, rank: 3 })
 	];
 	it('sorts by points, refused ones included, highest first', () => {
@@ -113,10 +123,30 @@ describe('Choose a release filters and points sort (#539)', () => {
 		expect(sortReleases(list, 'best').map((r) => r.id)).toEqual([1, 2, 4, 3]);
 	});
 	it('lists each source once, A to Z, skipping blanks', () => {
-		expect(sourcesOf(list)).toEqual(['Torrent Hub', 'Usenet One']);
+		expect(sourcesOf(list)).toEqual([{ id: 5, name: 'Torrent Hub' }, { id: 8, name: 'Usenet One' }]);
 	});
 	it('lists read languages, most common first', () => {
 		expect(languagesOf(list)).toEqual(['fr', 'en']);
 		expect(languagesOf([rel()])).toEqual([]);
+	});
+});
+
+describe('release age', () => {
+	const now = Date.parse('2026-01-10T12:00:00Z');
+	const ago = (ms: number) => new Date(now - ms).toISOString();
+	const H = 36e5;
+	it('counts minutes under an hour and hours under 72 hours', () => {
+		expect(releaseAge(ago(5 * 6e4), now)).toBe('5m');
+		expect(releaseAge(ago(0), now)).toBe('0m');
+		expect(releaseAge(ago(H), now)).toBe('1h');
+		expect(releaseAge(ago(23 * H + 59 * 6e4), now)).toBe('23h');
+		expect(releaseAge(ago(38 * H), now)).toBe('38h');
+		expect(releaseAge(ago(71 * H + 59 * 6e4), now)).toBe('71h');
+	});
+	it('goes to days, months and years from 72 hours', () => {
+		expect(releaseAge(ago(72 * H), now)).toBe('3 days');
+		expect(releaseAge(ago(10 * 24 * H), now)).toBe('10 days');
+		expect(releaseAge(ago(90 * 24 * H), now)).toBe('3 months');
+		expect(releaseAge(ago(800 * 24 * H), now)).toBe('2 yrs');
 	});
 });

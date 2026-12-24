@@ -2,8 +2,6 @@ package sources
 
 import (
 	"context"
-	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	htmlesc "html"
@@ -11,13 +9,14 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/sources/cards"
 )
 
 // Built-in sites: a Source with format "site" reads one of these sites
@@ -57,10 +56,27 @@ type Site struct {
 
 // Sites lists the built-in sites, in the order the add form shows them.
 var Sites = []Site{
-	{ID: "knaben", Name: "Knaben", URL: "https://api.knaben.org", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
-	{ID: "torrentscsv", Name: "TorrentsCSV", URL: "https://torrents-csv.com", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
-	{ID: "subsplease", Name: "SubsPlease", URL: "https://subsplease.org", Kinds: []string{"tv"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	cardSite("knaben"),
+	cardSite("torrentscsv"),
+	cardSite("subsplease"),
+	cardSite("nyaa"),
+	cardSite("yts"),
+	cardSite("acgrip"),
+	cardSite("eztv"),
+	cardSite("internetarchive"),
+	cardSite("mikan"),
+	cardSite("torrentday"),
+	cardSite("torrentleech"),
+	{ID: "unit3d", Name: "UNIT3D", Private: true, Kinds: []string{"movie", "tv"}, GapMS: 2500, PerHour: 100, TimeoutMS: 30000},
 	{ID: "iptorrents", Name: "IPTorrents", URL: "https://iptorrents.com", Private: true, Kinds: []string{"movie", "tv", "music"}, GapMS: 3000, PerHour: 60, TimeoutMS: 30000},
+	{ID: "thepiratebay", Name: "The Pirate Bay", URL: "https://apibay.org", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "limetorrents", Name: "LimeTorrents", URL: "https://www.limetorrents.lol", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "tokyotoshokan", Name: "Tokyo Toshokan", URL: "https://www.tokyotosho.info", Kinds: []string{"movie", "tv"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "bangumimoe", Name: "Bangumi Moe", URL: "https://bangumi.moe", Kinds: []string{"movie", "tv"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "torrentdownload", Name: "TorrentDownload", URL: "https://www.torrentdownload.info", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "1337x", Name: "1337x", URL: "https://1337x.to", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "torrent9", Name: "Torrent9", URL: "https://www7.torrent9.to", Kinds: []string{"movie", "tv"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
+	{ID: "bigfangroup", Name: "BigFANGroup", URL: "https://bigfangroup.org", Kinds: []string{"movie", "tv", "music"}, GapMS: 2000, PerHour: 100, TimeoutMS: 20000},
 }
 
 // SiteByID finds a built-in site.
@@ -80,6 +96,14 @@ func (c *Client) siteCaps() (Caps, error) {
 	}
 	caps := Caps{Search: true, TVSearch: slices.Contains(s.Kinds, "tv"), MovieSearch: slices.Contains(s.Kinds, "movie"),
 		MusicSearch: slices.Contains(s.Kinds, "music"), Params: map[string][]string{"search": {"q"}}}
+	if card := cards.Current()[s.ID]; s.ID == "thepiratebay" || card != nil && card.SearchText == "imdb" {
+		if caps.MovieSearch {
+			caps.Params["movie"] = []string{"q", "imdbid"}
+		}
+		if card != nil && caps.TVSearch {
+			caps.Params["tv"] = []string{"q", "imdbid"}
+		}
+	}
 	for _, k := range s.Kinds {
 		caps.Categories = append(caps.Categories, DefaultCategories[k]...)
 	}
@@ -124,10 +148,18 @@ func (c *Client) siteSearch(ctx context.Context, q Query, observer func(string, 
 	if q.feed {
 		op = "feed"
 	}
+	base := strings.TrimRight(c.cfg.URL, "/")
+	// A repeated search by episode number is answered before it waits or counts.
+	if card := cards.Current()[c.cfg.Site]; card != nil && card.SearchText == "episode_number" && !q.feed {
+		if b, ok, _ := cardRequest(card, base, q, c.cfg.APIKey); ok {
+			if items, ok := c.answerAgain(b.URL); ok {
+				return items, nil
+			}
+		}
+	}
 	if err := c.wait(ctx); err != nil {
 		return nil, err
 	}
-	base := strings.TrimRight(c.cfg.URL, "/")
 	text := siteText(q)
 	start := time.Now()
 	items, err := c.siteCall(ctx, base, text, q)
@@ -138,48 +170,28 @@ func (c *Client) siteSearch(ctx context.Context, q Query, observer func(string, 
 }
 
 func (c *Client) siteCall(ctx context.Context, base, text string, q Query) ([]Item, error) {
+	if card := cards.Current()[c.cfg.Site]; card != nil {
+		return c.cardSearch(ctx, card, base, q)
+	}
 	switch c.cfg.Site {
-	case "knaben":
-		body := map[string]any{"search_type": "100%", "search_field": "title", "query": text, "size": 100,
-			"hide_unsafe": true, "hide_xxx": true, "order_by": "seeders", "order_direction": "desc"}
-		if text == "" {
-			body["order_by"] = "date"
-			delete(body, "search_field")
-			delete(body, "query")
-		}
-		if cats := knabenCategories(q); len(cats) > 0 {
-			body["categories"] = cats
-		}
-		payload, _ := json.Marshal(body)
-		raw, err := c.send(ctx, http.MethodPost, base+"/v1", payload, http.Header{"Content-Type": {"application/json"}})
-		if err != nil {
-			return nil, err
-		}
-		return parseKnaben(raw)
-	case "torrentscsv":
-		if text == "" {
-			// The site has no newest list; it only searches.
-			return nil, nil
-		}
-		raw, err := c.send(ctx, http.MethodGet, base+"/service/search?"+url.Values{"q": {text}, "size": {"100"}}.Encode(), nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		return parseTorrentsCSV(raw)
-	case "subsplease":
-		v := url.Values{"tz": {"UTC"}}
-		if text == "" {
-			v.Set("f", "latest")
-		} else {
-			// The site names episodes "Show - 05" and knows no S01E05, so search the title alone.
-			v.Set("f", "search")
-			v.Set("s", textQuery(Query{Title: q.Title}))
-		}
-		raw, err := c.send(ctx, http.MethodGet, base+"/api/?"+v.Encode(), nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		return parseSubsPlease(raw)
+	case siteUnit3D:
+		return c.unit3dSearch(ctx, base, q)
+	case "thepiratebay":
+		return c.tpbSearch(ctx, base, text, q)
+	case "limetorrents":
+		return c.limeTorrentsSearch(ctx, base, text, q)
+	case "tokyotoshokan":
+		return c.tokyoToshokanSearch(ctx, base, q)
+	case "bangumimoe":
+		return c.bangumiMoeSearch(ctx, base, q)
+	case "torrentdownload":
+		return c.torrentDownloadSearch(ctx, base, text, q)
+	case "1337x":
+		return c.search1337x(ctx, base, text, q)
+	case "torrent9":
+		return c.torrent9Search(ctx, base, text, q)
+	case "bigfangroup":
+		return c.bigFanGroupSearch(ctx, base, q)
 	case "iptorrents":
 		if c.cfg.SiteLogin == "cookie" {
 			cookie := iptCookie(c.cfg.APIKey)
@@ -234,146 +246,7 @@ func (c *Client) siteCall(ctx context.Context, base, text string, q Query) ([]It
 	return nil, &Error{Kind: KindBroken, Msg: "unknown built-in site"}
 }
 
-// knabenCategories maps the query's media type to Knaben's top categories.
-func knabenCategories(q Query) []int {
-	switch {
-	case q.feed:
-		return nil
-	case q.Music:
-		return []int{1000000}
-	case q.TV:
-		return []int{2000000}
-	default:
-		return []int{3000000}
-	}
-}
-
 func intPtr(n int) *int { return &n }
-
-func parseKnaben(raw []byte) ([]Item, error) {
-	var x struct {
-		Hits []struct {
-			Title    string `json:"title"`
-			Bytes    int64  `json:"bytes"`
-			Seeders  int    `json:"seeders"`
-			Peers    int    `json:"peers"`
-			Hash     string `json:"hash"`
-			Magnet   string `json:"magnetUrl"`
-			Link     string `json:"link"`
-			Details  string `json:"details"`
-			ID       string `json:"id"`
-			Date     string `json:"date"`
-			Category string `json:"category"`
-		} `json:"hits"`
-	}
-	if err := json.Unmarshal(raw, &x); err != nil {
-		return nil, &Error{Kind: KindBroken, Msg: "Knaben answered with something that is not its search list"}
-	}
-	out := make([]Item, 0, len(x.Hits))
-	for _, h := range x.Hits {
-		it := Item{Title: strings.TrimSpace(h.Title), GUID: h.ID, Link: h.Magnet, Size: h.Bytes, Protocol: "torrent",
-			Seeders: intPtr(h.Seeders), Peers: intPtr(h.Seeders + h.Peers)}
-		if it.Link == "" {
-			it.Link = h.Link
-		}
-		if it.GUID == "" {
-			it.GUID = h.Details
-		}
-		it.InfoURL = webLink(h.Details)
-		if hash := strings.ToLower(strings.TrimSpace(h.Hash)); releasename.ValidInfoHash(hash) {
-			it.InfoHash = hash
-		}
-		if t, err := time.Parse(time.RFC3339, h.Date); err == nil {
-			it.Published = t.UTC()
-		}
-		if it.Title != "" && it.Link != "" {
-			out = append(out, it)
-		}
-	}
-	return out, nil
-}
-
-func parseTorrentsCSV(raw []byte) ([]Item, error) {
-	var x struct {
-		Torrents []struct {
-			Hash     string `json:"infohash"`
-			Name     string `json:"name"`
-			Size     int64  `json:"size_bytes"`
-			Created  int64  `json:"created_unix"`
-			Seeders  int    `json:"seeders"`
-			Leechers int    `json:"leechers"`
-		} `json:"torrents"`
-	}
-	if err := json.Unmarshal(raw, &x); err != nil {
-		return nil, &Error{Kind: KindBroken, Msg: "TorrentsCSV answered with something that is not its search list"}
-	}
-	out := make([]Item, 0, len(x.Torrents))
-	for _, t := range x.Torrents {
-		hash := strings.ToLower(strings.TrimSpace(t.Hash))
-		name := strings.TrimSpace(t.Name)
-		if !releasename.ValidInfoHash(hash) || name == "" {
-			continue
-		}
-		it := Item{Title: name, GUID: hash, InfoHash: hash, Size: t.Size, Protocol: "torrent",
-			Link:    "magnet:?xt=urn:btih:" + hash + "&dn=" + url.QueryEscape(name),
-			Seeders: intPtr(t.Seeders), Peers: intPtr(t.Seeders + t.Leechers)}
-		if t.Created > 0 {
-			it.Published = time.Unix(t.Created, 0).UTC()
-		}
-		out = append(out, it)
-	}
-	return out, nil
-}
-
-func parseSubsPlease(raw []byte) ([]Item, error) {
-	// An empty search answers with an empty list rather than an object.
-	if s := strings.TrimSpace(string(raw)); s == "[]" || s == "" {
-		return nil, nil
-	}
-	var x map[string]struct {
-		Release   string `json:"release_date"`
-		Show      string `json:"show"`
-		Episode   string `json:"episode"`
-		Downloads []struct {
-			Res    string `json:"res"`
-			Magnet string `json:"magnet"`
-		} `json:"downloads"`
-	}
-	if err := json.Unmarshal(raw, &x); err != nil {
-		return nil, &Error{Kind: KindBroken, Msg: "SubsPlease answered with something that is not its release list"}
-	}
-	keys := make([]string, 0, len(x))
-	for k := range x {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var out []Item
-	for _, k := range keys {
-		e := x[k]
-		var when time.Time
-		if t, err := time.Parse(time.RFC1123Z, e.Release); err == nil {
-			when = t.UTC()
-		}
-		for _, d := range e.Downloads {
-			m, err := url.Parse(d.Magnet)
-			if err != nil || m.Scheme != "magnet" {
-				continue
-			}
-			mq := m.Query()
-			name := strings.TrimSpace(mq.Get("dn"))
-			if name == "" {
-				name = fmt.Sprintf("[SubsPlease] %s - %s (%sp)", e.Show, e.Episode, d.Res)
-			}
-			it := Item{Title: name, GUID: d.Magnet, Link: d.Magnet, Protocol: "torrent", Published: when}
-			it.Size, _ = strconv.ParseInt(mq.Get("xl"), 10, 64)
-			if h := magnetHash(mq.Get("xt")); h != "" {
-				it.InfoHash = h
-			}
-			out = append(out, it)
-		}
-	}
-	return out, nil
-}
 
 // magnetHash reads the info hash of a magnet's xt, in hex or base32.
 func magnetHash(xt string) string {
@@ -549,7 +422,8 @@ func (k iptKey) cookie() string {
 }
 
 var (
-	iptRow = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
+	iptTable = regexp.MustCompile(`(?is)<table\b[^>]*\bid\s*=\s*(?:"torrents"|'torrents'|torrents\b)[^>]*>(.*?)</table>`)
+	iptRow   = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
 	// The title link is the row's "hv" link; the site has pointed it at
 	// /t/<id> and at /details.php?id=<id> over time, so either address counts.
 	iptAnchor  = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
@@ -557,7 +431,8 @@ var (
 	iptHV      = regexp.MustCompile(`(?is)\bclass\s*=\s*["'][^"']*\bhv\b`)
 	iptDetails = regexp.MustCompile(`(?i)^/(?:details\.php\?id=|t/)\d+`)
 	iptDL      = regexp.MustCompile(`(?is)href="(/download\.php/[^"]+\.torrent)"`)
-	iptCell    = regexp.MustCompile(`(?is)<td[^>]*>(.*?)</td>`)
+	iptCell    = regexp.MustCompile(`(?is)<td\b[^>]*>`)
+	iptTooltip = regexp.MustCompile(`(?is)<div\b[^>]*\bclass\s*=\s*["'][^"']*\btTip\b[^"']*["'][^>]*>.*?</div>`)
 	iptTags    = regexp.MustCompile(`(?s)<[^>]+>`)
 	iptSizeRe  = regexp.MustCompile(`(?i)([\d.,]+)\s*([KMGT]i?B)`)
 	iptSeeders = regexp.MustCompile(`(?is)class="[^"]*t_seeders[^"]*"[^>]*>\s*([\d,]+)`)
@@ -570,6 +445,9 @@ func cellText(s string) string {
 
 // parseSize reads "1.4 GB" style sizes.
 func parseSize(s string) int64 {
+	// HTML sizes can separate the value and unit with &nbsp; (or a narrow
+	// nonbreaking space), which regexp's ASCII-only \s does not match.
+	s = strings.Join(strings.Fields(cellText(s)), " ")
 	m := iptSizeRe.FindStringSubmatch(s)
 	if m == nil {
 		return 0
@@ -612,7 +490,7 @@ func parseIPTorrentsFeed(raw []byte) ([]Item, error) {
 			Description string `xml:"description"`
 		} `xml:"channel>item"`
 	}
-	if xml.Unmarshal(raw, &x) != nil {
+	if outbound.UnmarshalNamesXML(raw, &x) != nil {
 		return items, nil
 	}
 	said := make(map[string]string, len(x.Items))
@@ -643,6 +521,11 @@ func parseIPTorrents(raw []byte, base, passkey string) ([]Item, error) {
 	if iptSignIn(page) {
 		return nil, &Error{Kind: KindLoginRefused, Msg: "IPTorrents shows its sign-in page; give the Source your user id and your passkey instead of a cookie"}
 	}
+	// Featured tables sit above the results and may omit their row endings.
+	// Read the search table on full pages; keep accepting bare row samples.
+	if table := iptTable.FindStringSubmatch(page); table != nil {
+		page = table[1]
+	}
 	var out []Item
 	links := 0
 	for _, row := range iptRow.FindAllStringSubmatch(page, -1) {
@@ -660,8 +543,11 @@ func parseIPTorrents(raw []byte, base, passkey string) ([]Item, error) {
 		if passkey != "" {
 			it.Link += "?torrent_pass=" + url.QueryEscape(passkey)
 		}
-		for _, c := range iptCell.FindAllStringSubmatch(r, -1) {
-			if n := parseSize(cellText(c[1])); n > 0 && it.Size == 0 && !strings.Contains(c[1], "details.php") {
+		// HTML permits </td> to be omitted. The browser adds it when copying
+		// a row, but the original response may only contain the opening tags.
+		cells := iptCell.Split(r, -1)[1:]
+		for _, c := range cells {
+			if n := parseSize(cellText(c)); n > 0 && it.Size == 0 && !strings.Contains(c, "details.php") && !iptHV.MatchString(c) {
 				it.Size = n
 			}
 		}
@@ -671,6 +557,15 @@ func parseIPTorrents(raw []byte, base, passkey string) ([]Item, error) {
 			if l := iptLeech.FindStringSubmatch(r); l != nil {
 				p, _ := strconv.Atoi(strings.ReplaceAll(l[1], ",", ""))
 				it.Peers = intPtr(n + p)
+			}
+		}
+		// Current pages use plain final columns: snatches, seeders, leechers.
+		// The optional files column changes earlier indexes, not these two.
+		if it.Seeders == nil && len(cells) >= 9 {
+			seeds, se := strconv.Atoi(strings.ReplaceAll(cellText(cells[len(cells)-2]), ",", ""))
+			leeches, le := strconv.Atoi(strings.ReplaceAll(cellText(cells[len(cells)-1]), ",", ""))
+			if se == nil && le == nil && seeds >= 0 && leeches >= 0 {
+				it.Seeders, it.Peers = intPtr(seeds), intPtr(seeds+leeches)
 			}
 		}
 		if it.Title != "" {
@@ -694,7 +589,7 @@ func iptTitleLink(row string) (href, title string) {
 		if h == nil {
 			continue
 		}
-		addr, text := htmlesc.UnescapeString(h[1]), cellText(a[2])
+		addr, text := htmlesc.UnescapeString(h[1]), cellText(iptTooltip.ReplaceAllString(a[2], ""))
 		if text == "" || !strings.HasPrefix(addr, "/") || strings.HasPrefix(addr, "/download.php") {
 			continue
 		}
@@ -708,10 +603,10 @@ func iptTitleLink(row string) (href, title string) {
 	return fallback[0], fallback[1]
 }
 
-// siteTest reads the site's newest list; TorrentsCSV has none, so it runs one small search.
+// siteTest reads the site's newest list; a site with none runs one small search.
 func (c *Client) siteTest(ctx context.Context) (int, error) {
 	q := Query{feed: true}
-	if c.cfg.Site == "torrentscsv" {
+	if card := cards.Current()[c.cfg.Site]; card != nil && card.Latest == nil {
 		q = Query{Title: "linux"}
 	}
 	items, err := c.siteSearch(ctx, q, c.cfg.Observe)
@@ -724,6 +619,9 @@ func (c *Client) siteTest(ctx context.Context) (int, error) {
 // fetches the file with this cookie and sends the file instead. Nil for
 // every other Source, and the cookie is never put in a link.
 func FileHeader(ctx context.Context, src domain.Source, sec SecretReader) (http.Header, error) {
+	if card := cards.Current()[src.Extra[extraSiteKind]]; card != nil && card.SignIn.Type == "cookie" {
+		return cookieFileHeader(ctx, src, sec)
+	}
 	if src.Extra[extraSiteKind] != "iptorrents" {
 		return nil, nil
 	}
@@ -744,6 +642,19 @@ func FileHeader(ctx context.Context, src domain.Source, sec SecretReader) (http.
 	}
 	if c := k.cookie(); c != "" {
 		return http.Header{"Cookie": {c}}, nil
+	}
+	return nil, nil
+}
+
+// cookieFileHeader is the cookie a site card that signs in by cookie needs
+// for its files: such a site hands them out only to a signed-in browser.
+func cookieFileHeader(ctx context.Context, src domain.Source, sec SecretReader) (http.Header, error) {
+	cfg, err := ConfigFor(ctx, src, sec)
+	if err != nil {
+		return nil, err
+	}
+	if c := iptCookie(cfg.APIKey); c != "" {
+		return iptCookieHeader(c, cfg.SiteAgent), nil
 	}
 	return nil, nil
 }

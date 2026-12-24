@@ -127,7 +127,7 @@ func ValidOrder(o string) bool { return o == OrderAired || o == OrderDaily || o 
 
 // ShowDefaults are the show settings (What to pick).
 type ShowDefaults struct {
-	SeasonChoice string `json:"season_choice"` // all, future, latest, none
+	SeasonChoice string `json:"season_choice"` // all, future, latest, pilot, none
 	NewSeasons   string `json:"new_seasons"`   // all, none
 	EpisodeOrder string `json:"episode_order"` // aired, daily, absolute
 	Source       string `json:"details_source"`
@@ -210,6 +210,11 @@ const (
 	SeasonsFuture = "future"
 	SeasonsLatest = "latest"
 	SeasonsNone   = "none"
+	SeasonsPilot  = "pilot"
+	// SeasonsHave is for a show brought in from disk only: future, plus
+	// the episodes it has files for stay kept up to date, so they get
+	// better copies. Stored on the show as future.
+	SeasonsHave = "have"
 )
 
 // Episode orders a show can follow.
@@ -221,7 +226,7 @@ const (
 
 // Errors about shows.
 var (
-	ErrBadSeasonChoice = errors.New("seasons must be all, future, latest or none")
+	ErrBadSeasonChoice = errors.New("seasons must be all, future, latest, pilot or none")
 	ErrBadNewSeasons   = errors.New("new_seasons must be all or none")
 	ErrBadOrder        = errors.New("episode_order must be aired, daily or absolute")
 	ErrBadWait         = errors.New("episode_wait_minutes must be between 0 and 10080")
@@ -236,6 +241,7 @@ var (
 	ErrNoShowSources      = errors.New("show details sources are not set up")
 	ErrNoSuchSeason       = errors.New("the show has no such season")
 	ErrBadPackWindow      = errors.New("pack_window must be between 0 and 10")
+	ErrBadSeasonFolders   = errors.New("season_folders must be on, off or empty")
 )
 
 // MaxPackWindow is the most episodes ahead a season pack may fetch.
@@ -243,7 +249,7 @@ const MaxPackWindow = 10
 
 // ValidSeasonChoice reports whether c is a season choice.
 func ValidSeasonChoice(c string) bool {
-	return c == SeasonsAll || c == SeasonsFuture || c == SeasonsLatest || c == SeasonsNone
+	return c == SeasonsAll || c == SeasonsFuture || c == SeasonsLatest || c == SeasonsNone || c == SeasonsPilot
 }
 
 // activeStates are Slot states where a Download or File holds the episode.
@@ -257,6 +263,14 @@ type AdoptEpisodeFile struct {
 	Episodes []string `json:"episodes"` // S01E02, ...
 	Why      string   `json:"why,omitempty"`
 	Keys     [][2]int `json:"-"` // season, episode
+	// Check says how the episodes were found: agree (the episode name in
+	// the file name, or its running number, agrees with them, the same
+	// or close enough to confirm them), number (by the numbers alone),
+	// by_name (the numbers give another episode; the name placed it) or
+	// disagree (names or running number and numbers do not fit: left
+	// alone, or on TheTVDB kept by its numbers when the name is no
+	// episode's).
+	Check string `json:"check,omitempty"`
 }
 
 // StepSearchShow is the chain step after a new show's scan when it was
@@ -268,6 +282,7 @@ const StepSearchShow = "search_show"
 // search and the show Jobs. The shows package fills them in with UseShows.
 type ShowParts interface {
 	Refresh(ctx context.Context, titleID int64, by domain.Actor, jobID *int64) (RefreshOutcome, error)
+	ChangeMatch(ctx context.Context, titleID int64, id string, by domain.Actor) error
 	PlanAdopt(ctx context.Context, folderID int64, after string) (AdoptPlan, error)
 	AdoptOne(ctx context.Context, lf mediafiles.LibraryFolder, c AdoptChoice, by domain.Actor) (AdoptResult, error)
 	RecordFound(ctx context.Context, lf mediafiles.LibraryFolder, v mediafiles.Version, known map[string]bool, by domain.Actor) (int, error)
@@ -301,6 +316,7 @@ type noShows struct{}
 func (noShows) Refresh(context.Context, int64, domain.Actor, *int64) (RefreshOutcome, error) {
 	return RefreshOutcome{}, ErrNoShows
 }
+func (noShows) ChangeMatch(context.Context, int64, string, domain.Actor) error { return ErrNoShows }
 func (noShows) PlanAdopt(context.Context, int64, string) (AdoptPlan, error) {
 	return AdoptPlan{}, ErrNoShows
 }
@@ -313,3 +329,13 @@ func (noShows) RecordFound(context.Context, mediafiles.LibraryFolder, mediafiles
 func (noShows) OpenEpisodeGates(context.Context) (int, error)         { return 0, nil }
 func (noShows) SearchShow(context.Context, int64, domain.Actor) error { return ErrNoShows }
 func (noShows) RegisterJobs(*jobs.Queue)                              {}
+
+// EpisodeChecks counts, in a show folder's adopt plan, the files whose
+// episode name (or, with none, running number) agrees with the episodes
+// their numbers give, and the files whose numbers and episode name do not
+// fit, whether the name placed them, TheTVDB's numbers kept them or they
+// are left alone. AdoptCandidate.Unknown counts every file left alone.
+type EpisodeChecks struct {
+	Agree    int `json:"agree,omitempty"`
+	Disagree int `json:"disagree,omitempty"`
+}

@@ -28,6 +28,9 @@ var (
 	// ErrListCut comes with a Pressings list that is not the whole list
 	// (more pages than one lookup reads): use what came, remove nothing.
 	ErrListCut = errors.New("MusicBrainz listed more than one lookup reads")
+	// ErrEditionsLeftOut is an ErrListCut whose missing editions could not
+	// be read: the ones that came may not show what the album is.
+	ErrEditionsLeftOut = fmt.Errorf("some editions could not be read: %w", ErrListCut)
 	// ErrMusicUnavailable means MusicBrainz (or the mirror) gave no usable
 	// answer: an unexpected status, a refused or failed connection, or an
 	// answer too large or not JSON. Its words carry no status code.
@@ -489,7 +492,7 @@ func (m *MusicBrainz) Pressings(ctx context.Context, albumMBID string) ([]Pressi
 					Format   string `json:"format"`
 					Tracks   []struct {
 						ID        string `json:"id"`
-						Position  int    `json:"position"`
+						Position  *int   `json:"position"`
 						Title     string `json:"title"`
 						Length    *int   `json:"length"`
 						Recording struct {
@@ -518,9 +521,9 @@ func (m *MusicBrainz) Pressings(ctx context.Context, albumMBID string) ([]Pressi
 				p.Formats = append(p.Formats, md.Format)
 				for j, tr := range md.Tracks {
 					pos++
-					n := tr.Position
-					if n <= 0 {
-						n = j + 1
+					n := j + 1
+					if tr.Position != nil && *tr.Position >= 0 {
+						n = *tr.Position // a hidden pregap track is 0
 					}
 					t := Track{ID: strings.ToLower(tr.ID), RecordingID: strings.ToLower(tr.Recording.ID), Disc: disc, Number: n, Position: pos, Name: tr.Title}
 					if tr.Length != nil {

@@ -1,5 +1,6 @@
 // Plain words for health check kinds, results and stage states.
 import { t } from '#lib/core/i18n/i18n.svelte.ts';
+import { serverWords } from '#lib/core/i18n/server-words.ts';
 import type { HealthCheck } from '../core/types.ts';
 import type { StageState } from './types.ts';
 
@@ -19,7 +20,8 @@ const kinds: Record<string, string> = {
 	get save_folder() { return t('health.kind.saveFolder'); },
 	get same_downloader() { return t('health.kind.sameDownloader'); },
 	get trailers() { return t('health.kind.trailers'); },
-	get people_check() { return t('health.kind.peopleCheck'); }
+	get people_check() { return t('health.kind.peopleCheck'); },
+	get plugin_import_check() { return t('health.kind.pluginImportCheck'); }
 };
 
 // Stage or linked app kind to its label.
@@ -39,8 +41,14 @@ export function checkLabel(kind: string): string {
 
 // Avoids reading "Backups Backups" when subject and label overlap.
 export function checkName(kind: string, subject: string): { label: string; subject: string } {
+	// The subject is only the protocol: the row is that protocol's Downloader.
+	if (kind === 'no_downloader') return { label: t(subject === 'usenet' ? 'health.check.usenetDl' : 'health.check.torrentDl'), subject: '' };
 	const label = checkLabel(kind);
-	const s = (subject ?? '').trim();
+	// These subjects are fixed words that only repeat the label.
+	if (kind === 'backups' || kind === 'config_folder' || kind === 'config_disk' || kind === 'waiting_downloads' || kind === 'clear_waiting') return { label, subject: '' };
+	let s = (subject ?? '').trim();
+	// The server's own words; a Source, Downloader or folder name is shown as typed.
+	if (kind === 'trailers' || (kind === 'source' && s === 'Sources')) s = serverWords(s);
 	if (s && s.toLowerCase().startsWith(label.toLowerCase())) return { label: s, subject: '' };
 	if (s && label.toLowerCase().startsWith(s.toLowerCase())) return { label, subject: '' };
 	return { label, subject: s };

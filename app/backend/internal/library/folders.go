@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
 	"os"
 	"path"
 	"path/filepath"
@@ -170,6 +171,14 @@ func RoutedPaths(ctx context.Context, db database.Lister, paths, tags []string) 
 	return out
 }
 
+// MayMove says HolyArrs may change a Downloader's files. main sets it to
+// the importer's own rule; the default is the Downloader's own setting.
+var MayMove = func(d domain.Downloader) bool { return d.Writable }
+
+// movesFiles says imports from d move the files instead of linking them,
+// as the importer decides: a Usenet Downloader HolyArrs may change.
+func movesFiles(d domain.Downloader) bool { return d.Protocol == "usenet" && MayMove(d) }
+
 // LinkPaths is RoutedPaths for the Library folder at path, with one more
 // step: when one Downloader saves into several folders (often one per kind
 // of title, each on its own disk), the Library folder only needs hardlinks
@@ -188,8 +197,30 @@ func LinkPaths(ctx context.Context, db database.Lister, path string, paths, tags
 	for _, p := range paths {
 		in[p] = true
 	}
-	drop, alone := map[string]bool{}, map[string]bool{}
+	// Usenet files are moved, not hardlinked (nothing seeds them), so a
+	// folder only such Downloaders save into does not need hardlinks, as in
+	// Sonarr and Radarr (#1906). A read-only one keeps its files, so its
+	// imports still link and its folders still count.
+	usenet, linked := map[string]bool{}, map[string]bool{}
 	for _, d := range dls {
+		for _, m := range d.PathMap {
+			if movesFiles(d) {
+				usenet[m.Ours] = true
+			} else {
+				linked[m.Ours] = true
+			}
+		}
+	}
+	drop, alone := map[string]bool{}, map[string]bool{}
+	for p := range usenet {
+		if !linked[p] {
+			drop[p] = true
+		}
+	}
+	for _, d := range dls {
+		if movesFiles(d) {
+			continue
+		}
 		var own []string
 		for _, m := range d.PathMap {
 			if in[m.Ours] {
@@ -213,7 +244,7 @@ func LinkPaths(ctx context.Context, db database.Lister, path string, paths, tags
 	}
 	var out []string
 	for _, p := range paths {
-		if !drop[p] || alone[p] {
+		if !drop[p] || alone[p] && !usenet[p] {
 			out = append(out, p)
 		}
 	}
@@ -271,6 +302,25 @@ func FullPath(p string) bool {
 // drive root or overlaps the data folder dataDir. AddFolder refuses such a
 // path; the doctor warns about rows saved before this check.
 func UnsafeFolder(p, dataDir string) bool { return importer.UnsafeFolder(p, dataDir) }
+
+// FoldersOverlap says two Library folder paths overlap (the same folder,
+// or one inside the other), as adding a Library folder checks.
+func FoldersOverlap(a, b string) bool { return overlaps(a, b) }
+
+// FolderOverlapsKept says path overlaps a Library folder already kept, so
+// adding it as a Library folder would be refused.
+func FolderOverlapsKept(ctx context.Context, db database.Lister, path string) (bool, error) {
+	all, err := database.Select[mediafiles.LibraryFolder](ctx, db, "library_folders", "stand_in = 0")
+	if err != nil {
+		return false, err
+	}
+	for _, o := range all {
+		if overlaps(o.Path, path) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 func overlaps(a, b string) bool {
 	a, b = filepath.Clean(a), filepath.Clean(b)
@@ -425,6 +475,9 @@ type FolderChange struct {
 	LookOnly          *bool     `json:"look_only"`
 	// Flat changes only the setting: no file moves either way.
 	Flat *bool `json:"flat"`
+	// Process is what a plugin changes in each new file after import
+	// (held back).
+	Process *mediafiles.ProcessRecipe `json:"process_recipe"`
 }
 
 // UpdateFolder changes a Library folder's label, default Pick rules (id 0
@@ -488,6 +541,13 @@ func UpdateFolder(ctx context.Context, s *database.Store, id int64, c FolderChan
 		if c.Flat != nil {
 			lf.Flat = *c.Flat && lf.Kind == "movie"
 		}
+		if c.Process != nil && startup.FeatureOn(startup.ProcessFiles) {
+			r, err := folderRecipe(lf.Kind, *c.Process)
+			if err != nil {
+				return err
+			}
+			lf.Process = r
+		}
 		// Without tags there is nothing to keep to, and a tag typed later must not bring the switch back unasked.
 		if len(lf.NewTitleTags) == 0 {
 			lf.OnlyTaggedSources = false
@@ -503,6 +563,13 @@ func UpdateFolder(ctx context.Context, s *database.Store, id int64, c FolderChan
 // TagsFromFolder is the tags a title added into the folder starts with.
 func TagsFromFolder(lf mediafiles.LibraryFolder) []string {
 	return append([]string{}, lf.NewTitleTags...)
+}
+
+// TitleTags is the tags a title added into the folder starts with when the
+// person adding it typed some too: the folder's and the typed ones, cleaned
+// as one list, so a tag typed in another case is not kept twice.
+func TitleTags(lf mediafiles.LibraryFolder, typed []string) []string {
+	return mediafiles.CleanTags(append(TagsFromFolder(lf), typed...))
 }
 
 // freeLabel says whether label is free among the folders of kind (skipping
@@ -582,7 +649,7 @@ func DeleteFolder(ctx context.Context, s *database.Store, id int64) error {
 			return err
 		}
 		for _, rel := range held {
-			if st, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err == nil && st.Mode().IsRegular() {
+			if st, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err == nil && (st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0) {
 				return ErrFolderHeld
 			}
 		}
@@ -626,7 +693,11 @@ func DeleteFolder(ctx context.Context, s *database.Store, id int64) error {
 		if k, _ := res.RowsAffected(); k == 0 {
 			return database.ErrNotFound
 		}
-		return nil
+		// Out of its storage group too, so a later folder given the same id
+		// never joins that group by itself.
+		_, err = tx.Exec(`UPDATE storage_groups SET folder_ids = (SELECT json_group_array(value) FROM json_each(folder_ids) WHERE value != ?)
+			WHERE EXISTS (SELECT 1 FROM json_each(folder_ids) WHERE value = ?)`, id, id)
+		return err
 	})
 }
 

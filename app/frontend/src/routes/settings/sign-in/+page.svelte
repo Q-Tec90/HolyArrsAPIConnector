@@ -10,6 +10,7 @@
 	import SettingsLinks from '#lib/ui/SettingsLinks.svelte';
 	import PageHeader from '#lib/ui/PageHeader.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import FormActions from '#lib/ui/FormActions.svelte';
 	import TestTag from '#lib/ui/TestTag.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
@@ -43,7 +44,7 @@
 		join: 'nobody' | 'list' | 'everyone';
 		allow: string;
 	}
-	type WayName = 'plex' | 'jellyfin' | 'emby';
+	type WayName = 'plex' | 'jellyfin' | 'emby' | 'silo';
 	interface SignInSettings extends LocalSkip {
 		allowed_hosts?: string[];
 		require_two_factor_admins: boolean;
@@ -52,20 +53,23 @@
 		plex: Way;
 		jellyfin: Way;
 		emby: Way;
+		silo: Way;
 		plex_owner?: { linked: boolean; name: string; can_import: boolean };
 	}
 	const blank = (): Way => ({ on: false, url: '', server_id: '', join: 'nobody', allow: '' });
-	let ways = $state<Record<WayName, Way>>({ plex: blank(), jellyfin: blank(), emby: blank() });
+	let ways = $state<Record<WayName, Way>>({ plex: blank(), jellyfin: blank(), emby: blank(), silo: blank() });
 	let requireAdmins = $state(false);
 	let resetLink = $state(true);
 	let savingReset = $state(false);
 	let minLength = $state(4);
 	let savingMinLength = $state(false);
+	// Four bars for the shortest allowed password: under 8 weak, 8-11 fair, 12-15 good, 16 or more strong.
+	const lvl = $derived.by(() => { const n = Number(minLength) || 0; return n >= 16 ? 4 : n >= 12 ? 3 : n >= 8 ? 2 : 1; });
 	let savingWay = $state<WayName | ''>('');
 	const isOwner = $derived(session.s.role === 'owner');
-	const wayWord: Record<WayName, string> = { plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby' };
+	const wayWord: Record<WayName, string> = { plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby', silo: 'Silo' };
 	// The join rule as last saved: opening a way to everyone needs a confirm step.
-	let savedJoin = $state<Record<WayName, Way['join']>>({ plex: 'nobody', jellyfin: 'nobody', emby: 'nobody' });
+	let savedJoin = $state<Record<WayName, Way['join']>>({ plex: 'nobody', jellyfin: 'nobody', emby: 'nobody', silo: 'nobody' });
 	let plexOwner = $state({ linked: false, name: '', can_import: false });
 
 	// (a) Link my Plex account: a PIN the owner confirms on plex.tv themselves.
@@ -215,8 +219,8 @@
 		requireAdmins = r.require_two_factor_admins;
 		resetLink = r.owner_reset_link ?? true;
 		minLength = r.min_password_length ?? 8;
-		ways = { plex: { ...blank(), ...r.plex }, jellyfin: { ...blank(), ...r.jellyfin }, emby: { ...blank(), ...r.emby } };
-		savedJoin = { plex: ways.plex.join, jellyfin: ways.jellyfin.join, emby: ways.emby.join };
+		ways = { plex: { ...blank(), ...r.plex }, jellyfin: { ...blank(), ...r.jellyfin }, emby: { ...blank(), ...r.emby }, silo: { ...blank(), ...r.silo } };
+		savedJoin = { plex: ways.plex.join, jellyfin: ways.jellyfin.join, emby: ways.emby.join, silo: ways.silo.join };
 		if (r.plex_owner) plexOwner = r.plex_owner;
 	}
 
@@ -327,9 +331,9 @@
 
 </script>
 
-<svelte:head><title>{t('settings.signIn.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.signIn.label')} · HolyArrs</title></svelte:head>
 
-<PageHeader title={t('settings.signIn.title')} />
+<PageHeader title={t('core.settings.signIn.label')} />
 
 <div class="sign-in-page">
 {#if !loaded}
@@ -343,13 +347,14 @@
 			<fieldset disabled={!isOwner}>
 				<div class="srow">
 					<div class="txt"><label class="label" for="min-pw">{t('settings.signIn.shortest')}</label><span id="min-pw-hint" class="hint">{t('settings.signIn.shortestHint')}</span></div>
-					<div class="ctl pw-ctl"><input id="min-pw" class="input" type="number" min="4" max="64" step="1" required bind:value={minLength} aria-describedby={Number(minLength) < 8 ? 'min-pw-hint min-pw-warn' : 'min-pw-hint'} /></div>
+					<div class="ctl pw-ctl"><input id="min-pw" class="input" type="number" min="4" max="64" step="1" required bind:value={minLength} aria-describedby="min-pw-hint min-pw-warn" /><div class="pw-meter" data-lvl={lvl} data-testid="min-pw-meter">
+	<div class="bars" aria-hidden="true">{#each [1, 2, 3, 4] as i (i)}<i class:on={i <= lvl}></i>{/each}</div>
+	<p id="min-pw-warn" class="meter-row">
+		<b>{t(`settings.signIn.strength${lvl}`)} · {t('settings.signIn.characters', { n: Number(minLength) || 0 })}</b>
+		{#if lvl === 1}<span>{t('settings.signIn.shortWarnShort')}</span>{/if}
+	</p>
+</div></div>
 				</div>
-				{#if Number(minLength) < 8}
-					<p id="min-pw-warn" class="notice warn">
-						{t('settings.signIn.shortWarn')}
-					</p>
-				{/if}
 				{#if isOwner}
 					<div class="pw-save"><Button variant="primary" type="submit" disabled={savingMinLength} aria-busy={savingMinLength}>{t('settings.signIn.save')}</Button></div>
 				{:else}
@@ -381,7 +386,7 @@
 		</p>
 	</SettingsCard>
 
-	{#each (['plex', 'jellyfin', 'emby'] as const) as w (w)}
+	{#each (['plex', 'jellyfin', 'emby', 'silo'] as const) as w (w)}
 		<SettingsCard id="{w}-card" title={t('settings.signIn.signInWith', { app: wayWord[w] })}>
 			<p class="small muted" style="margin: var(--s-2) 0 var(--s-4)">
 				{#if w === 'plex'}
@@ -427,7 +432,7 @@
 					{:else}
 						<Field id="{w}-url" label={t('settings.signIn.serverAddress', { app: wayWord[w] })}>
 							<div class="row">
-								<input id="{w}-url" class="input mono grow" bind:value={ways[w].url} oninput={() => (tested[w] = undefined)} placeholder="http://10.0.0.5:8096" maxlength="500" spellcheck="false" />
+								<input id="{w}-url" class="input mono grow" bind:value={ways[w].url} oninput={() => (tested[w] = undefined)} placeholder={w === 'silo' ? 'http://10.0.0.5:8090' : 'http://10.0.0.5:8096'} maxlength="500" spellcheck="false" />
 								<Button type="button" onclick={() => testUrl(w)} disabled={!ways[w].url || testing === w} aria-busy={testing === w}>{t('settings.signIn.test')}</Button>
 							</div>
 						</Field>
@@ -449,12 +454,12 @@
 					{#if isOwner}
 						<div class="row">
 							<Button variant="primary" type="submit" disabled={savingWay === w} aria-busy={savingWay === w}>{t('settings.signIn.save')}</Button>
-							<Button
+							{#if w !== 'silo'}<Button
 								type="button"
 								onclick={() => openImport(w)}
 								disabled={w === 'plex' ? !plexOwner.can_import : !ways[w].url}
 								title={w === 'plex' && !plexOwner.can_import ? t('settings.signIn.linkFirst') : undefined}>{t('settings.signIn.importMembers')}</Button
-							>
+							>{/if}
 						</div>
 					{/if}
 				</fieldset>
@@ -527,18 +532,18 @@
 	{/if}
 	{#if importNote}<p class="notice warn" role="alert">{importNote}</p>{/if}
 	{#snippet footer()}
-		<Button variant="plain" type="button" onclick={() => (importOpen = false)}>{t('settings.signIn.cancel')}</Button>
-		{#if candidates && candidates.length}
-			<Button variant="primary" type="button" onclick={runImport} disabled={importBusy || pickedCount === 0} aria-busy={importBusy}>{t('settings.signIn.importN', { n: pickedCount })}</Button>
-		{/if}
+		<FormActions oncancel={() => (importOpen = false)} cancelLabel={t('settings.signIn.cancel')}>
+			{#snippet primary()}{#if candidates && candidates.length}<Button variant="primary" type="button" onclick={runImport} disabled={importBusy || pickedCount === 0} aria-busy={importBusy}>{t('settings.signIn.importN', { n: pickedCount })}</Button>{/if}{/snippet}
+		</FormActions>
 	{/snippet}
 </Sheet>
 
 <Sheet bind:open={everyoneOpen} title={t('settings.signIn.letEveryone')} size="sm">
 	{#if everyoneFor}<p class="small">{everyoneText(everyoneFor)}</p>{/if}
 	{#snippet footer()}
-		<Button variant="plain" type="button" onclick={() => (everyoneOpen = false)}>{t('settings.signIn.cancel')}</Button>
-		<Button variant="primary" type="button" onclick={() => everyoneFor && saveWay(everyoneFor, undefined, true)}>{t('settings.signIn.letEveryoneButton')}</Button>
+		<FormActions oncancel={() => (everyoneOpen = false)} cancelLabel={t('settings.signIn.cancel')}>
+			{#snippet primary()}<Button variant="primary" type="button" onclick={() => everyoneFor && saveWay(everyoneFor, undefined, true)}>{t('settings.signIn.letEveryoneButton')}</Button>{/snippet}
+		</FormActions>
 	{/snippet}
 </Sheet>
 
@@ -616,4 +621,14 @@
 	.sign-in-page { display: contents; }
 	.sign-in-page :global(label.switch) { display: flex; flex-direction: row-reverse; justify-content: space-between; width: 100%; margin-top: 0 !important; }
 	.sign-in-page :global(label.switch input) { right: 0; }
+	/* How strong the shortest allowed password is: four bars, filled by length. */
+	.pw-meter { margin-top: 8px; }
+	.pw-ctl { display: flex; flex-direction: column; }
+	.pw-meter .bars { display: flex; gap: 4px; }
+	.pw-meter .bars i { flex: 1; height: 4px; border-radius: 2px; background: var(--surface-3); transition: background var(--dur) var(--ease-out); }
+	.pw-meter[data-lvl="1"] .on { background: var(--warn, #e0a92e); }
+	.pw-meter[data-lvl="2"] .on { background: var(--warn, #e0a92e); }
+	.pw-meter[data-lvl="3"] .on, .pw-meter[data-lvl="4"] .on { background: var(--ok, #3fb950); }
+	.meter-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; margin: 6px 0 0; font: var(--t-footnote); color: var(--text-muted); }
+	.pw-meter[data-lvl="3"] b, .pw-meter[data-lvl="4"] b { color: var(--ok, #3fb950); }
 </style>

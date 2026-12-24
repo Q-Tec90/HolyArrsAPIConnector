@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../core/api.ts';
 import type { Ask } from '../core/types.ts';
 import { liveCard, liveCards, type ExploreCard } from '../ui/title-cards.ts';
-import { countOf, freshPath, loadChoices, joins, limitReason, lineNews, lineWords, planAskAll, runAskAll, toSend, type AskAllPost } from './ask-all.ts';
+import { backToPick, countOf, freshPath, loadChoices, joins, limitReason, lineNews, lineWords, planAskAll, runAskAll, toSend, type AskAllPost } from './ask-all.ts';
 import en from '../core/i18n/messages/en/requests.json' with { type: 'json' };
 
 const card = (n: number, extra: Partial<ExploreCard> = {}): ExploreCard => ({ key: `c-${n}`, kind: 'movie', name: `Film ${n}`, year: 2000 + n, ref: `tmdb:${n}`, badges: [], ...extra });
@@ -18,6 +18,14 @@ describe('Request all plan', () => {
 			['Film 3', 'skipped', 'mine']
 		]);
 		expect(toSend(lines)).toBe(1);
+	});
+
+	it('skips a movie a media server already holds, naming the server', () => {
+		const lines = planAskAll([card(1, { ownedOn: 'Debrid Plex' }), card(2)]);
+		expect(lines.map((l) => [l.state, l.why, l.reason])).toEqual([['skipped', 'owned', 'Debrid Plex'], ['todo', undefined, undefined]]);
+		expect(lineWords(lines[0], false, false)).toBe('requests.askAll.onServer');
+		// Adding to the Library still adds it: that copy is the manager's choice.
+		expect(planAskAll([card(1, { ownedOn: 'Debrid Plex' })], true).map((l) => l.state)).toEqual(['todo']);
 	});
 
 	it('asks again for a movie this person asked for that was turned down, as a new request', () => {
@@ -39,6 +47,14 @@ describe('Request all run', () => {
 		expect(countOf(out, 'requested')).toBe(3);
 	});
 
+	it('skips a movie the server says a media server already holds', async () => {
+		const post = vi.fn<AskAllPost>(async () => {
+			throw new ApiError('this movie is already on Debrid Plex, ready to watch', 409, { title_id: 0, ready: true, server: 'Debrid Plex' });
+		});
+		const out = await runAskAll(planAskAll([card(1)]), post);
+		expect(out.map((l) => [l.state, l.why, l.reason, l.card.titleId])).toEqual([['skipped', 'owned', 'Debrid Plex', undefined]]);
+	});
+
 	it('keeps going after one movie is refused, and says why', async () => {
 		const post = vi.fn<AskAllPost>(async (b) => {
 			if (b.id === 'tmdb:2') throw new ApiError('This movie is rated above your age limit.', 403);
@@ -54,6 +70,19 @@ describe('Request all run', () => {
 			['requested', undefined, undefined]
 		]);
 		expect(out[2].card.titleId).toBe(77);
+	});
+
+	it('keeps a movie a manual storage group leaves to the person, to be sent again alone with a folder', async () => {
+		const post = vi.fn<AskAllPost>(async (b) => {
+			if (b.id === 'tmdb:2') throw new ApiError('Pick a folder in "Fast disks".', 409, { storage_group: 'Fast disks', choices: [{ id: 4 }, { id: 6 }] });
+			return ok(1);
+		});
+		const out = await runAskAll(planAskAll([card(1), card(2)], true), post);
+		expect(out.map((l) => [l.state, l.why, l.choices])).toEqual([['requested', undefined, undefined], ['skipped', 'pick', [4, 6]]]);
+		expect(lineWords(out[1], true, false)).toBeNull();
+		const again = backToPick(out);
+		expect(again.map((l) => l.state)).toEqual(['requested', 'todo']);
+		expect(toSend(again)).toBe(1);
 	});
 
 	it('stops sending at the weekly limit and skips the rest with the same reason', async () => {

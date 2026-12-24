@@ -72,6 +72,17 @@ func (p *serviceShows) Show(ctx context.Context, id string) (Show, error) {
 		if p.direct != nil {
 			return p.direct.Show(ctx, id)
 		}
+		if p.provider == "tvmaze" && (kind == "tvdb" || kind == "imdb") {
+			// The server finds the TVmaze show for a TVDB or IMDb id. A
+			// server without that lookup answers it as a bad request.
+			maze, err := p.service.mazeLookup(ctx, kind, value)
+			switch {
+			case err == nil:
+				return p.Show(ctx, "tvmaze:"+maze)
+			case !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrServiceInvalid):
+				return Show{}, err
+			}
+		}
 		return Show{}, ErrShowNotFound
 	}
 	if !serviceID(p.provider, value) {
@@ -105,7 +116,7 @@ func (p *serviceShows) Show(ctx context.Context, id string) (Show, error) {
 }
 
 // AnimeShows wraps the live TMDB show source, which reads TMDB through
-// the server's /v1/tmdb and so never passes serviceShows.Show: Japanese
+// the server's /metadata/v1/tmdb and so never passes serviceShows.Show: Japanese
 // TMDB shows it returns get their release-name numbers here.
 func (s *Service) AnimeShows(direct ShowProvider) ShowProvider {
 	return animeShows{ShowProvider: direct, numbers: &serviceShows{service: s, provider: "tmdb"}}
@@ -114,6 +125,17 @@ func (s *Service) AnimeShows(direct ShowProvider) ShowProvider {
 type animeShows struct {
 	ShowProvider
 	numbers *serviceShows
+}
+
+// ShowTMDBMatch passes TMDB's find through the wrapper, so search answers
+// from TVmaze or TVDB still get their TMDB id and wide picture.
+func (a animeShows) ShowTMDBMatch(ctx context.Context, id string) (string, string, error) {
+	if f, ok := a.ShowProvider.(interface {
+		ShowTMDBMatch(context.Context, string) (string, string, error)
+	}); ok {
+		return f.ShowTMDBMatch(ctx, id)
+	}
+	return "", "", ErrShowNotFound
 }
 
 func (a animeShows) Show(ctx context.Context, id string) (Show, error) {
@@ -319,7 +341,7 @@ func (p *serviceShows) tmdbDetail(ctx context.Context, showID string, item servi
 			maxEpisode = max(maxEpisode, raw.Number)
 			ep := Episode{Season: raw.Season, Number: raw.Number, Name: name, Runtime: raw.Runtime, ID: strconv.FormatInt(raw.ID, 10)}
 			if raw.AirDate != nil {
-				ep.AirDate, ep.AirDay = dayEnd(*raw.AirDate)
+				ep.AirDate, ep.AirDay = dayStart(*raw.AirDate)
 			}
 			out.Episodes = append(out.Episodes, ep)
 		}
@@ -437,4 +459,28 @@ func servicePictureURL(value string) bool {
 	}
 	u, err := url.Parse(value)
 	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == ""
+}
+
+// mazeLookup asks the server for the TVmaze id of the show with this TVDB
+// ("tvdb", a number) or IMDb ("imdb", tt and digits) id.
+func (s *Service) mazeLookup(ctx context.Context, kind, value string) (string, error) {
+	value = strings.ToLower(value)
+	digits, tt := strings.CutPrefix(value, "tt")
+	ok := kind == "tvdb" && serviceID("tvdb", value) ||
+		kind == "imdb" && tt && digits != "" && len(digits) <= 12 && strings.Trim(digits, "0123456789") == ""
+	if !ok {
+		return "", ErrNotFound
+	}
+	e, err := s.get(ctx, "/metadata/v1/shows/tvmaze/by-"+kind+"/"+value, "tvmaze", kind+":"+value, nil)
+	if err != nil {
+		return "", err
+	}
+	var item struct {
+		Source   string `json:"source"`
+		SourceID string `json:"source_id"`
+	}
+	if json.Unmarshal(e.Data, &item) != nil || item.Source != "tvmaze" || !serviceID("tvmaze", item.SourceID) {
+		return "", ErrServiceInvalid
+	}
+	return item.SourceID, nil
 }

@@ -7,10 +7,16 @@ const byHand = read('../../routes/library/import-files/+page.svelte');
 const library = read('../../routes/library/+page.svelte');
 
 describe('Import a library while the parts are being sent', () => {
-	it('asks before the tab closes or the person moves to another page, and says to keep it open', () => {
-		expect(page).toMatch(/<svelte:window onbeforeunload=\{\(e\) => \{ if \(adopting\) e\.preventDefault\(\); \}\}[^\n]*\/>/);
-		expect(page).toMatch(/beforeNavigate\(\(nav\) => \{[\s\S]*?confirm\(t\(importKey\('leaveAsk', flat\)\)\)[\s\S]*?nav\.cancel\(\)/);
-		expect(page).toContain("t('library.import.keepOpen')");
+	it('asks before the tab closes or the person moves to another page only while parts are still being handed over, and then says it may close (#712)', () => {
+		expect(page).toMatch(/<svelte:window onbeforeunload=\{\(e\) => \{ if \(adopting && !handed\) e\.preventDefault\(\); \}\}[^\n]*\/>/);
+		expect(page).toMatch(/beforeNavigate\(\(nav\) => \{\n\t\tif \(!adopting \|\| handed \|\| nav\.willUnload\) return;[\s\S]*?confirm\(t\(importKey\('leaveAsk', flat\)\)\)[\s\S]*?nav\.cancel\(\)/);
+		expect(page).toContain("t(handed ? 'library.import.closeOk' : 'library.import.keepOpen')");
+		// Told once the sending ends with a part on the server.
+		expect(page).toContain('() => (handed = true)');
+	});
+	it('follows an import the server is still running when the page opens again (#712)', () => {
+		expect(page).toContain('if (note !== undefined && jobs.some((j) => j && !finished(j))) void watchHanded(was, jobs);');
+		expect(page).toMatch(/async function watchHanded[\s\S]*?while \(!gone && jobs\.some\(\(j\) => j && !finished\(j\)\)\)/);
 	});
 	it('notes an import cut short and says where it stopped on the way back', () => {
 		expect(page).toContain("noteCut({ lf, total: picks.length, jobs: [], why: 'closed' })");
@@ -45,7 +51,7 @@ describe('Paths inside a sentence keep their own direction', () => {
 
 describe('Counts on the Library pages', () => {
 	it('writes counts with the separators of the language', () => {
-		expect(library).toContain('{ n: shown.length.toLocaleString(appLocale()) }');
+		expect(library).toContain('{ n: matched.toLocaleString(appLocale()) }');
 		expect(library).toContain('total: kindTotal.toLocaleString(appLocale())');
 		expect(byHand).toContain('{ n: files.length.toLocaleString(appLocale()), path:');
 	});
@@ -143,7 +149,7 @@ describe('An import in two tabs, and a sign-in that ends in another tab', () => 
 		expect(page).toContain('onpagehide={() => { if (adopting && track) noteCut(track, false); }}');
 	});
 	it('names the ended sign-in as the cause when the page goes away with it', () => {
-		expect(page).toMatch(/onDestroy\(\(\) => \{\n\t\tgone = true;\n[^\n]*\n\t\tif \(adopting && session\.s\.state !== 'signed_in'\) signedOut\(\);/);
+		expect(page).toMatch(/onDestroy\(\(\) => \{\n\t\tgone = true;\n[^\n]*\n\t\tif \(adopting && !handed && session\.s\.state !== 'signed_in'\) signedOut\(\);/);
 	});
 });
 
@@ -203,28 +209,6 @@ describe('The scan record of each tab', () => {
 	});
 });
 
-describe('Folders the metadata server did not answer for, in Russian and Ukrainian', () => {
-	it('read as not checked, never as not found', () => {
-		for (const [lang, bad] of [['ru', 'найти'], ['uk', 'знайти']] as const) {
-			const lib = JSON.parse(read(`../core/i18n/messages/${lang}/library.json`));
-			const mf = JSON.parse(read(`../core/i18n/messages/${lang}/mediafiles.json`));
-			expect(mf['mediafiles.adopt.not_looked_up']).not.toBe(mf['mediafiles.adopt.unmatched']);
-			expect(mf['mediafiles.adopt.not_looked_up'].toLowerCase()).not.toContain(lang === 'ru' ? 'найден' : 'знайден');
-			expect(lib['library.import.lookFailAll']).not.toContain(bad);
-			expect(lib['library.import.lookFailSome']).not.toContain(bad);
-			const srv = JSON.parse(read(`../core/i18n/messages/${lang}/server-lines.json`));
-			expect(srv['server.library.the-server-holyarrs-gets-details-from']).not.toContain(bad);
-			expect(srv['server.library.the-server-holyarrs-gets-details-from']).toContain(lang === 'ru' ? 'проверить' : 'перевірити');
-		}
-	});
-	it('read as not looked up in the other Slavic languages too, never as not found', () => {
-		for (const [lang, found] of [['pl', 'znalez'], ['cs', 'nalez'], ['sk', 'nájd'], ['bg', 'намер'], ['sr', 'пронађ'], ['hr', 'pronađ']] as const) {
-			const lib = JSON.parse(read(`../core/i18n/messages/${lang}/library.json`));
-			const mf = JSON.parse(read(`../core/i18n/messages/${lang}/mediafiles.json`));
-			for (const s of [mf['mediafiles.adopt.not_looked_up'], lib['library.import.lookFailAll'], lib['library.import.lookFailSome']]) expect(s.toLowerCase()).not.toContain(found);
-		}
-	});
-});
 
 describe('A proxy in front of HolyArrs that answers 404 while HolyArrs is down', () => {
 	it('never drops a stopped note: the parts are asked about only when the Library folders loaded in the same visit', () => {
@@ -273,26 +257,24 @@ describe('A scan that is being watched', () => {
 
 describe('A part whose Follow step failed after its folders went in', () => {
 	it('keeps its results and still shows what went wrong as the page error', () => {
-		expect(page).toMatch(/const \{ res, fail \} = partEnd\(end, \(m\) => serverWords\(m\) \|\| t\('library\.import\.adoptUnfinished'\)\);\n\t\t\t\t\tif \(fail && !partFail\) partFail = fail;\n\t\t\t\t\treturn res;/);
+		expect(page).toMatch(/const \{ res, fail \} = partEnd\(end, \(m\) => serverWords\(m\) \|\| t\('library\.import\.adoptUnfinished'\)\);\n\t\t\t\t\t\tif \(fail && !partFail\) partFail = fail;\n\t\t\t\t\t\treturn res;/);
 		expect(page).not.toContain("if (end.State !== 'done' && !res) throw");
 		expect(page).toMatch(/results = \[\.\.\.all\][^\n]*\n\t\t\terror = partFail;/);
 	});
 });
 
-describe('The Ukrainian import wording', () => {
-	it('says тека for folder, as the rest of the app does', () => {
-		const uk = JSON.parse(read('../core/i18n/messages/uk/library.json'));
-		expect(uk['library.import.foldersPart'].startsWith('Тек у {path}: {total}.')).toBe(true);
-		const keys = ['foldersPart', 'leftHint', 'leaveAsk', 'interrupted', 'interruptedLeft', 'interruptedSignedOut', 'askScanRestOne', 'askScanRestMany', 'lookFailSome', 'lookFailAll'].map((k) => `library.import.${k}`);
-		for (const k of [...keys, 'library.byHand.wherePlaced', 'library.byHand.wherePlacedMove']) expect(uk[k].toLowerCase(), k).not.toMatch(/папк|папок/);
-		expect(uk['library.byHand.wherePlaced']).toContain('у теку його назви в бібліотеці');
+
+describe('Import files by hand from the Library (#692)', () => {
+	it('sits in the Library + menu next to Import from a folder, for people who manage the library', () => {
+		expect(library).toMatch(/canManage \? \(\[\{ label: tr\('library\.page\.importFromFolder'\)[^\n]*\{ label: tr\('library\.byHand\.title'\), icon: 'folderMove', href: to\('\/library\/import-files'\) \}/);
 	});
-	it('says тека in the server lines the import shows too', () => {
-		const srv = JSON.parse(read('../core/i18n/messages/uk/server-lines.json'));
-		const keys = ['is-already-in-the-library-in', 'the-server-holyarrs-gets-details-from', 'the-server-holyarrs-gets-details-from-2'].map((k) => `server.library.${k}`);
-		for (const k of keys) expect(srv[k].toLowerCase(), k).not.toMatch(/папк|папок/);
-		expect(srv['server.library.is-already-in-the-library-in']).toContain('в іншій теці');
-		expect(srv['server.library.the-server-holyarrs-gets-details-from']).toContain('деякі теки не вдалося перевірити');
-		expect(srv['server.library.the-server-holyarrs-gets-details-from-2']).toContain('щоб прийняти цю теку');
+});
+
+describe('Import files by hand, replacing a file', () => {
+	it('says the old file is deleted for good when Delete files at once is on', () => {
+		const fn = byHand.split('async function doImport')[1]?.split('\n\t}\n')[0] ?? '';
+		expect(fn).toContain('scan?.delete_at_once === true');
+		expect(fn).toContain("'library.byHand.askReplaceOneForGood' : 'library.byHand.askReplaceOne'");
+		expect(fn).toContain("'library.byHand.askReplaceManyForGood' : 'library.byHand.askReplaceMany'");
 	});
 });

@@ -27,7 +27,7 @@ const wrenFiles = {
 
 /** artistSetting opens an artist's Library tab and presses one of its Settings rows. */
 async function artistSetting(p: Page, name: RegExp) {
-	await p.getByTestId('artist-tabs').getByRole('tab', { name: 'Library' }).click();
+	await p.getByTestId('artist-tabs').getByRole('tab', { name: 'Settings' }).click();
 	await p.getByTestId('artist-library').getByRole('button', { name }).click();
 }
 
@@ -55,7 +55,9 @@ test('Settings > Naming has music patterns with a live example', async () => {
 	await expect(card.getByRole('heading', { name: 'Music names' })).toBeVisible();
 	const ex = card.getByTestId('music-examples');
 	await expect(ex).toContainText('The Lab Lanterns/Small Hours (2025)/03 - Harbour Light.flac');
-	await expect(ex).toContainText('Long Night (2025)/2-04 - Second Wind.flac');
+	// Each pattern has its own example line; the two-disc album shows under its own pattern.
+	const multi = card.getByTestId('multi-disc-pattern-example');
+	await expect(multi).toContainText('Long Night (2025)/2-04 - Second Wind.flac');
 	await card.getByRole('textbox', { name: 'Artist folder pattern', exact: true }).fill('{artist_sort}');
 	await expect(ex).toContainText('Lab Lanterns, The/Small Hours (2025)/03 - Harbour Light.flac');
 	await card.getByRole('textbox', { name: 'Artist folder pattern', exact: true }).fill('{artist}');
@@ -63,7 +65,7 @@ test('Settings > Naming has music patterns with a live example', async () => {
 	await expect(ex).toContainText('The Lab Lanterns/2025 - Small Hours/03 - Harbour Light.flac');
 	await openAdvanced(card);
 	await card.getByRole('checkbox', { name: /A folder for each disc/ }).check();
-	await expect(ex).toContainText('2025 - Long Night/Disc 2/04 - Second Wind.flac');
+	await expect(multi).toContainText('2025 - Long Night/Disc 2/04 - Second Wind.flac');
 	await card.getByRole('checkbox', { name: /A folder for each disc/ }).uncheck();
 	await card.getByRole('textbox', { name: 'Track file name pattern', exact: true }).fill('{track_title}');
 	// The page shows one problem in one place (under Movie names); the music examples point there.
@@ -92,7 +94,7 @@ test('Rename files on the album page renames its tracks into the new album folde
 	await page.getByRole('link', { name: 'Tin Lanterns' }).first().click();
 	await openInLibrary(page);
 	// The Rename files row only shows while something needs renaming.
-	await page.getByTestId('artist-tabs').getByRole('tab', { name: 'Library' }).click();
+	await page.getByTestId('artist-tabs').getByRole('tab', { name: 'Settings' }).click();
 	await expect(page.getByTestId('artist-library').getByRole('button', { name: /^Delete artist/ })).toBeVisible();
 	await expect(page.getByTestId('artist-library').getByRole('button', { name: /^Rename files/ })).toHaveCount(0);
 	// Back to the default album folder pattern for the tests after this one.
@@ -151,6 +153,33 @@ test('deleting one track with its file moves it to the holding folder; the album
 	await axe(page, 'album with history');
 });
 
+// A folder no scan can place is linked to its album by hand, from the
+// artist's album list, after a preview of the track each file takes.
+test('Link a folder shows each file and its track first, then links on confirm', async () => {
+	const spare = join(wren, 'Spare tapes');
+	mkdirSync(spare, { recursive: true });
+	writeFileSync(join(spare, '01 - Song 1.1.mp3'), 'audio spare one');
+	writeFileSync(join(spare, '02 - Song 1.2.mp3'), 'audio spare two');
+	await page.goto('/library?kind=artist');
+	await page.getByRole('link', { name: /Copper Wren/ }).first().click();
+	await page.getByTestId('artist-tabs').getByRole('tab', { name: 'Library' }).click();
+	await page.getByRole('button', { name: 'Link a folder to Low Orbit' }).click();
+	const sheet = page.getByTestId('link-folder');
+	await expect(sheet).toContainText('Pick the folder that holds this album.');
+	await sheet.getByRole('button', { name: 'Spare tapes' }).click();
+	const rows = sheet.getByTestId('link-preview').locator('li');
+	await expect(rows).toHaveCount(2);
+	await expect(rows.filter({ hasText: '01 - Song 1.1.mp3' })).toContainText('the track already has a file');
+	await expect(rows.filter({ hasText: '02 - Song 1.2.mp3' })).toContainText('track 02 Song 1.2');
+	await axe(page, 'link an album folder');
+	await sheet.getByRole('button', { name: 'Link 1 file' }).click();
+	await expect(sheet.getByRole('status')).toContainText('1 linked');
+	await expect(sheet.getByRole('status')).toContainText('1 not matched');
+	expect(existsSync(join(spare, '02 - Song 1.2.mp3'))).toBe(true);
+	await sheet.getByRole('button', { name: 'Done' }).click();
+	await expect(page.getByTestId('album').filter({ hasText: 'Low Orbit' }).getByTestId('album-count')).toHaveText('2 / 2');
+});
+
 test('the Calendar lists album release days under Music', async () => {
 	await page.goto('/calendar?titles=music&month=2019-04');
 	const entry = page.getByTestId('cal-cards').getByRole('link', { name: 'Harbour Songs' }).first();
@@ -190,9 +219,59 @@ test('the album page, import and delete work at phone width', async ({ browser }
 	await ctx.close();
 });
 
+test('delete an album from the Library list without opening its page', async () => {
+	await page.goto('/library?kind=artist');
+	await page.locator('[data-testid="library-card"], [data-testid="library-row"]', { hasText: 'Copper Wren' }).click();
+	await openInLibrary(page);
+	await page.getByTestId('artist-tabs').getByRole('tab', { name: 'Library' }).click();
+	const album = page.getByTestId('album').filter({ hasText: 'Low Orbit' });
+	const url = page.url();
+	await expect(album.getByRole('button', { expanded: true })).toHaveCount(0);
+	await album.getByRole('button', { name: 'Delete Low Orbit', exact: true }).click();
+	const dialog = page.getByTestId('show-delete');
+	await expect(dialog.getByTestId('delete-plan')).toContainText('Low Orbit: 2 tracks');
+	await dialog.getByRole('button', { name: 'Cancel' }).click();
+	await expect(album.getByRole('button', { name: 'Keep Low Orbit up to date', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	await album.getByTestId('album-delete').click();
+	await expect(dialog.getByTestId('delete-plan')).toContainText('Low Orbit: 2 tracks');
+	await dialog.getByRole('button', { name: 'Delete Low Orbit', exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await expect(page).toHaveURL(url);
+	await expect(album).toHaveCount(0);
+	await page.reload();
+	await page.getByTestId('artist-tabs').getByRole('tab', { name: 'Library' }).click();
+	await expect(page.getByTestId('artist-library')).toBeVisible();
+	await expect(album).toHaveCount(0);
+	await page.getByRole('group', { name: 'Releases shown' }).getByRole('button', { name: /^All/ }).click();
+	await expect(album.getByRole('button', { name: 'Keep Low Orbit up to date', exact: true })).toHaveAttribute('aria-pressed', 'false');
+	expect(existsSync(wrenFiles.one)).toBe(true);
+	// A successful response can still retain files; keep its reasons visible.
+	const endpoint = '**/api/v1/titles/*/delete';
+	await page.route(endpoint, async (route) => {
+		const body = route.request().postDataJSON();
+		if (!body.apply) return route.continue();
+		const preview = await route.fetch({ postData: JSON.stringify({ ...body, apply: false }) });
+		const plan = await preview.json();
+		await route.fulfill({ json: { ...plan, applied: true, held: [], kept: [{ file_id: 1, path: 'Low Orbit/track.mp3', why: 'kept: the Library folder is look-only' }] } });
+	});
+	await album.getByTestId('album-delete').click();
+	await dialog.getByRole('switch', { name: /Also delete their files/ }).click();
+	await dialog.getByRole('button', { name: 'Delete Low Orbit', exact: true }).click();
+	await expect(dialog.getByRole('alert')).toContainText('Low Orbit/track.mp3: kept: the Library folder is look-only');
+	await expect(dialog.getByRole('button', { name: 'Delete Low Orbit', exact: true })).toBeDisabled();
+	expect(existsSync(wrenFiles.one)).toBe(true);
+	await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+	await page.unroute(endpoint);
+	await album.getByRole('button', { name: 'Include Low Orbit', exact: true }).click();
+	await expect(album.getByTestId('album-include')).toHaveCount(0);
+	await page.getByRole('group', { name: 'Releases shown' }).getByRole('button', { name: 'Included', exact: true }).click();
+	await expect(album).toBeVisible();
+	await expect(album.getByRole('button', { name: 'Keep Low Orbit up to date', exact: true })).toHaveAttribute('aria-pressed', 'true');
+});
+
 test('deleting the whole artist with Never-add keeps files it only found and leaves the Library', async () => {
 	await page.goto('/library?kind=artist');
-	await page.getByRole('link', { name: /Copper Wren/ }).first().click();
+	await page.locator('[data-testid="library-card"], [data-testid="library-row"]', { hasText: 'Copper Wren' }).click();
 	// The Library card opens the music artist page; Delete artist sits in the Library tab of its Library page.
 	await openInLibrary(page);
 	await artistSetting(page, /^Delete artist/);

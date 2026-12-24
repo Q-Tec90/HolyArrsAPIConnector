@@ -3,6 +3,7 @@ package mediafiles
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -38,13 +39,15 @@ const (
 	pickMaxAge     = 36500
 )
 
+// policyIDRe is the form of a plugin ID.
+var policyIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
 var (
-	videoTraits = traitSet("hevc", "ddp_audio", "web_dl", "upscaled", "dubbed_only", "hardcoded_subs", "3d", "cam", "telesync", "remux", "av1", "dv", "hdr10", "hdr10plus", "atmos",
-		"h264", "dts_audio", "truehd_audio", "dv_no_fallback")
+	videoTraits = traitSet("hevc", "ddp_audio", "web_dl", "upscaled", "dubbed_only", "audio_description", "hardcoded_subs", "3d", "cam", "telesync", "remux", "av1", "dv", "hdr10", "hdr10plus", "atmos",
+		"h264", "dts_audio", "truehd_audio", "dv_no_fallback", "sdr_4k")
 	musicTraits       = traitSet("cd_source", "web_source", "vinyl_source", "log_cue", "hires", "mp3", "aac", "opus", "vorbis", "flac", "alac", "single_image", "lossy_transcode", "deluxe")
-	checkSafetyTraits = traitSet("sample", "executable", "password_protected", "disc_image")
-	pickLangs         = traitSet("en", "fr", "de", "it", "es", "ru", "ja", "ko",
-		"pl", "nl", "pt", "sv", "da", "no", "fi", "cs", "hu", "el", "he", "tr", "ar", "hi", "zh", "th", "vi", "uk")
+	checkSafetyTraits = traitSet("sample", "executable", "password_protected", "disc_image", "packed")
+	pickLangs         = langSet() // every language the reader names
 )
 
 // PickLanguages lists every language Pick rules can want, sorted: wanting
@@ -56,6 +59,14 @@ func PickLanguages() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func langSet() map[string]bool {
+	m := make(map[string]bool, len(langNames))
+	for c := range langNames {
+		m[c] = true
+	}
+	return m
 }
 
 func traitSet(values ...string) map[string]bool {
@@ -132,7 +143,7 @@ func CheckPickRules(name string, kinds []string, b PickRulesBody) error {
 		field  string
 		values []string
 		safety bool
-	}{{"body.must_have", b.MustHave, false}, {"body.never", b.Never, true}} {
+	}{{"body.must_have", b.MustHave, false}, {"body.never", b.Never, true}, {"body.keep", b.Keep, false}} {
 		if len(l.values) > MaxTraits {
 			return fieldErr(l.field, "List at most 256 traits.")
 		}
@@ -144,6 +155,15 @@ func CheckPickRules(name string, kinds []string, b PickRulesBody) error {
 			}
 			seen[trait] = true
 		}
+	}
+	// A trait both kept and refused would let no Release replace the file.
+	for _, trait := range b.Keep {
+		if slices.Contains(b.Never, trait) {
+			return fieldErr("body.keep", "Trait %q cannot be in both Never and Keep.", trait)
+		}
+	}
+	if b.ReleasePolicy != "" && !policyIDRe.MatchString(b.ReleasePolicy) {
+		return fieldErr("body.release_policy", "The release policy must be a plugin ID: lower-case letters, digits and dashes, up to 64 characters.")
 	}
 	if err := checkBlockedGroups(b.BlockedGroups); err != nil {
 		return err
@@ -196,8 +216,8 @@ func CheckPickRules(name string, kinds []string, b PickRulesBody) error {
 	if b.Language.WaitDays < 0 || b.Language.WaitDays > pickMaxDubWait {
 		return fieldErr("body.language.wait_days", "The language wait must be from 0 to 90 days.")
 	}
-	if len(b.Language.Wanted) > 32 {
-		return fieldErr("body.language.wanted", "List at most 32 languages.")
+	if len(b.Language.Wanted) > len(pickLangs) {
+		return fieldErr("body.language.wanted", "List at most %d languages.", len(pickLangs))
 	}
 	seenLang := map[string]bool{}
 	for _, lang := range b.Language.Wanted {
@@ -213,6 +233,13 @@ func CheckPickRules(name string, kinds []string, b PickRulesBody) error {
 		}
 		seenFV[v] = true
 	}
+	seenSV := map[string]bool{}
+	for _, v := range b.Language.SpanishVersions {
+		if !slices.Contains(spanishVersionChoices, v) || seenSV[v] {
+			return fieldErr("body.language.spanish_versions", "Unknown or repeated Spanish version %q.", v)
+		}
+		seenSV[v] = true
+	}
 	if b.Order != "quality_then_points" && b.Order != "points_then_quality" {
 		return fieldErr("body.order", "Order must be quality_then_points or points_then_quality.")
 	}
@@ -224,3 +251,6 @@ func CheckPickRules(name string, kinds []string, b PickRulesBody) error {
 	}
 	return nil
 }
+
+// CanWantLanguage says Pick rules accept the language code.
+func CanWantLanguage(code string) bool { return pickLangs[code] }

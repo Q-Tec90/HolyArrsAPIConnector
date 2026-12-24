@@ -1,6 +1,7 @@
 // Full-page loader, sign-in handoff and reconnect veil driven from one DOM node.
 
 import { t } from '#lib/core/i18n/i18n.svelte.ts';
+import { reducedMotion } from './motion.ts';
 export interface Rect { left: number; top: number; width: number; height: number }
 
 // How long the full loader stays up, and the wait before the thin nav bar shows.
@@ -241,7 +242,7 @@ function say(text: string): void {
 // Adds a brief class so the page eases in after a handoff.
 function arrive(): void {
 	const root = document.documentElement;
-	if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+	if (reducedMotion()) return;
 	root.classList.add('hl-arrive');
 	setTimeout(() => root.classList.remove('hl-arrive'), ARRIVE_MS + 80);
 }
@@ -256,4 +257,23 @@ function rememberUser(name: string): string | null {
 		/* private window */
 	}
 	return last;
+}
+
+/** Runs `read` every `ms` while the tab is on screen. A tab that comes back after missing a turn reads at once, so its counts are never a whole turn old. Returns the stop function. */
+export function pollVisible(read: () => unknown, ms: number): () => void {
+	let missed = false;
+	const timer = setInterval(() => {
+		if (document.visibilityState === 'visible') void read();
+		else missed = true;
+	}, ms);
+	const back = () => {
+		if (!missed || document.visibilityState !== 'visible') return;
+		missed = false;
+		void read();
+	};
+	document.addEventListener('visibilitychange', back);
+	return () => {
+		clearInterval(timer);
+		document.removeEventListener('visibilitychange', back);
+	};
 }

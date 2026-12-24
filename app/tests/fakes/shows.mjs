@@ -61,6 +61,23 @@ export const fakeShows = [
 		episodes: [[1, 1, 'Points', '2018-03-04'], [1, 2, 'Signal Box', '2018-03-11']]
 	},
 	{
+		// Only change-match.spec.ts uses these two: one name, other episodes, the wrong one adopted first.
+		tmdb: 800721, tvdb: 810721, tvmaze: 820721, imdb: 'tt8007210', name: 'Amber Causeway', first: '1990-01-07', status: 'Ended', network: 'Lab Seven',
+		overview: 'The first road of amber across the bay.',
+		episodes: [[1, 1, 'Old Stone', '1990-01-07'], [1, 2, 'Old Tide', '1990-01-14']]
+	},
+	{
+		tmdb: 800722, tvdb: 810722, tvmaze: 820722, imdb: 'tt8007220', name: 'Amber Causeway', first: '2020-03-01', status: 'Ended', network: 'Lab Seven',
+		overview: 'The road of amber is laid once more.',
+		episodes: [[1, 1, 'New Stone', '2020-03-01'], [2, 1, 'Far Shore', '2021-03-07']]
+	},
+	{
+		// Only the Requests tests use it (decisions.spec.ts): an asked season switched off after approval.
+		tmdb: 800462, tvdb: 810462, tvmaze: 820462, imdb: 'tt8004620', name: 'Kittiwake Stair', first: '2019-05-05', status: 'Ended', network: 'Lab Six',
+		overview: 'Seabirds climb a cliff stair one step a summer.',
+		episodes: [[1, 1, 'Ledge', '2019-05-05'], [1, 2, 'Updraft', '2019-05-12'], [2, 1, 'Second Step', '2020-05-03']]
+	},
+	{
 		// Only library-missing.spec.ts adds it: Search all missing searches
 		// season 1 as a season and S02E01 alone; S02E02 is not out yet.
 		tmdb: 800271, tvdb: 810271, tvmaze: 820271, imdb: 'tt8002710', name: 'Gilded Bracken', first: '2022-02-06', status: 'Returning Series', network: 'Lab Seven',
@@ -101,6 +118,12 @@ export const fakeShows = [
 		tmdb: 800106, tvdb: 810106, tvmaze: 820106, imdb: 'tt8001060', name: 'Rookery Dial', first: '2019-09-01', status: 'Ended', network: 'Lab Eight',
 		overview: 'Crows keep the time on a sundial nobody else can read.',
 		episodes: [[1, 1, 'Noon', '2019-09-01'], [1, 2, 'Shadow', '2019-09-08'], [2, 1, 'Dusk', '2020-09-06']]
+	},
+	{
+		// Only the Library folder tests use it (library-folders.spec.ts): an episode file goes missing and is looked for again later.
+		tmdb: 800709, tvdb: 810709, tvmaze: 820709, imdb: 'tt8007090', name: 'Pewter Lagoon', first: '2019-05-05', status: 'Ended', network: 'Lab Seven',
+		overview: 'A grey lagoon gives back what it takes, but never on time.',
+		episodes: [[1, 1, 'Ebb', '2019-05-05'], [1, 2, 'Slack', '2019-05-12'], [1, 3, 'Flood', '2019-05-19']]
 	}
 ];
 

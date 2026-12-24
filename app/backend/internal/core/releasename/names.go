@@ -18,12 +18,38 @@ func SameName(libName, want string) bool {
 	if slices.Contains(NameForms(libName), want) {
 		return true
 	}
+	if w := AmpReading(want); w != "" && slices.Contains(NameForms(libName), w) {
+		return true
+	}
 	return want != "" && strings.ToUpper(libName) == libName && strings.ToLower(libName) != libName && CleanName(libName) == JoinLetters(want)
 }
 
+// AmpReading reads each "amp" between words of a clean release name as "and",
+// which is what an HTML "&amp;" leaves behind. "amp" can also be a real word
+// ("Guitar Amp Hero"), so callers try both the name and this reading. It
+// returns "" when there is no such "amp"; a first or last "amp" stays a word.
+func AmpReading(want string) string {
+	if !strings.Contains(want, " amp ") {
+		return ""
+	}
+	words := strings.Fields(want)
+	found := false
+	for i, w := range words {
+		if w == "amp" && i > 0 && i < len(words)-1 {
+			words[i] = "and"
+			found = true
+		}
+	}
+	if !found {
+		return ""
+	}
+	return strings.Join(words, " ")
+}
+
 // NameForms are the clean forms a library name can show in release names:
-// as written, with apostrophes dropped, and with letters written apart by
-// dots or stars joined ("S.W.A.T." as "swat", "M*A*S*H" as "mash"). A
+// as written, with apostrophes dropped, with the article after a subtitle
+// colon dropped, with "&" dropped, and with letters
+// written apart by dots or stars joined ("S.W.A.T." as "swat", "M*A*S*H" as "mash"). A
 // joined name of only one or two letters ("I.T.", "E.R.") is too short to
 // tell apart from a word and is left out.
 //
@@ -64,6 +90,18 @@ func nameForms(libName string) []string {
 	if strings.Contains(libName, "ʼ") {
 		forms = append(forms, CleanName(strings.ReplaceAll(libName, "ʼ", " ")))
 	}
+	// Releases drop the article that starts a subtitle ("Mononoke the Movie:
+	// The Phantom in the Rain" as "Mononoke the Movie Phantom in the Rain"),
+	// so the name without that article is a form too.
+	if c := CleanName(reSubtitleArticle.ReplaceAllString(libName, "$1")); c != forms[0] {
+		forms = append(forms, c)
+	}
+	// Indexers drop an "&" ("Law Order"): the name without it is a form too.
+	if strings.Contains(libName, "&") {
+		if c := CleanName(strings.ReplaceAll(libName, "&", " ")); c != forms[0] {
+			forms = append(forms, c)
+		}
+	}
 	if j := JoinLettersApart(libName, 2); j != libName {
 		if c := CleanName(reApostrophe.Replace(j)); strings.Contains(c, " ") || len([]rune(c)) > 2 {
 			forms = append(forms, CleanName(j), c)
@@ -82,6 +120,10 @@ func nameForms(libName string) []string {
 	}
 	return forms
 }
+
+// reSubtitleArticle matches the colon that starts a subtitle together with
+// the article after it, keeping the colon so the words stay apart.
+var reSubtitleArticle = regexp.MustCompile(`(:\s*)(?i:the|an|a)\s+`)
 
 var reUmlaut = strings.NewReplacer("ä", "ae", "ö", "oe", "ü", "ue", "Ä", "Ae", "Ö", "Oe", "Ü", "Ue")
 

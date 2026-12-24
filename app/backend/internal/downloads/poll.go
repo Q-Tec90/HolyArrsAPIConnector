@@ -26,14 +26,21 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 	m.retryRemovals(ctx)
 	m.retryClears(ctx)
 	m.relinkOrphans(ctx)
+	m.releaseStuckDecisions(ctx)
+	m.adoptOutside(ctx)
 	db := m.Store.Read()
 	dls, err := database.Select[domain.Download](ctx, db, "downloads", "state IN ("+activeStates+") ORDER BY id")
 	if err != nil {
 		return 0, err
 	}
+	m.keepEarlyMarks(dls)
 	useStore := m.storeOn()
 	finished := finishedRows(ctx, db)
 	if len(dls) == 0 {
+		m.diskSpace.mu.Lock()
+		m.diskSpace.notices = nil
+		m.diskSpace.observed = nil
+		m.diskSpace.mu.Unlock()
 		// Nothing active: finished torrents are checked only against a fresh
 		// snapshot, which costs no client call.
 		if useStore {
@@ -54,6 +61,7 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 		}
 		m.finishedFromSnapshots(ctx, db, rest)
 	}
+	observed := map[int64]Job{}
 	st := m.settings(ctx)
 	active := 0
 	var errs []error
@@ -61,6 +69,12 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 		var dr domain.Downloader
 		if err := database.Get(ctx, db, "downloaders", did, &dr); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if dr.BackoffUntil != nil && dr.BackoffUntil.After(m.now()) {
+			// A resting Downloader is not asked again each tick (one log line and one
+			// error per tick). Its rows stay as they are; the health check ends the rest.
+			active += len(list)
 			continue
 		}
 		e, err := m.engine(ctx, dr)
@@ -98,6 +112,7 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 			}
 			m.downloaderOK(ctx, dr)
 		}
+		pause := m.clockPause(dr.ID, m.now())
 		have := jobIndex(jobsIn)
 		listed := len(jobsIn)
 		if fromStore {
@@ -107,7 +122,11 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 		// while after it starts or waits for its share (see clientLooksEmpty).
 		empty := m.clientLooksEmpty(dr.ID, listed, len(list)+len(finished[dr.ID]))
 		dst := st
-		dst.downloaderStuck = downloaderStuck(list, have, st.stallAfter, m.now())
+		dst.downloaderStuck = downloaderStuck(list, have, st.stallAfter, time.Time{}, m.now())
+		if dst.downloaderStuck {
+			// Read only now: most ticks need no look at past Downloads.
+			dst.downloaderStuck = downloaderStuck(list, have, st.stallAfter, lastFinished(ctx, db, dr.ID), m.now())
+		}
 		// restarted is when the client started again, if that is known: it then forgot
 		// every download it was given, so one it does not list was not removed by hand.
 		// Asked for once, and only when a download is missing.
@@ -121,7 +140,18 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 			if !ok && !asked {
 				asked, restarted = true, m.restartedAt(ctx, e, dr.ID)
 			}
-			if fromStore && !ok && !readAt.After(d.UpdatedAt) || !ok && empty && !forgotSince(d, restarted) {
+			unread := fromStore && !ok && !readAt.After(d.UpdatedAt)
+			held := !ok && empty && !forgotSince(d, restarted)
+			if !ok && !unread {
+				m.noteAbsent(d.ID)
+			}
+			if held {
+				// Removing the only torrent empties the list too: one that finished and
+				// left its files is not held.
+				_, done := m.completeOnDisk(d, dr)
+				held = !done
+			}
+			if unread || held {
 				// Missing from a snapshot no newer than the row means unknown, so a grab the
 				// client has not listed yet is never marked vanished.
 				active++
@@ -137,6 +167,7 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 			}
 			if ok {
 				m.seen(d.ID)
+				m.noteMoveTo(d.ID, j.MoveTo)
 				d = m.adoptID(ctx, d, j)
 			} else if !(d.State == "sent" && m.now().Sub(lastMoved(d)) < m.vanishGrace()) {
 				if !m.missedLongEnough(d.ID, readAt) {
@@ -165,21 +196,32 @@ func (m *Manager) SyncOnce(ctx context.Context) (int, error) {
 				if len(j.Files) == 0 {
 					j.SavePath, j.Files = readFinished(j, dr.PathMap, mapLocal(m.SavePath, dr.PathMap))
 				}
-			} else if ok && st.failDangerous && dr.Protocol == "torrent" && len(d.FilesSeen) == 0 && j.State != StateFailed {
+			} else if ok && dr.Protocol == "torrent" && len(d.FilesSeen) == 0 && j.State != StateFailed && st.failDangerous {
 				// Read the file list once, as soon as the torrent has it, so a fake fails
 				// before it downloads.
 				if full, err := e.Get(ctx, d.ExternalID); err == nil && len(full.Files) > 0 {
 					j.Files = full.Files
 				}
 			}
-			if m.apply(ctx, dr, d, j, ok, dst, restarted) {
+			if ok && j.State == StateDownloading {
+				m.packEarly(ctx, dr, &d, e, dst)
+			}
+			if ok {
+				observed[d.ID] = j
+			}
+			if m.applyPaused(ctx, dr, d, j, ok, dst, restarted, pause) {
 				active++
 			}
 		}
-		if rows := finished[dr.ID]; len(rows) > 0 && !empty {
+		rows := finished[dr.ID]
+		if empty {
+			rows = m.goneRows(rows)
+		}
+		if len(rows) > 0 {
 			m.checkFinished(ctx, e, dr, rows, have, v, fromStore, readAt)
 		}
 	}
+	m.balanceSpace(ctx, observed)
 	return active, errors.Join(errs...)
 }
 
@@ -237,6 +279,7 @@ func (m *Manager) Run(ctx context.Context) {
 			m.tidy(ctx)
 			m.settleAttempts(ctx)
 			m.settleLostChoices(ctx)
+			m.resendAfterRecovery(ctx)
 			m.retryWaitingImports(ctx)
 			checked = time.Now()
 		}
@@ -261,8 +304,17 @@ func (m *Manager) event(ctx context.Context, d *domain.Download, kind, summary s
 	m.eventWith(ctx, d, kind, summary, nil)
 }
 
+// eventAt is event stamped with a time taken earlier.
+func (m *Manager) eventAt(ctx context.Context, d *domain.Download, kind, summary string, at time.Time) {
+	m.eventFull(ctx, d, kind, summary, nil, at)
+}
+
 // eventWith is event with extra data keys for the History row.
 func (m *Manager) eventWith(ctx context.Context, d *domain.Download, kind, summary string, extra map[string]any) {
+	m.eventFull(ctx, d, kind, summary, extra, time.Time{})
+}
+
+func (m *Manager) eventFull(ctx context.Context, d *domain.Download, kind, summary string, extra map[string]any, at time.Time) {
 	id := d.ID
 	data := map[string]any{"state": d.State, "progress": d.Progress, "save_path": d.SavePath}
 	for k, v := range extra {
@@ -279,7 +331,7 @@ func (m *Manager) eventWith(ctx context.Context, d *domain.Download, kind, summa
 	if db.QueryRowContext(ctx, "SELECT name FROM downloaders WHERE id = ?", d.DownloaderID).Scan(&name) == nil {
 		data["downloader"] = name
 	}
-	e := &domain.Event{Kind: kind, DownloadID: &id, Summary: summary, Data: data}
+	e := &domain.Event{At: at, Kind: kind, DownloadID: &id, Summary: summary, Data: data}
 	if len(d.SlotIDs) > 1 {
 		data["slot_ids"] = d.SlotIDs // a pack: Alerts name every episode
 	}
@@ -301,15 +353,33 @@ func (m *Manager) eventWith(ctx context.Context, d *domain.Download, kind, summa
 // restarted is when the Downloader's client started again, zero if unknown; a
 // Download last seen before that was forgotten by the client, not removed.
 func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Download, j Job, found bool, st settings, restarted time.Time) bool {
+	return m.applyPaused(ctx, dr, d, j, found, st, restarted, stallPause{})
+}
+
+// applyPaused is apply with the stall clock skipping what pause says.
+func (m *Manager) applyPaused(ctx context.Context, dr domain.Downloader, d domain.Download, j Job, found bool, st settings, restarted time.Time, pause stallPause) bool {
 	now := m.now()
 	next := d
 	last := lastMoved(d)
 	failReason := ""
 	forgot := forgotSince(d, restarted)
+	folder, onDisk := "", false
+	if !found {
+		folder, onDisk = m.completeOnDisk(d, dr)
+	}
 	switch {
 	case !found && d.State == "sent" && now.Sub(last) < m.vanishGrace():
 		// Added by URL: the Downloader is still fetching the file.
 		return true
+	case !found && onDisk:
+		// Removed by the Downloader the moment it finished, files still in place:
+		// import them as a finished download from where they are. Once the import
+		// is done, checkFinished ends the row like any finished torrent removed in
+		// the Downloader.
+		m.seen(d.ID)
+		next.State, next.Progress, next.StateReason, next.SavePath = "finished", 1, nil, folder
+		next.FinishedAt = &now
+		next.Speed, next.UpSpeed, next.ETA = 0, 0, nil
 	case !found && forgot:
 		// The client started again and lost what it was given. The row still goes, since
 		// the download is not there to follow, but the reason is not a removal.
@@ -331,8 +401,14 @@ func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Down
 		next.State = "failed"
 		failReason = fakeReason(j.Files, dr.Protocol)
 		next.StateReason = &failReason
+	case dr.Protocol == "torrent" && len(d.FilesSeen) == 0 && j.State != StateFailed && j.State != StateFinished && len(j.Files) > 0 && packedOnly(j.Files) && m.neverPacked(ctx, d.SlotIDs):
+		// The Pick rules say never packed: dropped as soon as the file list shows the
+		// video is only inside an archive, before it downloads.
+		next.State = "failed"
+		failReason = PackedReason
+		next.StateReason = &failReason
 	case j.State == StateFinished:
-		next.State, next.Progress = "finished", 1
+		next.State, next.Progress, next.StateReason = "finished", 1, nil
 		next.FinishedAt = &now
 		next.Speed, next.UpSpeed, next.ETA = 0, 0, nil
 	case j.State == StateFailed:
@@ -348,14 +424,21 @@ func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Down
 		} else {
 			next.ETA = nil
 		}
-		// A higher mark restarts the stall timer. So does moving again after waiting or
+		// The row shows the client's own number even when it falls (rdt-client restarts
+		// at 0 for its copy to disk). Only a rise restarts the stall timer. So does moving again after waiting or
 		// being paused, which never count.
 		waited := d.State == "queued" || d.State == "paused"
+		if pause.on() && d.ProgressAt != nil {
+			// The Downloader was away, or has just started again: that time says nothing
+			// about this torrent, so its clock skips it (and waits out the grace).
+			last = pause.shift(last, now)
+			next.ProgressAt = &last
+		}
 		if j.Progress > d.Progress || d.ProgressAt == nil || waited && j.State == StateDownloading {
 			last = now
 			next.ProgressAt = &now
 		}
-		quiet := now.Sub(last)
+		quiet := max(now.Sub(last), 0)
 		switch {
 		case j.State == StateQueued:
 			next.State = "queued"
@@ -381,7 +464,7 @@ func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Down
 				held := now.Add(-st.stallAfter)
 				next.ProgressAt = &held
 			}
-		case quiet >= st.actAfter:
+		case quiet >= st.actAfter && !keptByTag(j):
 			next.State = "failed"
 			failReason = StallPrefix + hours(quiet)
 			next.StateReason = &failReason
@@ -391,10 +474,6 @@ func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Down
 		default:
 			next.State = "downloading"
 			next.StateReason = nil
-		}
-		if next.Progress < d.Progress {
-			// Recorded, but only a higher mark resets the stall timer.
-			next.Progress = d.Progress
 		}
 		if next.StartedAt == nil && next.State == "downloading" {
 			next.StartedAt = &now
@@ -410,6 +489,9 @@ func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Down
 				next.FilesSeen[i] = domain.SeenFile{Name: f.Name, Size: f.Size, Progress: f.Progress, Priority: f.Priority}
 			}
 		}
+	}
+	if !isActive(next.State) {
+		m.noteMoveTo(d.ID, "")
 	}
 	if next.State == "failed" || next.State == "vanished" {
 		m.failed(ctx, dr, d, next, st, domain.System)
@@ -442,9 +524,14 @@ func (m *Manager) apply(ctx context.Context, dr domain.Downloader, d domain.Down
 	}); err != nil {
 		return !errors.Is(err, database.ErrNotFound)
 	}
+	if !found && onDisk {
+		// Marked only once saved: the row ends as soon as its import is done.
+		on := true
+		m.fromDisk(d.ID, &on)
+	}
 	m.publish("download", next)
 	if next.State != d.State {
-		m.stateMoved(ctx, d.State, &next)
+		m.stateMoved(ctx, &next)
 	}
 	return isActive(next.State)
 }
@@ -462,23 +549,32 @@ const StuckReason = "every download on this Downloader stopped at the same time;
 // downloading and none of them moved for the stall time: the Downloader's own
 // connection, not the Releases. Waiting, paused, complete and unlisted rows
 // don't count either way; one row that moved means it is not the connection.
-func downloaderStuck(list []domain.Download, have map[string]Job, stallAfter time.Duration, now time.Time) bool {
+// finished is when a download on it last finished (zero: none did).
+func downloaderStuck(list []domain.Download, have map[string]Job, stallAfter time.Duration, finished, now time.Time) bool {
 	n := 0
 	for _, d := range list {
 		j, ok := have[d.ExternalID]
 		if !ok || d.State == "queued" || d.State == "paused" || d.State == "sent" || d.Progress >= 1 {
 			continue
 		}
-		if j.State != StateDownloading || j.Progress >= 1 {
+		if j.State != StateDownloading || j.Progress >= 1 || keptByTag(j) {
 			continue
 		}
-		if j.Progress == 0 && d.Progress == 0 && (d.ProgressAt == nil || now.Sub(*d.ProgressAt) < stallAfter) {
-			// A fresh grab that never started (the next one sent in while the
-			// connection is down) proves nothing either way.
+		if j.Progress == 0 && d.Progress == 0 {
+			// A grab that never started proves nothing either way: a fresh one may be
+			// the next one sent in while the connection is down, and an old one is
+			// most likely a dead torrent. Counting dead ones held every download's
+			// clock whenever only dead ones were left, so none of them ever failed.
 			continue
 		}
 		if j.Progress > d.Progress || d.ProgressAt == nil || now.Sub(*d.ProgressAt) < stallAfter {
 			return false
+		}
+		if finished.Sub(*d.ProgressAt) >= stallAfter/2 {
+			// Another download finished long after this one stopped, so the connection
+			// worked and this is a dead torrent. Half the stall time leaves room for a
+			// connection that died right after that finish.
+			continue
 		}
 		n++
 	}
@@ -496,7 +592,7 @@ func hours(d time.Duration) string {
 	return fmt.Sprintf("%d minutes", int(d.Minutes()))
 }
 
-func (m *Manager) stateMoved(ctx context.Context, from string, d *domain.Download) {
+func (m *Manager) stateMoved(ctx context.Context, d *domain.Download) {
 	m.event(ctx, d, "download_"+d.State, fmt.Sprintf("Download %s: %s", d.ExternalID[:min(8, len(d.ExternalID))], d.State))
 	var to mediafiles.SlotState
 	reason := ""
@@ -507,14 +603,23 @@ func (m *Manager) stateMoved(ctx context.Context, from string, d *domain.Downloa
 	case "stalled":
 		to = mediafiles.SlotStalled
 	case "downloading", "finished":
-		// Back from stalled, or finished straight from stalled: the Slots wait for this
-		// download again, so the import finds them.
-		if from == "stalled" {
-			to = mediafiles.SlotDownloading
-		}
+		// Move any Slot still marked stalled back to downloading so the import finds it,
+		// even if the download paused, queued, or missed an earlier slot update in between.
+		to = mediafiles.SlotDownloading
+		reason = ""
 	}
-	for _, sid := range d.SlotIDs {
-		if to != "" {
+	if to != "" {
+		for _, sid := range d.SlotIDs {
+			var sl mediafiles.Slot
+			if err := mediafiles.LoadSlot(ctx, m.Store.Read(), sid, &sl); err != nil {
+				continue
+			}
+			if sl.ActiveDownloadID != nil && *sl.ActiveDownloadID != d.ID {
+				continue // another download fills it now
+			}
+			if to == mediafiles.SlotDownloading && sl.State != mediafiles.SlotStalled {
+				continue
+			}
 			if err := mediafiles.MoveSlot(ctx, m.Store, sid, to, reason, domain.System); err == nil {
 				m.publish("slot", map[string]any{"id": sid, "state": to, "reason": reason})
 			}
@@ -657,7 +762,9 @@ func (m *Manager) finishedFromSnapshots(ctx context.Context, db *sql.DB, rows ma
 		}
 		have := jobIndex(snapshotJobs(v, dr.Categories()))
 		if m.clientLooksEmpty(did, len(v.Items), len(list)) {
-			continue
+			if list = m.goneRows(list); len(list) == 0 {
+				continue
+			}
 		}
 		m.checkFinished(ctx, e, dr, list, have, v, true, v.ReadAt)
 	}

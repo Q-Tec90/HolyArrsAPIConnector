@@ -11,7 +11,7 @@ RUN npm run build
 
 # Build stage: runs on the build machine and cross-compiles for the target,
 # so multi-arch builds (amd64, arm64, armv7) need no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG TARGETVARIANT
@@ -45,8 +45,10 @@ RUN set -eu; \
     GOARM="${TARGETVARIANT#v}" CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath $noinline -ldflags="$ldflags" -o /out/holyarrs ./app/backend/cmd/holyarrs
 # The folders the bare image needs: /config for the owner (1000:1000) and a
-# /tmp anyone may write (Move's working copies, temporary files).
-RUN mkdir -p /out/config /out/tmp && chown 1000:1000 /out/config && chmod 1777 /out/tmp
+# /tmp anyone may write (Move's working copies, temporary files). /tmp sits
+# inside /out/rootfs so the copy below keeps its mode: copying the folder
+# itself leaves it 755 with some BuildKit versions.
+RUN mkdir -p /out/config /out/rootfs/tmp && chown 1000:1000 /out/config && chmod 1777 /out/rootfs/tmp
 
 # Final stage: an empty image with only HolyArrs, CA certificates and the
 # licences. No shell and no system tools: HolyArrs is one static Go program
@@ -59,7 +61,7 @@ LABEL org.opencontainers.image.title="HolyArrs" \
       org.opencontainers.image.version="$VERSION"
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/holyarrs /holyarrs
-COPY --from=build --chmod=1777 /out/tmp /tmp
+COPY --from=build /out/rootfs/ /
 COPY --from=build --chown=1000:1000 /out/config /config
 COPY LICENSE /LICENSE
 # No GOMEMLIMIT here: the program aims at 384 MiB by itself, and on a small

@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/secrets"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
@@ -29,14 +32,18 @@ type SiteLimits struct {
 // SiteRow is one subtitle site as stored.
 type SiteRow struct {
 	domain.Meta
-	Name              string     `db:"name" json:"name"`
-	Kind              string     `db:"kind" json:"kind"`
-	URL               string     `db:"url" json:"url"`
-	SecretRef         *int64     `db:"secret_ref" json:"-"`
-	State             string     `db:"state" json:"state"` // enabled, paused or disabled
-	PauseReason       *string    `db:"pause_reason" json:"pause_reason"`
-	PausedUntil       *time.Time `db:"paused_until" json:"paused_until"`
-	Failures          int        `db:"failures" json:"failures"`
+	Name        string     `db:"name" json:"name"`
+	Kind        string     `db:"kind" json:"kind"`
+	URL         string     `db:"url" json:"url"`
+	SecretRef   *int64     `db:"secret_ref" json:"-"`
+	State       string     `db:"state" json:"state"` // enabled, paused or disabled
+	PauseReason *string    `db:"pause_reason" json:"pause_reason"`
+	PausedUntil *time.Time `db:"paused_until" json:"paused_until"`
+	Failures    int        `db:"failures" json:"failures"`
+	// PauseSaid is the site's own answer to the call that paused it, such as
+	// "403 Forbidden: You cannot consume this service". Empty when the site
+	// said nothing or the pause did not come from an answer.
+	PauseSaid         *string    `db:"pause_said" json:"pause_said,omitempty"`
 	Limits            SiteLimits `db:"limits,json" json:"limits"`
 	DownloadsToday    int        `db:"downloads_today" json:"downloads_today"`
 	DownloadsResetAt  *time.Time `db:"downloads_reset_at" json:"downloads_reset_at"`
@@ -138,7 +145,7 @@ func (in *SiteInput) check() (sites.Kind, error) {
 	if k.Later {
 		return k, fmt.Errorf("%s is planned for later and cannot be added yet", k.Name)
 	}
-	for _, f := range []*string{&in.Username, &in.APIKey} {
+	for _, f := range []*string{&in.URL, &in.Username, &in.APIKey} {
 		*f = strings.TrimSpace(*f)
 	}
 	if !k.NeedsAccount && !in.account().empty() {
@@ -159,9 +166,19 @@ func (in *SiteInput) check() (sites.Kind, error) {
 	if in.URL == "" {
 		in.URL = k.DefaultURL
 	}
-	u, err := url.Parse(in.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || len(in.URL) > 500 {
-		return k, errors.New("url must be an http or https address without a user name")
+	if k.Kind == "plugin" {
+		// A plugin site is reached only through its plugin: plugin://<id>.
+		if sites.PluginOf(in.URL) == "" {
+			return k, errors.New("a plugin subtitle site's url is plugin:// and the plugin's id")
+		}
+	} else {
+		u, err := url.Parse(in.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || len(in.URL) > 500 {
+			return k, errors.New("url must be an http or https address without a user name")
+		}
+		if err := outbound.HostErr(u.Host, errors.New("url must be an http or https address")); err != nil {
+			return k, err
+		}
 	}
 	if in.Limits == nil {
 		in.Limits = &SiteLimits{GapMS: 1000, PerWindow: 60, WindowSeconds: 3600}
@@ -227,6 +244,9 @@ func AddSite(ctx context.Context, st *database.Store, v *secrets.Vault, in SiteI
 	}
 	r := SiteRow{Name: in.Name, Kind: in.Kind, URL: in.URL, State: "enabled", Limits: *in.Limits, AllowLocalNetwork: in.AllowLocalNetwork, Priority: in.Priority,
 		MachineMade: in.MachineMade != nil && *in.MachineMade}
+	if k.Kind == "plugin" && in.MachineMade == nil {
+		r.MachineMade = true // all a plugin site offers is machine-made, so off would let nothing in
+	}
 	if (in.Enabled != nil && !*in.Enabled) || (in.Enabled == nil && k.DefaultOff) {
 		r.State = "disabled"
 	}
@@ -269,6 +289,9 @@ func EditSite(ctx context.Context, st *database.Store, v *secrets.Vault, id int6
 	}
 	if in.Kind != r.Kind {
 		return r, errors.New("the kind of a site cannot change; add a new one")
+	}
+	if in.Kind == "plugin" && in.URL == "" {
+		in.URL = r.URL // a plugin site has no default address to fall back on
 	}
 	k, err := in.check()
 	if err != nil {
@@ -314,13 +337,7 @@ func EditSite(ctx context.Context, st *database.Store, v *secrets.Vault, id int6
 	return r, err
 }
 
-func originOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(u.Scheme + "://" + u.Host)
-}
+func originOf(raw string) string { return outbound.Origin(raw) }
 
 // DeleteSite removes a site and its account details. Saved subtitles keep its
 // name.
@@ -390,24 +407,44 @@ func (s *Service) TestSite(ctx context.Context, id int64) (TestResult, error) {
 	if err != nil {
 		return TestResult{Message: TestWords(err)}, nil
 	}
+	if sc, ok := site.(sites.SignInChecker); ok {
+		if err := sc.CheckSignIn(ctx); err != nil {
+			return TestResult{Message: TestWords(err)}, nil
+		}
+	}
 	return TestResult{OK: true, Found: len(cs), Message: fmt.Sprintf("The site answered: %d subtitles for a test title.", len(cs))}, nil
 }
 
-// TestWords explains in plain words why a site call failed.
+// TestWords explains in plain words why a site call failed, with what the
+// site said when it answered.
 func TestWords(err error) string {
 	var fe *sites.Error
 	if !errors.As(err, &fe) {
 		return "The test failed: " + err.Error()
 	}
+	msg := testWords(err, fe)
+	if _, said := siteAnswer(err); said.Valid && fe.Kind != sites.KindRefused {
+		msg += " The site said: " + said.String
+	}
+	return msg
+}
+
+func testWords(err error, fe *sites.Error) string {
 	switch fe.Kind {
 	case sites.KindLoginRefused:
-		return "The site refused the account details. Check them and save again."
+		return "Check the account details and save again (" + fe.Msg + ")."
 	case sites.KindRateLimited:
 		return "The site asked HolyArrs to slow down. Try again later."
 	case sites.KindDownloadLimit:
 		return "The site's download limit for today is reached."
 	case sites.KindBlocked:
 		return "The request was blocked (" + fe.Msg + ")."
+	case sites.KindRefused:
+		msg := "The site turned HolyArrs away for now"
+		if _, said := siteAnswer(err); said.Valid {
+			msg += " (" + said.String + ")"
+		}
+		return msg + ". Try again later; if it keeps happening, check the API key."
 	case sites.KindUnreadable:
 		return "The site answered, but HolyArrs could not read the answer (" + fe.Msg + ")."
 	default:
@@ -437,7 +474,7 @@ func (s *Service) client(ctx context.Context, r SiteRow) (sites.Site, error) {
 	if c, ok := s.clients[r.ID]; ok && c.key == key {
 		return c.site, nil
 	}
-	cfg := sites.Config{Name: r.Name, URL: r.URL, GapMS: r.Limits.GapMS, PerWindow: r.Limits.PerWindow,
+	cfg := sites.Config{Name: r.Name, URL: strings.TrimSpace(r.URL), GapMS: r.Limits.GapMS, PerWindow: r.Limits.PerWindow,
 		Window: time.Duration(r.Limits.WindowSeconds) * time.Second, AllowLocal: r.AllowLocalNetwork, HTTP: s.HTTP}
 	if k, _ := sites.KindOf(r.Kind); k.NeedsAccount {
 		a, err := s.account(ctx, r)
@@ -468,6 +505,7 @@ func (s *Service) pause(ctx context.Context, r SiteRow, cause error) {
 	var kind string
 	var until time.Time
 	paused := false
+	status, said := siteAnswer(cause)
 	_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, "SELECT failures FROM subtitle_sites WHERE id = ? AND state != 'disabled'", r.ID).Scan(&n); err != nil {
 			return err
@@ -476,8 +514,8 @@ func (s *Service) pause(ctx context.Context, r SiteRow, cause error) {
 		var d time.Duration
 		kind, d = sites.PauseFor(cause, n, now())
 		until = now().Add(d)
-		res, err := tx.ExecContext(ctx, `UPDATE subtitle_sites SET state = 'paused', pause_reason = ?, paused_until = ?, failures = ?, updated_at = ?
-			WHERE id = ? AND state != 'disabled'`, kind, database.FormatTime(until), n, database.FormatTime(now()), r.ID)
+		res, err := tx.ExecContext(ctx, `UPDATE subtitle_sites SET state = 'paused', pause_reason = ?, paused_until = ?, failures = ?, pause_said = ?, updated_at = ?
+			WHERE id = ? AND state != 'disabled'`, kind, database.FormatTime(until), n, said, database.FormatTime(now()), r.ID)
 		if err != nil {
 			return err
 		}
@@ -488,8 +526,40 @@ func (s *Service) pause(ctx context.Context, r SiteRow, cause error) {
 	if !paused {
 		return
 	}
+	data := map[string]any{"site_id": r.ID, "site": r.Name, "reason": kind, "failures": n, "until": until}
+	if status > 0 {
+		data["status"] = status
+	}
+	if said.Valid {
+		data["said"] = said.String
+	}
+	// HolyArrs's own words for the failure are often the only clue when the
+	// site never answered, such as a timeout or a refused connection. A site
+	// error never holds the URL or the account details, so it is safe to keep.
+	var se *sites.Error
+	if errors.As(cause, &se) && se.Msg != "" {
+		data["message"] = se.Msg
+	}
 	s.event(ctx, &domain.Event{Kind: EventSitePaused, Summary: fmt.Sprintf("Paused Subtitle site %s until %s (%s)", r.Name, until.Format(time.RFC3339), kind),
-		Data: map[string]any{"site_id": r.ID, "site": r.Name, "reason": kind, "failures": n, "until": until}})
+		Data: data})
+}
+
+// siteAnswer returns the HTTP status of the site's answer behind err and a
+// short line of what the site said, such as "403 Forbidden: Too many
+// requests". The line is NULL when err did not come from an answer.
+func siteAnswer(err error) (int, sql.NullString) {
+	var se *sites.Error
+	if !errors.As(err, &se) || se.Status == 0 {
+		return 0, sql.NullString{}
+	}
+	line := strconv.Itoa(se.Status)
+	if t := http.StatusText(se.Status); t != "" {
+		line += " " + t
+	}
+	if se.Said != "" {
+		line += ": " + se.Said
+	}
+	return se.Status, sql.NullString{String: line, Valid: true}
 }
 
 // recovered clears a site's failures after a good answer.
@@ -499,7 +569,7 @@ func (s *Service) recovered(ctx context.Context, r SiteRow) {
 	}
 	_ = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE subtitle_sites SET state = CASE WHEN state = 'paused' THEN 'enabled' ELSE state END,
-			pause_reason = NULL, paused_until = NULL, failures = 0, updated_at = ? WHERE id = ?`, database.FormatTime(now()), r.ID)
+			pause_reason = NULL, paused_until = NULL, pause_said = NULL, failures = 0, updated_at = ? WHERE id = ?`, database.FormatTime(now()), r.ID)
 		return err
 	})
 }
@@ -532,4 +602,24 @@ func (s *Service) countDownload(ctx context.Context, r SiteRow) bool {
 		s.pause(ctx, r, &sites.Error{Kind: sites.KindDownloadLimit, Msg: "the day's downloads are used up"})
 	}
 	return ok
+}
+
+// downloadsLeft says whether the site's daily cap leaves room for one more
+// download, without counting one; when it does not, the site rests as
+// countDownload has it. A plugin site's make checks first and counts only
+// the file the plugin returns, so a plugin that was gone costs nothing.
+func (s *Service) downloadsLeft(ctx context.Context, r SiteRow) bool {
+	if r.Limits.DownloadsToDay <= 0 {
+		return true
+	}
+	var used int
+	var reset sql.NullString
+	if err := s.Store.Read().QueryRowContext(ctx, "SELECT downloads_today, downloads_reset_at FROM subtitle_sites WHERE id = ?", r.ID).Scan(&used, &reset); err != nil {
+		return false
+	}
+	if !reset.Valid || reset.String <= database.FormatTime(now()) || used < r.Limits.DownloadsToDay {
+		return true
+	}
+	s.pause(ctx, r, &sites.Error{Kind: sites.KindDownloadLimit, Msg: "the day's downloads are used up"})
+	return false
 }

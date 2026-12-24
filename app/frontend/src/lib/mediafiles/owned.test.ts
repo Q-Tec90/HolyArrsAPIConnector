@@ -14,10 +14,20 @@ const markFor = (state: string, percent?: number) => {
 describe('stubTitle', () => {
 	it('gives the same marks the full title would', () => {
 		expect(markFor('available')?.state).toBe('available');
+	});
+	// Every word GET /titles/owned sends (routes_owned.go); a new one there needs a row here (#1396).
+	it.each([
+		['owned', { state: 'available', label: 'In your library' }],
+		['partial', { state: 'partial', label: 'Partly available' }],
+		['downloading', { state: 'downloading', label: 'Downloading 0%' }],
+		['requested', { state: 'requested', label: 'Requested' }],
+		['wanted', { state: 'requested', label: 'Waiting for a copy' }]
+	])('reads the server word %s', (word, want) => {
+		expect(markFor(word)).toEqual(want);
 		expect(markFor('partial')?.state).toBe('partial');
 		expect(markFor('downloading', 42)).toEqual({ state: 'downloading', label: 'Downloading 42%' });
 		expect(markFor('requested')?.state).toBe('requested');
-		expect(markFor('approved')?.label).toBe('Approved, waiting for a copy');
+		expect(markFor('approved')?.label).toBe('Approved · looking for a copy');
 		expect(markFor('declined')?.state).toBe('declined');
 		expect(markFor('missing')?.label).toBe('Waiting for a copy');
 	});
@@ -58,7 +68,10 @@ describe('ownedLibrary', () => {
 		const c = createClient(async (u) => (asked.push(u), reply(200, { titles: [{ id: 1, kind: 'movie', name: 'A', artwork: [], slots: [] }] })), () => undefined);
 		expect(await libraryGrid(c)).toHaveLength(1);
 		await libraryGrid(c);
-		expect(asked).toEqual(['/api/v1/titles?grid=1']);
+		expect(await libraryGrid(c, 'all')).toHaveLength(1);
+		expect(await libraryGrid(c, 'movie')).toHaveLength(1);
+		expect(await libraryGrid(c, 'show')).toHaveLength(1);
+		expect(asked).toEqual(['/api/v1/titles?grid=1', '/api/v1/titles?grid=1&kind=movie', '/api/v1/titles?grid=1&kind=show']);
 	});
 	it('asks for the brief list once for Downloads, History and the Calendar', async () => {
 		const asked: string[] = [];

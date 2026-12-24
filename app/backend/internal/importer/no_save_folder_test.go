@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
@@ -28,7 +29,7 @@ func TestShowImportWithNoSaveFolderSaysWhereToSetIt(t *testing.T) {
 	why := *sl.LastReason
 	// The save folder is HolyArrs's own setting, not one in the Downloader: the
 	// line names both ways to let HolyArrs read the folder.
-	if !strings.Contains(why, "SABnzbd has no path pair") || !strings.Contains(why, "HOLYARRS_SAVE_PATH") || !strings.Contains(why, "Settings > Downloaders") ||
+	if !strings.Contains(why, "SABnzbd has no path pair") || !strings.Contains(why, "HOLYARRS_SAVE_PATH") || !strings.Contains(why, "Settings › Downloaders") ||
 		strings.Contains(why, "has no save folder") || strings.Contains(why, "import plan") {
 		t.Fatalf("reason %q", why)
 	}
@@ -39,6 +40,10 @@ func TestShowImportWithNoSaveFolderSaysWhereToSetIt(t *testing.T) {
 func TestShowImportWithSaveFolderKeepsNothingMatched(t *testing.T) {
 	w := showSetup(t, []int{1})
 	if err := execSQL(w.s, "UPDATE downloaders SET adapter = 'sabnzbd', protocol = 'usenet'"); err != nil {
+		t.Fatal(err)
+	}
+	// Past the wait for files still on their way.
+	if err := execSQL(w.s, "UPDATE downloads SET finished_at = ?", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (&Importer{Store: w.s, SavePath: w.dl}).Import(context.Background(), w.dlID, false, domain.System); err != nil {
@@ -63,10 +68,14 @@ func TestMovieImportWithNoSaveFolderSaysWhereToSetIt(t *testing.T) {
 	if err := w.s.Read().QueryRowContext(ctx, "SELECT last_reason FROM slots WHERE id = ?", w.slotID).Scan(&why); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(why, "HOLYARRS_SAVE_PATH") || !strings.Contains(why, "Settings > Downloaders") || strings.Contains(why, "import plan") {
+	if !strings.Contains(why, "HOLYARRS_SAVE_PATH") || !strings.Contains(why, "Settings › Downloaders") || strings.Contains(why, "import plan") {
 		t.Fatalf("reason %q", why)
 	}
-	// A path pair is set up: the folder was read, so matching by hand is the answer.
+	// A path pair is set up: the folder was read, so matching by hand is the
+	// answer once the wait for files still on their way is over.
+	if err := execSQL(w.s, "UPDATE downloads SET finished_at = ?", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
 	if err := execSQL(w.s, "UPDATE downloaders SET path_map = ?", `[{"theirs":"/downloads","ours":"`+strings.ReplaceAll(w.dl, `\`, `\\`)+`"}]`); err != nil {
 		t.Fatal(err)
 	}

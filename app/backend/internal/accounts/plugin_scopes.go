@@ -11,7 +11,7 @@ import (
 )
 
 // plugin_scopes.json is the one list of plugin scopes: the route map, the
-// closed routes, the scopes with no route yet and the 8 install groups. The
+// closed routes, the scopes with no route yet and the 11 install groups. The
 // plugin catalog's checks read the same file.
 //
 //go:embed plugin_scopes.json
@@ -71,11 +71,17 @@ func init() {
 // PluginScopeList is every named plugin scope, sorted.
 func PluginScopeList() []string { return slices.Clone(pluginList) }
 
-// PluginGroups are the 8 install-screen groups.
+// PluginGroups are the 11 install-screen groups.
 func PluginGroups() []PluginGroup { return slices.Clone(pluginGroups) }
 
 // PluginScopeGroup is the install group of a scope, or "".
 func PluginScopeGroup(scope string) string {
+	// A group that names a whole scope takes it out of its area's group.
+	for _, g := range pluginGroups {
+		if slices.Contains(g.Areas, scope) {
+			return g.ID
+		}
+	}
 	area, _, _ := strings.Cut(scope, ".")
 	for _, g := range pluginGroups {
 		if slices.Contains(g.Areas, area) {
@@ -157,6 +163,21 @@ func CallerCoversPluginScope(who webserver.Caller, scope string) bool {
 		}
 	}
 	return true
+}
+
+// PluginPageCaller is who one plugin page call runs as. A call of the owner's
+// stays the plugin's own, except on routes that act for a person; anyone
+// else's runs as themselves, so their lists, limits and age limit hold.
+func PluginPageCaller(plugin string, scopes []string, viewer webserver.Caller, pattern string) webserver.Caller {
+	if viewer.UserID == 0 || viewer.Role == webserver.RoleOwner && !pluginForPerson(pattern) {
+		return webserver.Caller{Via: "plugin", PluginID: plugin, Name: "plugin " + plugin, Scopes: scopes}
+	}
+	return webserver.Caller{
+		UserID: viewer.UserID, Name: viewer.Name + " via " + plugin, Role: viewer.Role, Perms: viewer.Perms,
+		TwoFactor: viewer.TwoFactor, MustTwoFactor: viewer.MustTwoFactor,
+		MaxRating: viewer.MaxRating, RatingCountry: viewer.RatingCountry, HiddenParts: viewer.HiddenParts,
+		Via: "plugin", PluginID: plugin, Scopes: scopes, PageViewer: true,
+	}
 }
 
 // PluginBridgeAllowed decides one call a plugin page makes for the signed-in
